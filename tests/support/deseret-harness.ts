@@ -32,7 +32,7 @@ CREATE TABLE business_deletion_locks (scope_id TEXT);
 CREATE TABLE language_projects (id TEXT PRIMARY KEY, project_id TEXT, video_id TEXT, language TEXT, language_code TEXT, status TEXT,
   editor_email TEXT, reviewer_email TEXT, revision INTEGER NOT NULL DEFAULT 1, updated_at TEXT);
 CREATE TABLE deseret_project_links (id TEXT PRIMARY KEY, deseret_project_id TEXT UNIQUE, source_revision TEXT, submission_version INTEGER,
-  snapshot_json TEXT, state_json TEXT, native_video_ids TEXT, native_task_ids TEXT, revision INTEGER, created_by TEXT, created_at TEXT, updated_at TEXT);
+  snapshot_json TEXT, state_json TEXT, native_video_ids TEXT, native_task_ids TEXT, imported_video_ids TEXT, pending_aspect_video_ids TEXT, revision INTEGER, created_by TEXT, created_at TEXT, updated_at TEXT);
 CREATE TABLE deseret_inbox (id TEXT PRIMARY KEY, sender TEXT, project_id TEXT, payload_hash TEXT, state TEXT, response_json TEXT, created_at TEXT, updated_at TEXT);
 CREATE TABLE deseret_material_tasks (id TEXT PRIMARY KEY, project_id TEXT, source_revision TEXT, file_id TEXT, file_version INTEGER, manifest_json TEXT,
   direction TEXT, package_id TEXT, target_json TEXT, state TEXT, attempts INTEGER, last_error TEXT, lease_id TEXT, lease_expires_at TEXT,
@@ -131,7 +131,7 @@ export function createHarness(initial: DeseretIntegrationState = finalReviewStat
   task.run("task-1", PROJECT, "video-1", "English", "en", "待客户预览", MAKER, QC);
   task.run("task-2", PROJECT, "video-2", "English", "en", "待客户预览", OTHER_MAKER, OTHER_QC);
   task.run("task-x", OTHER_PROJECT, "video-x", "English", "en", "制作中", "x-maker@example.test", FOREIGN_QC);
-  db.sqlite.prepare("INSERT INTO deseret_project_links VALUES (?,?,?,?,?,?,?,?,?,?,?,?)").run(PROJECT, EXTERNAL, SOURCE, 1,
+  db.sqlite.prepare("INSERT INTO deseret_project_links (id,deseret_project_id,source_revision,submission_version,snapshot_json,state_json,native_video_ids,native_task_ids,revision,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)").run(PROJECT, EXTERNAL, SOURCE, 1,
     JSON.stringify({ project: { title: "Book trailer" }, brief: {} }), JSON.stringify(initial), JSON.stringify(["video-1", "video-2"]),
     // Production keeps the link revision column and state.revision in step.
     JSON.stringify(["task-1", "task-2"]), initial.revision, LEAD, "2026-11-01T00:00:00.000Z", "2026-11-01T00:00:00.000Z");
@@ -208,30 +208,32 @@ export function createHarness(initial: DeseretIntegrationState = finalReviewStat
     db.sqlite.prepare("INSERT INTO deseret_material_tasks (id,project_id,source_revision,file_id,file_version,manifest_json,direction,package_id,target_json,state,attempts,last_error,lease_id,lease_expires_at,next_attempt_at,created_at,updated_at) VALUES (?,?,?,?,?,?,'deseret_to_aigc',NULL,NULL,'pending',0,NULL,NULL,NULL,?,?,?)")
       .run(materialTaskId(file, null), PROJECT, SOURCE, file.id, file.version, JSON.stringify(file), "t", "t", "t");
   }
-  /**
-   * Deterministic interleaving gate. The first statement whose SQL starts with `prefix` runs its read, then
-   * resolves `arrived` and waits for `release()` before returning that (by then possibly stale) result. Later
-   * statements, including the competing delivery's, are not held.
-   */
-  function holdFirst(prefix: string) {
-    const prepare = db.prepare;
-    let arrive!: () => void, release!: () => void;
-    const arrived = new Promise<void>(resolve => { arrive = resolve; });
-    const released = new Promise<void>(resolve => { release = resolve; });
-    const held = (statement: DatabaseStatement): DatabaseStatement => ({
-      ...statement,
-      bind: (...values: unknown[]) => held(statement.bind(...values)),
-      async first<T>(column?: string) { const row = await statement.first<T>(column); arrive(); await released; return row; },
-      async all<T>() { const rows = await statement.all<T>(); arrive(); await released; return rows; },
-    });
-    db.prepare = (sql: string) => {
-      if (!sql.startsWith(prefix)) return prepare(sql);
-      db.prepare = prepare;
-      return held(prepare(sql));
-    };
-    return { arrived, release: () => release() };
-  }
+  const holdFirst = (prefix: string) => holdFirstDatabaseRead(db, prefix);
   return { db, service, state, snapshot, rejectsUnchanged, materialTaskId, transferReady, addHandoffMaterial, addNative, nativeCalls, context, holdFirst, failSummary: (value = true) => { failingSummary = value; } };
+}
+
+/**
+ * Deterministic interleaving gate. The first statement whose SQL starts with `prefix` runs its read, then
+ * resolves `arrived` and waits for `release()` before returning that (by then possibly stale) result. Later
+ * statements, including the competing delivery's, are not held.
+ */
+export function holdFirstDatabaseRead(db: ReturnType<typeof sqliteDatabase>, prefix: string) {
+  const prepare = db.prepare;
+  let arrive!: () => void, release!: () => void;
+  const arrived = new Promise<void>(resolve => { arrive = resolve; });
+  const released = new Promise<void>(resolve => { release = resolve; });
+  const held = (statement: DatabaseStatement): DatabaseStatement => ({
+    ...statement,
+    bind: (...values: unknown[]) => held(statement.bind(...values)),
+    async first<T>(column?: string) { const row = await statement.first<T>(column); arrive(); await released; return row; },
+    async all<T>() { const rows = await statement.all<T>(); arrive(); await released; return rows; },
+  });
+  db.prepare = (sql: string) => {
+    if (!sql.startsWith(prefix)) return prepare(sql);
+    db.prepare = prepare;
+    return held(prepare(sql));
+  };
+  return { arrived, release: () => release() };
 }
 
 export function concludedEnvelope(qaRevision: unknown, eventId = "evt-final-revision", payload: Row = {}) {

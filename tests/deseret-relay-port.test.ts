@@ -224,7 +224,7 @@ function setTarget(fileId: string, value: Row, state?: string) {
   h.db.sqlite.prepare(`UPDATE deseret_material_tasks SET target_json=?${state ? ",state=?" : ""} WHERE file_id=?`).run(...[JSON.stringify(value), ...(state ? [state] : []), fileId] as never[]);
 }
 function linkOtherProject() {
-  h.db.sqlite.prepare("INSERT INTO deseret_project_links VALUES (?,?,?,?,?,?,?,?,?,?,?,?)").run(OTHER_PROJECT, "db-project-2", SOURCE, 1, JSON.stringify({ project: { title: "Other" }, brief: {} }),
+  h.db.sqlite.prepare("INSERT INTO deseret_project_links (id,deseret_project_id,source_revision,submission_version,snapshot_json,state_json,native_video_ids,native_task_ids,revision,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)").run(OTHER_PROJECT, "db-project-2", SOURCE, 1, JSON.stringify({ project: { title: "Other" }, brief: {} }),
     JSON.stringify({ ...finalReviewState(), scenes: [], packages: [] }), JSON.stringify(["video-x"]), JSON.stringify(["task-x"]), 7, LEAD, "2026-11-01T00:00:00.000Z", "2026-11-01T00:00:00.000Z");
   const file = guidanceImage(9);
   const id = createHash("sha256").update(JSON.stringify([OTHER_PROJECT, SOURCE, file.id])).digest("hex");

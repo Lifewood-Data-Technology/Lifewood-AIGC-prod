@@ -3,7 +3,11 @@
 export type BriefLocale = "zh" | "en";
 type RecordValue = Record<string, unknown>;
 export type BriefFile = { id: string; name: string; mimeType?: string; purpose?: string; state?: string; nativeVersionId?: string };
-export type BriefRow = { id: string; label: string; value: string; files: BriefFile[]; children: BriefRow[]; binding?: string; missingRequired?: boolean };
+export type BriefRow = { id: string; label: string; value: string; files: BriefFile[]; children: BriefRow[]; binding?: string; missingRequired?: boolean;
+  /** The frozen field id and, for file fields, the upload purpose, so a view can tell fields apart without a binding. */
+  fieldId?: string; purpose?: string;
+  /** Set on a top-level aspect-ratio row that shows one plain text answer ("" when blank): the only value taken as given. */
+  aspectText?: string };
 export type BriefSection = { id: string; label: string; rows: BriefRow[] };
 const object = (v: unknown): RecordValue => v !== null && typeof v === "object" && !Array.isArray(v) ? v as RecordValue : {};
 const array = (v: unknown): unknown[] => Array.isArray(v) ? v : [];
@@ -28,6 +32,7 @@ const filePurposes = new Map<string, [string, string]>([
   ["manuscript", ["书籍正文或节选", "Book text or excerpt"]],
   ["supplemental-images", ["补充照片", "Supplemental photos"]],
   ["character-reference", ["人物参考图", "Character references"]],
+  ["character-preview", ["人物预览图", "Character preview"]],
   ["style-reference", ["风格参考图", "Visual style references"]],
   ["sample-video", ["示例视频", "Example videos"]],
   ["sample-image", ["示例图片", "Example images"]],
@@ -77,11 +82,14 @@ function boundValue(brief: RecordValue, binding: string, row?: RecordValue): unk
 function specField([binding, zhCN, enUS, kind = "text"]: FieldSpec): RecordValue {
   return { id: binding, binding, label: { zhCN, enUS }, kind, ...(kind === "repeat" ? { fields: characterFields.map(specField) } : {}) };
 }
+/** An answer by field id, read from the answers' own entries only (ids such as "constructor" must not reach the prototype). */
+const own = (values: RecordValue, id: string): unknown => Object.hasOwn(values, id) ? values[id] : undefined;
+
 function visible(field: RecordValue, answers: RecordValue) {
   const condition = object(field.visibleWhen);
   if (!condition.fieldId) return true;
   const id = string(condition.fieldId);
-  const value = answers[id];
+  const value = own(answers, id);
   return String(value ?? "") === string(condition.equalsValue);
 }
 
@@ -97,7 +105,7 @@ export function versionedProductionLanguage(input: unknown): string | undefined 
   if (brief.requirements == null) return undefined; // Prior handoffs carried only the native task language.
   const form = object(brief.requirements), answers = object(form.answers);
   const field = publishedField(array(object(form.definition).groups), "book.contentLanguageId");
-  if (field) return visible(field, answers) && brief.publisherProductionLanguage == null ? string(answers[string(field.id)]) : "";
+  if (field) return visible(field, answers) && brief.publisherProductionLanguage == null ? string(own(answers, string(field.id))) : "";
   return string(brief.publisherProductionLanguage);
 }
 
@@ -110,7 +118,7 @@ export function approvedFileIds(input: unknown): Set<string> | undefined {
     for (const entry of fields) {
       const field = object(entry);
       if (!visible(field, values)) continue;
-      const items = array(values[string(field.id)]);
+      const items = array(own(values, string(field.id)));
       if (field.kind === "repeat") {
         for (const row of items) collect(array(field.fields), object(row));
       } else if (field.kind === "files") {
@@ -132,11 +140,11 @@ export function approvedSceneCharacters(input: unknown): { id: string; name: str
   const groups = array(object(form.definition).groups);
   const cast = publishedField(groups, "creative.characters");
   const nameField = array(cast?.fields).map(object).find(field => field.binding === "character.name");
-  const rows = groups.length ? (cast && visible(cast, answers) ? answers[string(cast.id)] : []) : boundValue(brief, "creative.characters");
+  const rows = groups.length ? (cast && visible(cast, answers) ? own(answers, string(cast.id)) : []) : boundValue(brief, "creative.characters");
   const characters = array(rows).map(item => {
     const row = object(item);
     const id = groups.length ? string(row._rowId) : string(row.id);
-    const name = groups.length ? (nameField && visible(nameField, row) ? string(row[string(nameField.id)]) : "") : string(row.name);
+    const name = groups.length ? (nameField && visible(nameField, row) ? string(own(row, string(nameField.id))) : "") : string(row.name);
     return {id, name: name.trim()};
   });
   return characters.filter(({id, name}) => /^[a-zA-Z0-9_-]{1,100}$/.test(id) && name.length > 0 &&
@@ -144,6 +152,16 @@ export function approvedSceneCharacters(input: unknown): { id: string; name: str
 }
 
 // Future compound answers are user data. Render ordinary values as text, never as media links.
+/** One answer as people read it: a choice's label, Yes or No, a number, or a structured summary. */
+function answerDisplay(field: RecordValue, value: unknown, locale: BriefLocale): string {
+  if (typeof value === "boolean") return locale === "zh" ? value ? "是" : "否" : value ? "Yes" : "No";
+  if (typeof value === "number") return String(value);
+  if (typeof value !== "string") return structuredAnswer(value, locale);
+  const choices = array(field.choices).length ? array(field.choices) : array(field.options);
+  const choice = choices.map(object).find(c => c.id === value || c.value === value);
+  return briefLabel(choice?.label, locale) || value;
+}
+
 function structuredAnswer(value: unknown, locale: BriefLocale, depth = 0): string {
   const check = locale === "zh" ? "请核对原始资料" : "Check source material";
   if (value === null || value === undefined) return "";
@@ -158,13 +176,49 @@ function structuredAnswer(value: unknown, locale: BriefLocale, depth = 0): strin
   return parts.join(" · ");
 }
 
+const isRecord = (value: unknown): value is RecordValue => value !== null && typeof value === "object" && !Array.isArray(value);
+const recordList = (value: unknown): RecordValue[] => Array.isArray(value) ? value.filter(isRecord) : [];
+
+/** Redact retired text receipts at read time, preserving the frozen input for replay and exact matching. */
+export function projectDeseretBrief(input: unknown): RecordValue {
+  if (!isRecord(input)) return {};
+  const brief = structuredClone(input);
+  const form = brief.requirements;
+  if (!isRecord(form) || !isRecord(form.definition)) return brief;
+
+  function visit(fields: RecordValue[], answers: RecordValue[]) {
+    for (const field of fields) {
+      if (field.kind !== "repeat" || typeof field.id !== "string") continue;
+      const id = field.id;
+      const rows = answers.flatMap(answer => recordList(own(answer, id)));
+      const children = recordList(field.fields);
+      const oldPreview = (child: unknown) => isRecord(child) && child.id === "character_preview" && child.kind === "text";
+      if (field.binding === "creative.characters" && Array.isArray(field.fields) && children.some(oldPreview)) {
+        for (const row of rows) delete row.character_preview;
+        for (const row of recordList(field.defaultValue)) delete row.character_preview;
+        for (const preset of recordList(field.presets)) {
+          if (isRecord(preset.values)) delete preset.values.character_preview;
+        }
+        field.fields = field.fields.filter(child => !oldPreview(child));
+      }
+      visit(children, rows);
+    }
+  }
+  const answers = isRecord(form.answers) ? [form.answers] : [];
+  for (const group of recordList(form.definition.groups)) visit(recordList(group.fields), answers);
+  return brief;
+}
+
+/** Answers a versioned brief takes only from its form, never from older snapshot fields. */
+const versionedOnly = ["book.videoDurationId", "book.publishingPlatformIds", "project.distributionFormats"];
+
 export function producerBriefSections(input: unknown, manifest: BriefFile[], locale: BriefLocale): BriefSection[] {
   const brief = object(input), form = object(brief.requirements), answers = object(form.answers);
   const defined = array(object(form.definition).groups);
   const useForm = defined.length > 0;
   const durationField = publishedField(defined, "book.videoDurationId");
   const selectedDuration = useForm
-    ? durationField && visible(durationField, answers) && answers[string(durationField.id)]
+    ? durationField && visible(durationField, answers) && own(answers, string(durationField.id))
     : boundValue(brief, "book.videoDurationId");
   const groups = useForm ? defined : Object.entries(producerFieldMap).map(([id, fields]) => ({ id, fields: fields.map(specField) }));
   const filesById = new Map(manifest.map(f => [f.id, f]));
@@ -177,18 +231,38 @@ export function producerBriefSections(input: unknown, manifest: BriefFile[], loc
       if (!visible(field, values)) return [];
       if (binding === "book.customVideoDuration" && typeof selectedDuration === "string" && selectedDuration && selectedDuration !== "custom") return [];
       if (!useForm && binding.startsWith("voice.") && binding !== "voice.narrationEnabled" && boundValue(brief,"voice.narrationEnabled") === false) return [];
-      const value = useForm ? values[id] : boundValue(brief, binding, character);
+      // A versioned brief never falls back to older snapshot fields for these answers (same rule as producerBoundValues).
+      if (!useForm && brief.requirements != null && versionedOnly.includes(binding)) return [];
+      const value = useForm ? own(values, id) : boundValue(brief, binding, character);
       const blank = value === undefined || value === null || typeof value === "string" && !value.trim() || Array.isArray(value) && !value.length;
       // Show receipt gaps only for fields included in this version and visible for the selected options.
-      const highlightMissing = binding === "book.synopsis" || binding === "creative.characters" || binding === "character.referenceImages";
-      if (blank && !highlightMissing && field.required !== true) return [];
+      const highlightMissing = binding === "book.synopsis" || binding === "creative.characters";
+      // Deseret retired character reference pictures on 2026-11-26. Saved pictures still show; an empty box,
+      // even one an older form version marked required, is not a gap.
+      const retiredReference = binding === "character.referenceImages" || object(field.upload).purpose === "character-reference";
+      const aspectField = useForm && binding === "project.distributionFormats";
+      // Free text only (text, multiline, textarea, or no kind given), without choices: a choice field, even one whose list is
+      // missing, shows its label or answer but is never taken as a plain ratio.
+      const plainField = (field.kind === undefined || ["text", "multiline", "textarea"].includes(string(field.kind)))
+        && !Array.isArray(field.choices) && !Array.isArray(field.options);
+      if (blank && (retiredReference || !aspectField && !highlightMissing && field.required !== true)) return [];
       const key = `${path}/${index}:${id}`;
       const spec = Object.values(producerFieldMap).flat().concat(characterFields).find(s => s[0] === binding);
-      const label = spec && locale === "zh" && briefLabel(field.label,"zh") === spec[2] ? spec[1] : briefLabel(field.label,locale) || spec?.[locale === "zh" ? 1 : 2] || (locale === "zh" ? "制作要求" : "Requirement");
-      const result: BriefRow = { id: key, binding, label, value: "", files: [], children: [] };
+      const purposeLabel = field.kind === "files" ? filePurposes.get(string(object(field.upload).purpose))?.[locale === "zh" ? 0 : 1] : undefined;
+      const label = spec && locale === "zh" && briefLabel(field.label,"zh") === spec[2] ? spec[1] :
+        briefLabel(field.label,locale) || spec?.[locale === "zh" ? 1 : 2] || purposeLabel || (locale === "zh" ? "制作要求" : "Requirement");
+      const purpose = field.kind === "files" ? string(object(field.upload).purpose) || undefined : undefined;
+      const result: BriefRow = { id: key, binding, label, value: "", files: [], children: [], fieldId: id, purpose };
+      if (binding === "project.distributionFormats" && depth === 0 && plainField && (blank || typeof value === "string"))
+        result.aspectText = blank ? "" : String(value).trim();
       if (blank) {
         result.missingRequired = field.required === true;
-        result.value = locale === "zh" ? "本版未提供" : "Not supplied in this version";
+        result.value = aspectField ? (locale === "zh" ? "未指定" : "Not specified")
+          : (locale === "zh" ? "本版未提供" : "Not supplied in this version");
+      } else if (aspectField && plainField && typeof value === "string") {
+        result.value = value;
+      } else if (field.kind === "repeat" && !Array.isArray(value)) {
+        result.value = locale === "zh" ? "此答案无法读取，请核对出版社资料。" : "This answer could not be read. Check the publisher brief.";
       } else if (field.kind === "repeat") {
         result.children = array(value).map((item, n) => {
           const row = object(item), rowId = string(row._rowId) || string(row.id) || String(n + 1);
@@ -197,6 +271,9 @@ export function producerBriefSections(input: unknown, manifest: BriefFile[], loc
           const name = binding === "creative.characters" ? children.find(child => child.binding === "character.name" && !child.missingRequired) : undefined;
           return { id: entryId, label: name?.value || `${label} ${n + 1}`, value: "", files: [], children };
         });
+      } else if (field.kind === "files" && !Array.isArray(value)) {
+        // An older answer that is not a list of files cannot be read; say so instead of dropping it (2026-11-28).
+        result.value = locale === "zh" ? "附件答案无法读取，请核对出版社资料。" : "This attachment answer could not be read. Check the publisher brief.";
       } else if (field.kind === "files") {
         result.files = array(value).map(item => {
           const reference = object(item), fileId = string(item) || string(reference.id);
@@ -213,13 +290,7 @@ export function producerBriefSections(input: unknown, manifest: BriefFile[], loc
         }
       } else {
         const choices = array(field.choices).length ? array(field.choices) : array(field.options);
-        const display = (v: unknown): string => {
-          if (typeof v === "boolean") return locale === "zh" ? v ? "是" : "否" : v ? "Yes" : "No";
-          if (typeof v === "number") return String(v);
-          if (typeof v !== "string") return structuredAnswer(v, locale);
-          const choice = choices.map(object).find(c => c.id === v || c.value === v);
-          return briefLabel(choice?.label,locale) || v;
-        };
+        const display = (v: unknown): string => answerDisplay(field, v, locale);
         const selected = Array.isArray(value) ? value : [value];
         result.value = selected.map(display).filter(Boolean).join("\n");
         if (field.presentation === "audio" || field.presentation === "image" || binding === "project.videoGoalId") {
@@ -308,8 +379,8 @@ export function leadIntakeSummary(sections: BriefSection[], brief: unknown) {
 export function producerBoundValues(input: unknown, binding: string, ...legacyAlternates: unknown[]): unknown[] {
   const brief = object(input), form = object(brief.requirements), answers = object(form.answers);
   const field = publishedField(array(object(form.definition).groups), binding);
-  if (field) return visible(field, answers) ? [answers[string(field.id)]] : [];
-  if (brief.requirements != null && ["book.videoDurationId", "book.publishingPlatformIds", "project.distributionFormats"].includes(binding)) return [];
+  if (field) return visible(field, answers) ? [own(answers, string(field.id))] : [];
+  if (brief.requirements != null && versionedOnly.includes(binding)) return [];
   return [boundValue(brief, binding), ...legacyAlternates];
 }
 
@@ -317,7 +388,39 @@ export function producerBoundValue(input: unknown, binding: string): unknown {
   return producerBoundValues(input, binding)[0];
 }
 
+export function producerAspectRatio(brief: unknown): string {
+  const value = producerBoundValue(brief, "project.distributionFormats");
+  return typeof value === "string" ? value.trim() : "";
+}
+
+/**
+ * The Deseret format to store on the video, and whether it can be taken as given (2026-11-28). It follows what the production
+ * brief shows: one top-level plain text answer is stored as given (current Deseret forms). Anything else the brief shows for
+ * the format (rows, choices, yes/no, files, nested lists, several answers) is stored empty and waits for confirmation, so no
+ * hidden or unapproved words reach the video; the brief keeps showing the original.
+ */
+export function producerAspectFormat(brief: unknown): { text: string; confirmed: boolean } {
+  const shown: BriefRow[] = [];
+  const collect = (rows: BriefRow[]) => { for (const row of rows) { if (row.binding === "project.distributionFormats") shown.push(row); collect(row.children); } };
+  // The brief as the workspace shows it: retired preview text removed first.
+  const projected = projectDeseretBrief(brief);
+  for (const section of producerBriefSections(projected, [], "en")) collect(section.rows);
+  // A visible answer that is there but shows no row (a media field's leftover, for example) is unreadable: never settle it
+  // as empty, so a stored ratio is kept and waits for confirmation.
+  const form = object(projected.requirements), answers = object(form.answers);
+  const present = (value: unknown) => value != null && !(typeof value === "string" && !value.trim()) && !(Array.isArray(value) && !value.length);
+  const unread = array(object(form.definition).groups).flatMap(group => array(object(group).fields).map(object)).some(field =>
+    field.binding === "project.distributionFormats" && visible(field, answers) && present(own(answers, string(field.id)))
+    && !shown.some(row => row.fieldId === string(field.id)));
+  const legacyUnread = projected.requirements == null && !shown.length && present(producerBoundValue(projected, "project.distributionFormats"));
+  if (unread || legacyUnread) return { text: "", confirmed: false };
+  if (!shown.length) return { text: "", confirmed: true };
+  if (shown.length === 1 && shown[0].aspectText !== undefined) return { text: shown[0].aspectText, confirmed: true };
+  return { text: "", confirmed: false };
+}
+
 export function producerDurationSeconds(brief: unknown): number | undefined {
   const value=producerBoundValue(brief,"book.videoDurationId");
-  return typeof value === "string" && /^(15|30|45|60|90|120)s$/.test(value) ? Number(value.slice(0,-1)) : undefined;
+  // Deseret offers 60s, 180s and Custom since 2026-11-26; older projects keep the earlier presets.
+  return typeof value === "string" && /^(15|30|45|60|90|120|180)s$/.test(value) ? Number(value.slice(0,-1)) : undefined;
 }

@@ -21,7 +21,9 @@ import { hasJpegStructure } from "../lib/jpeg-structure";
 import { env, waitUntil } from "../runtime/node-environment";
 import { permissionAllowedForRole, isAdminPermission } from "../lib/account-management";
 import { guardedMutation } from "./mutation-guard";
-import { deseretOutboxStatement, readDeseretState, readableDeseretRequirements } from "./deseret-integration";
+import { editedVideoAspect, storedAspectSource, videoAspectSource, type AspectLink } from "./deseret-video-aspect";
+import { deseretOutboxStatement, readDeseretState } from "./deseret-integration";
+import { projectReadableDeseretRequirements } from "./deseret-brief-projection";
 import { customerMaintenanceScope } from "./customer-access";
 import { businessUnlockedSql, visibleCustomerSql, visibleProjectSql, visibleRequestSql } from "./business-visibility";
 import { liveFolderSql, liveLogicalFileSql, folderDescendantsSql } from "./file-integrity";
@@ -2105,6 +2107,7 @@ function parseProjectVideoInputs(
     priority?: string;
     languages: string[];
   },
+  fromDeseretHandoff = false,
 ) {
   let parsed: unknown = raw;
   if (typeof raw === "string") {
@@ -2168,11 +2171,9 @@ function parseProjectVideoInputs(
       Number.isFinite(parsedDuration) && parsedDuration > 0
         ? Math.min(Math.round(parsedDuration), 86_400)
         : null;
-    const aspectRatio = ["16:9", "9:16", "1:1", "4:5", "21:9"].includes(
-      String(video.aspectRatio),
-    )
-      ? String(video.aspectRatio)
-      : "16:9";
+    const rawRatio = typeof video.aspectRatio === "string" ? video.aspectRatio : "";
+    const aspectRatio = fromDeseretHandoff ? rawRatio.trim()
+      : ["16:9", "9:16", "1:1", "4:5", "21:9"].includes(rawRatio) ? rawRatio : "16:9";
     const requestedPriority = String(video.priority || fallback.priority || "standard");
     const priority = (["standard", "high", "urgent"].includes(
       requestedPriority,
@@ -2566,16 +2567,6 @@ function aggregateWorkflowStatus(
   return priority.find((status) => statuses.includes(status)) ?? statuses[0];
 }
 
-async function projectReadableDeseretRequirements(db: Database, rows: Record<string, unknown>[], projectColumn: string, field: string) {
-  const ids = [...new Set(rows.filter(row => typeof row[field] === "string" && String(row[field]).startsWith("{")).map(row => String(row[projectColumn] || "")).filter(Boolean))];
-  if (!ids.length) return;
-  const snapshots = (await db.prepare("SELECT project_id,snapshot_json FROM deseret_handoff_history WHERE project_id IN (SELECT value FROM json_each(?))").bind(JSON.stringify(ids)).all<{ project_id: string; snapshot_json: string }>()).results;
-  for (const row of rows) {
-    const known = snapshots.filter(snapshot => snapshot.project_id === row[projectColumn]).map(snapshot => JSON.parse(snapshot.snapshot_json));
-    row[field] = readableDeseretRequirements(row[field], known);
-  }
-}
-
 export async function getPlatformData(email: string) {
   const account = await getAccount(email);
   if (!account) return null;
@@ -2617,12 +2608,19 @@ export async function getPlatformData(email: string) {
   await projectReadableDeseretRequirements(db, languages, "project_id", "requirements");
   const projectVideos = ["production", "quality"].includes(account.access)
     ? rawProjectVideos.filter(video => languages.some(task => task.video_id === video.id)) : rawProjectVideos;
+  await projectReadableDeseretRequirements(db, projectVideos, "project_id", "brief");
+  const visibleVideoProjects = [...new Set(projectVideos.map(video => String(video.project_id)))];
+  const aspectLinks = visibleVideoProjects.length ? (await db.prepare(
+    "SELECT id, imported_video_ids, pending_aspect_video_ids FROM deseret_project_links WHERE id IN (SELECT value FROM json_each(?))"
+  ).bind(JSON.stringify(visibleVideoProjects)).all<AspectLink & { id: string }>()).results : [];
+  const linkByProject = new Map(aspectLinks.map(link => [link.id, link]));
   const normalizedVideos = projectVideos.map((video): Record<string, unknown> => {
     const videoLanguages = languages.filter(
       (item) => item.video_id === video.id,
     );
     return {
       ...video,
+      aspect_source: videoAspectSource(String(video.id), linkByProject.get(String(video.project_id))),
       workflow_status: aggregateWorkflowStatus(videoLanguages, "待分配"),
       language_count: videoLanguages.length,
       language_names: videoLanguages
@@ -2979,13 +2977,13 @@ export async function getPlatformData(email: string) {
               .all<Record<string, unknown>>()
           ).results
         : [];
-  await projectReadableDeseretRequirements(db, projectRequests, "project_id", "requirements");
+  await projectReadableDeseretRequirements(db, projectRequests, "project_id", "requirements", true);
   const projectRequestRevisions =
     account.access === "project"
       ? (
           await db
             .prepare(
-              `SELECT revision.*, account.name AS submitted_by_name FROM project_request_revisions revision JOIN project_requests request ON request.id = revision.request_id LEFT JOIN accounts account ON account.email = revision.submitted_by WHERE request.deleted_at IS NULL AND (${visibleRequestSql("request")}) AND (request.pm_email = ? OR request.pm_email IS NULL) ORDER BY revision.created_at DESC`,
+              `SELECT revision.*, request.project_id AS project_id, account.name AS submitted_by_name FROM project_request_revisions revision JOIN project_requests request ON request.id = revision.request_id LEFT JOIN accounts account ON account.email = revision.submitted_by WHERE request.deleted_at IS NULL AND (${visibleRequestSql("request")}) AND (request.pm_email = ? OR request.pm_email IS NULL) ORDER BY revision.created_at DESC`,
             )
             .bind(account.email)
             .all<Record<string, unknown>>()
@@ -2994,12 +2992,13 @@ export async function getPlatformData(email: string) {
         ? (
             await db
               .prepare(
-                `SELECT revision.*, account.name AS submitted_by_name FROM project_request_revisions revision JOIN project_requests request ON request.id = revision.request_id LEFT JOIN accounts account ON account.email = revision.submitted_by WHERE request.deleted_at IS NULL AND (${visibleRequestSql("request")}) AND request.sales_email = ? ORDER BY revision.created_at DESC`,
+                `SELECT revision.*, request.project_id AS project_id, account.name AS submitted_by_name FROM project_request_revisions revision JOIN project_requests request ON request.id = revision.request_id LEFT JOIN accounts account ON account.email = revision.submitted_by WHERE request.deleted_at IS NULL AND (${visibleRequestSql("request")}) AND request.sales_email = ? ORDER BY revision.created_at DESC`,
               )
               .bind(account.email)
               .all<Record<string, unknown>>()
           ).results
         : [];
+  await projectReadableDeseretRequirements(db, projectRequestRevisions, "project_id", "requirements", true);
   const requestAccessClause =
     account.access === "project"
       ? { sql: `request.deleted_at IS NULL AND (${visibleRequestSql("request")}) AND (request.pm_email = ? OR request.pm_email IS NULL)`, values: [account.email] }
@@ -8725,7 +8724,7 @@ export async function runWorkflowAction(
       dueDate: payload.dueDate,
       priority: payload.priority,
       languages: selectedLanguages.map((item) => item.code),
-    });
+    }, typeof projectCreated === "function");
     const projectId = crypto.randomUUID();
     const projectCode = businessCode("PRJ");
     const localizedTitle = bilingualProjectTitle(
@@ -8942,9 +8941,25 @@ export async function runWorkflowAction(
     const revision = Number(payload.expectedRevision);
     if (!Number.isSafeInteger(revision) || revision !== Number(target.revision)) throw new PublicError("This record was updated. Refresh before saving.", 409);
     const statements: DatabaseStatement[] = [];
+    let sourceGuard = "";
+    const sourceValues: (string | null)[] = [];
     if (isVideo) {
-      const name = validBusinessTitle(payload.name || ""), duration = Number(payload.durationSeconds), ratio = payload.aspectRatio;
-      if (!Number.isInteger(duration) || duration < 1 || duration > 7200 || !["16:9", "9:16", "1:1"].includes(ratio)) throw new PublicError("Choose a valid duration and aspect ratio.");
+      const name = validBusinessTitle(payload.name || "");
+      const projectId = String(target.project_id);
+      const link = await db.prepare("SELECT imported_video_ids, pending_aspect_video_ids FROM deseret_project_links WHERE id=?").bind(projectId).first<AspectLink>();
+      const source = storedAspectSource(id, link);
+      const ratio = editedVideoAspect(payload, String(target.aspect_ratio), source);
+      const retainDuration = source !== "manual" && (!Object.hasOwn(payload, "durationSeconds") ||
+        payload.durationSeconds === (target.duration_seconds == null ? "" : String(target.duration_seconds)));
+      const duration = retainDuration && target.duration_seconds == null ? null : Number(retainDuration ? target.duration_seconds : payload.durationSeconds);
+      if (!retainDuration && (duration === null || !Number.isInteger(duration) || duration < 1 || duration > 7200)) throw new PublicError("Choose a valid duration and aspect ratio.");
+      sourceValues.push(projectId);
+      if (link) {
+        sourceGuard = " AND EXISTS (SELECT 1 FROM deseret_project_links WHERE id=? AND imported_video_ids=? AND pending_aspect_video_ids=?)";
+        sourceValues.push(link.imported_video_ids, link.pending_aspect_video_ids);
+      } else {
+        sourceGuard = " AND NOT EXISTS (SELECT 1 FROM deseret_project_links WHERE id=?)";
+      }
       if (await db.prepare("SELECT id FROM project_videos WHERE project_id=? AND id<>? AND lower(name)=lower(?)").bind(target.project_id, id, name).first()) throw new PublicError("A video with this name already exists in the project.");
       statements.push(db.prepare("UPDATE project_videos SET name=?, name_zh=?, name_en=?, duration_seconds=?, aspect_ratio=?, revision=revision+1, updated_at=? WHERE id=? AND revision=?").bind(name,name,name,duration,ratio,now,id,revision));
     } else {
@@ -8953,7 +8968,7 @@ export async function runWorkflowAction(
     }
     statements.push(prepareAuditStatement(db, "INSERT INTO audit_logs (action,actor_email,subject,details,created_at) VALUES (?,?,?,?,?)").bind(action,actor.email,id,isVideo?payload.name:`${payload.dueDate}; ${payload.requirements || ""}`,now));
     const authority = await authorityGuard("projects.manage");
-    await guardedMutation(db,`${authority.sql} AND EXISTS (SELECT 1 FROM ${table} item JOIN projects p ON p.id=item.project_id JOIN clients c ON c.id=p.client_id WHERE item.id=? AND item.revision=? AND p.status NOT IN ('已归档','已终止') AND c.deleted_at IS NULL AND c.status<>'Disabled')`,[...authority.values,id,revision],statements);
+    await guardedMutation(db,`${authority.sql} AND EXISTS (SELECT 1 FROM ${table} item JOIN projects p ON p.id=item.project_id JOIN clients c ON c.id=p.client_id WHERE item.id=? AND item.revision=? AND p.status NOT IN ('已归档','已终止') AND c.deleted_at IS NULL AND c.status<>'Disabled')${sourceGuard}`,[...authority.values,id,revision,...sourceValues],statements);
     return { ok:true };
   }
   if (action === "project.video.add") {

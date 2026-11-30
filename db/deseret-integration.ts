@@ -1,4 +1,7 @@
 import { deseretHandoverFiles } from "./deseret-handover-files";
+import { parseVideoIdList } from "./deseret-video-aspect";
+import { productionRequirements, projectDeseretBrief } from "./deseret-brief-projection";
+export { productionRequirements, readableDeseretRequirements } from "./deseret-brief-projection";
 import { finalSubmissionEvidenceSql } from "./deseret-final-provenance";
 import { archiveClosedStatuses, isStoryboardFileVersion, scopeDeseretReview, storyboardRevisionScopeChanged } from "../lib/deseret-workspace";
 import { createHash, randomUUID } from "node:crypto";
@@ -10,7 +13,7 @@ import { prepareAuditStatement } from "./audit-write";
 import { PublicError } from "../lib/security-controls";
 import { progressEditableStatuses } from "../lib/task-file-access";
 import { validCalendarDate } from "../lib/employee-workflow";
-import { approvedFileIds, approvedSceneCharacters, producerBoundValue, producerBoundValues, producerDurationSeconds, versionedProductionLanguage } from "../lib/deseret-producer-brief";
+import { approvedFileIds, approvedSceneCharacters, producerAspectFormat, producerBoundValue, producerDurationSeconds, versionedProductionLanguage } from "../lib/deseret-producer-brief";
 import { integrationBodyHash, validateHandoffManifest, type HandoffMaterial, type IntegrationConfig, type IntegrationEnvelope } from "../lib/deseret-integration-contract";
 import { revisionFrameKind } from "../lib/deseret-frame-media";
 import { joinedSceneScript, nextSceneVersion, optionalSceneScript, type DeseretFeedback, type DeseretIntegrationState, type DeseretPublishedFile, type DeseretReviewPackage, type DeseretRevisionFrame, type DeseretWorkspace } from "../lib/deseret-workspace";
@@ -82,28 +85,6 @@ async function previousResponse(db: Database, id: string, sender: string, hash: 
   if (row.sender !== sender || row.payload_hash !== hash) reject("Integration event identity mismatch.", "DESERET_REPLAY_CONFLICT", 409);
   if (row.state !== "complete") reject("Integration event is awaiting reconciliation.", "DESERET_UNCONFIRMED", 409);
   return JSON.parse(String(row.response_json));
-}
-
-export function productionRequirements(brief: unknown, fallbackTitle: string) {
-  const source = object(brief) ? brief : {};
-  const project = object(source.project) ? source.project : {};
-  const creative = object(source.creative) ? source.creative : {};
-  const paragraphs = [...producerBoundValues(source,"book.synopsis", source.story), producerBoundValue(source,"project.conceptNotes"),
-    ...producerBoundValues(source,"direction.coreMessage", project.coreMessage, creative.coreMessage),
-    producerBoundValue(source,"direction.requiredScenes"), producerBoundValue(source,"direction.authorPreferences"),
-    producerBoundValue(source,"direction.avoidContent"), producerBoundValue(source,"direction.closingMessage"),
-    producerBoundValue(source,"direction.vision"), producerBoundValue(source,"book.sellingPoint")]
-    .filter((value): value is string => typeof value === "string" && Boolean(value.trim()))
-    .map(value => value.trim());
-  return [...new Set(paragraphs)].join("\n\n") || fallbackTitle;
-}
-
-export function readableDeseretRequirements(value: unknown, snapshots: unknown[]) {
-  if (typeof value !== "string") return value;
-  const known = snapshots.find(snapshot => object(snapshot) && object(snapshot.brief) && JSON.stringify(snapshot.brief) === value);
-  if (!object(known)) return value;
-  const project = object(known.project) ? known.project : {};
-  return productionRequirements(known.brief, typeof project.title === "string" ? project.title : "");
 }
 
 function serviceAuditStatement(db: Database, projectId: string, envelope: IntegrationEnvelope, effectiveOwner: string, at: string) {
@@ -269,6 +250,16 @@ export function createDeseretIntegrationService(deps: IntegrationDependencies) {
     const hash = integrationBodyHash(rawBody);
     const replay = await previousResponse(db, envelope.eventId, "deseret", hash);
     if (replay) return replay;
+    try {
+      return await applyHandoff(envelope, validated, hash);
+    } catch (error) {
+      const duplicate = await previousResponse(db, envelope.eventId, "deseret", hash);
+      if (duplicate) return duplicate;
+      throw error;
+    }
+  }
+
+  async function applyHandoff(envelope: IntegrationEnvelope, validated: HandoffMaterial[], hash: string) {
     const payload = envelope.payload;
     const approvedIds = approvedFileIds(payload.brief);
     if (approvedIds && (validated.length !== approvedIds.size || validated.some(file => !approvedIds.has(file.id)) ||
@@ -282,6 +273,7 @@ export function createDeseretIntegrationService(deps: IntegrationDependencies) {
       reject("The task language must match the publisher selection.", "DESERET_LANGUAGE_MISMATCH", 422);
     const requirements = productionRequirements(payload.brief, String(project.title));
     const durationSeconds = producerDurationSeconds(payload.brief);
+    const aspectFormat = producerAspectFormat(payload.brief);
     const version = Number(payload.submissionVersion);
     const at = now();
     const due = typeof project.dueDate === "string" ? project.dueDate : new Date(Date.parse(at) + config.intakeDueDays * 86400000).toISOString().slice(0, 10);
@@ -292,7 +284,9 @@ export function createDeseretIntegrationService(deps: IntegrationDependencies) {
       if (state.intake !== "needsSupplement" || state.packages.length || version <= Number(existing.submission_version))
         reject("A newer approved submission requires an explicit supplemental request.", "DESERET_SOURCE_CONFLICT", 409);
       const context = await deps.serviceProjectContext(String(existing.id));
-      const taskRows = (await db.prepare("SELECT id,video_id,language_code FROM language_projects WHERE project_id=? AND status<>'已终止' ORDER BY id").bind(existing.id).all<Row>()).results;
+      const taskRows = (await db.prepare(`SELECT id,video_id,language_code,
+        (SELECT COUNT(*) FROM project_videos WHERE project_id=?) AS video_count
+        FROM language_projects WHERE project_id=? AND status<>'已终止' ORDER BY id`).bind(existing.id, existing.id).all<Row>()).results;
       const actualLanguages = [...new Set(taskRows.map(task => String(task.language_code)))].sort();
       const requestedLanguages = [...new Set(project.languageCodes as string[])].sort();
       if (JSON.stringify(actualLanguages) !== JSON.stringify(requestedLanguages)) reject("Align the native project's language tasks with the approved language selection, then retry this handoff.", "DESERET_LANGUAGE_CHANGE_REQUIRED", 422);
@@ -301,13 +295,52 @@ export function createDeseretIntegrationService(deps: IntegrationDependencies) {
       const taskIds = taskRows.map(task => String(task.id));
       const nextDue = typeof project.dueDate === "string" ? due : String(context.project.due_date);
       const response = { accepted: true, eventId: envelope.eventId, aigcProjectId: existing.id, sourceRevision: envelope.sourceRevision };
-      await guardedMutation(db, `${context.access.sql} AND EXISTS (SELECT 1 FROM deseret_project_links WHERE id=? AND revision=?)`, [...context.access.values, String(existing.id), Number(existing.revision)], [
-        db.prepare("UPDATE deseret_project_links SET source_revision=?,submission_version=?,snapshot_json=?,state_json=?,native_video_ids=?,native_task_ids=?,revision=revision+1,updated_at=? WHERE id=?").bind(envelope.sourceRevision, version, JSON.stringify(payload), JSON.stringify(next), JSON.stringify(videoIds), JSON.stringify(taskIds), at, existing.id),
+      const projectId = String(existing.id);
+      const videoCount = Number(taskRows[0].video_count);
+      const taskMapping = taskRows.map(task => [task.id, task.video_id, task.language_code]);
+      const guards = [context.access.sql, "EXISTS (SELECT 1 FROM deseret_project_links WHERE id=? AND revision=?)",
+        "(SELECT COUNT(*) FROM project_videos WHERE project_id=?)=?",
+        "(SELECT COUNT(*) FROM language_projects WHERE project_id=? AND status<>'已终止')=?",
+        `NOT EXISTS (SELECT 1 FROM json_each(?) expected WHERE NOT EXISTS (
+          SELECT 1 FROM language_projects live WHERE live.project_id=? AND live.status<>'已终止'
+          AND live.id=json_extract(expected.value,'$[0]') AND live.video_id=json_extract(expected.value,'$[1]')
+          AND live.language_code=json_extract(expected.value,'$[2]')))`];
+      const guardValues = [...context.access.values, projectId, Number(existing.revision), projectId, videoCount,
+        projectId, taskRows.length, JSON.stringify(taskMapping), projectId];
+      const importedIds = parseVideoIdList(existing.imported_video_ids);
+      const pendingIds = parseVideoIdList(existing.pending_aspect_video_ids);
+      const videoStatements: DatabaseStatement[] = [];
+      let pending = existing.pending_aspect_video_ids;
+      if (importedIds?.length === 1 && pendingIds) {
+        const imported = await db.prepare("SELECT id,aspect_ratio,duration_seconds,revision FROM project_videos WHERE project_id=? AND id=?")
+          .bind(projectId, importedIds[0]).first<{ id: string; aspect_ratio: string; duration_seconds: number | null; revision: number }>();
+        if (imported) {
+          guards.push("EXISTS (SELECT 1 FROM project_videos WHERE project_id=? AND id=? AND revision=?)");
+          guardValues.push(projectId, imported.id, imported.revision);
+          // Same rule as the first handoff: only a value the brief shows as one plain text answer replaces the stored ratio.
+          const validAspect = aspectFormat.confirmed;
+          const ratio = validAspect ? aspectFormat.text : imported.aspect_ratio;
+          const syncDuration = videoCount === 1 && videoIds.length === 1 && videoIds[0] === imported.id &&
+            producerBoundValue(payload.brief, "book.videoDurationId") !== undefined;
+          const duration = syncDuration ? durationSeconds ?? null : imported.duration_seconds;
+          const resolving = validAspect && pendingIds.includes(imported.id);
+          if (resolving) pending = JSON.stringify(pendingIds.filter(id => id !== imported.id));
+          // A value that cannot be confirmed keeps the stored ratio, and the video waits for confirmation.
+          const marking = !validAspect && !pendingIds.includes(imported.id);
+          if (marking) pending = JSON.stringify([...pendingIds, imported.id]);
+          // Either change of the waiting state moves the revision, so an edit opened before it cannot save.
+          if (ratio !== imported.aspect_ratio || duration !== imported.duration_seconds || resolving || marking)
+            videoStatements.push(db.prepare(`UPDATE project_videos SET aspect_ratio=?,duration_seconds=?,revision=revision+1,updated_at=?
+              WHERE project_id=? AND id=? AND revision=?`).bind(ratio, duration, at, projectId, imported.id, imported.revision));
+        }
+      }
+      await guardedMutation(db, guards.join(" AND "), guardValues, [
+        db.prepare("UPDATE deseret_project_links SET source_revision=?,submission_version=?,snapshot_json=?,state_json=?,native_video_ids=?,native_task_ids=?,pending_aspect_video_ids=?,revision=revision+1,updated_at=? WHERE id=?").bind(envelope.sourceRevision, version, JSON.stringify(payload), JSON.stringify(next), JSON.stringify(videoIds), JSON.stringify(taskIds), pending, at, existing.id),
         db.prepare("INSERT INTO deseret_handoff_history(id,project_id,source_revision,submission_version,snapshot_json,received_at) VALUES(?,?,?,?,?,?)").bind(randomUUID(), existing.id, envelope.sourceRevision, version, JSON.stringify(payload), at),
         db.prepare("UPDATE deseret_material_tasks SET state='superseded',updated_at=? WHERE project_id=? AND direction='deseret_to_aigc' AND state<>'ready'").bind(at, existing.id),
         db.prepare("UPDATE deseret_outbox SET state='superseded',updated_at=? WHERE project_id=? AND source_revision<>? AND state<>'delivered'").bind(at, existing.id, envelope.sourceRevision),
         db.prepare("UPDATE projects SET specification=?,due_date=?,updated_at=?,revision=revision+1 WHERE id=?").bind(requirements, nextDue, at, existing.id),
-        ...(producerBoundValue(payload.brief,"book.videoDurationId") !== undefined && videoIds.length === 1 ? [db.prepare("UPDATE project_videos SET duration_seconds=?,updated_at=? WHERE id=? AND project_id=?").bind(durationSeconds ?? null,at,videoIds[0],existing.id)] : []),
+        ...videoStatements,
         db.prepare("UPDATE language_projects SET requirements=?,due_date=?,updated_at=?,revision=revision+1 WHERE project_id=? AND status NOT IN ('已交付','已归档','已终止')").bind(requirements, nextDue, at, existing.id),
         ...materialStatements(db, String(existing.id), envelope.sourceRevision, validated, at),
         responseStatement(db, envelope.eventId, "deseret", String(existing.id), hash, response, at),
@@ -319,31 +352,29 @@ export function createDeseretIntegrationService(deps: IntegrationDependencies) {
     }
     const state = initialState(validated.length === 0);
     let response: Row | undefined;
-    try {
-      const reference = createHash("sha256").update(envelope.projectId).digest("hex").slice(0, 12);
-      const nativeTitle = Array.from(String(project.title), character => {
-        const code = character.codePointAt(0)!;
-        return code < 32 || (code >= 127 && code <= 159) || code === 8232 || code === 8233 ? " " : character;
-      }).join("").trim().slice(0, 60).replace(/[\uD800-\uDBFF]$/, "");
-      await deps.createNativeProject({ clientId: config.clientId, name: `${nativeTitle} · DB-${reference}`, requirements, dueDate: due, languages: JSON.stringify(project.languageCodes), priority: "standard",
-        ...(durationSeconds !== undefined ? {videos:JSON.stringify([{name:nativeTitle,brief:requirements,dueDate:due,languages:project.languageCodes,durationSeconds}])} : {}) }, input => {
-        response = { accepted: true, eventId: envelope.eventId, aigcProjectId: input.projectId, sourceRevision: envelope.sourceRevision };
-        return [
-          db.prepare("INSERT INTO deseret_project_links (id,deseret_project_id,source_revision,submission_version,snapshot_json,state_json,native_video_ids,native_task_ids,revision,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,1,?,?,?)")
-            .bind(input.projectId, envelope.projectId, envelope.sourceRevision, version, JSON.stringify(payload), JSON.stringify(state), JSON.stringify(input.videoIds), JSON.stringify(input.languageIds), config.intakeOwnerEmail, at, at),
-          db.prepare("INSERT INTO deseret_handoff_history(id,project_id,source_revision,submission_version,snapshot_json,received_at) VALUES(?,?,?,?,?,?)").bind(randomUUID(), input.projectId, envelope.sourceRevision, version, JSON.stringify(payload), at),
-          ...materialStatements(db, input.projectId, envelope.sourceRevision, validated, at),
-          responseStatement(db, envelope.eventId, "deseret", input.projectId, hash, response, at),
-          serviceAuditStatement(db, input.projectId, envelope, config.intakeOwnerEmail, at),
-          deseretOutboxStatement(db, input.projectId, envelope.projectId, envelope.sourceRevision, "project.accepted", { aigcProjectId: input.projectId, videoIds: input.videoIds, languageTaskIds: input.languageIds, submissionVersion: version, intakeState: "pending" }, at),
-          ...(validated.length ? [] : [deseretOutboxStatement(db, input.projectId, envelope.projectId, envelope.sourceRevision, "materials.ready", { direction: "deseret_to_aigc" }, at)]),
-        ];
-      });
-    } catch (error) {
-      const duplicate = await previousResponse(db, envelope.eventId, "deseret", hash);
-      if (duplicate) return duplicate;
-      throw error;
-    }
+    const reference = createHash("sha256").update(envelope.projectId).digest("hex").slice(0, 12);
+    const nativeTitle = Array.from(String(project.title), character => {
+      const code = character.codePointAt(0)!;
+      return code < 32 || (code >= 127 && code <= 159) || code === 8232 || code === 8233 ? " " : character;
+    }).join("").trim().slice(0, 60).replace(/[\uD800-\uDBFF]$/, "");
+    await deps.createNativeProject({ clientId: config.clientId, name: `${nativeTitle} · DB-${reference}`, requirements, dueDate: due, languages: JSON.stringify(project.languageCodes), priority: "standard",
+      videos: JSON.stringify([{ name: nativeTitle, brief: requirements, dueDate: due, languages: project.languageCodes, aspectRatio: aspectFormat.text, durationSeconds: durationSeconds ?? null }]) }, input => {
+      if (input.videoIds.length !== 1) reject("The handoff requires one native video.", "DESERET_UNCONFIRMED", 409);
+      response = { accepted: true, eventId: envelope.eventId, aigcProjectId: input.projectId, sourceRevision: envelope.sourceRevision };
+      return [
+        db.prepare("INSERT INTO deseret_project_links (id,deseret_project_id,source_revision,submission_version,snapshot_json,state_json,native_video_ids,native_task_ids,imported_video_ids,pending_aspect_video_ids,revision,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,1,?,?,?)")
+          .bind(input.projectId, envelope.projectId, envelope.sourceRevision, version, JSON.stringify(payload), JSON.stringify(state), JSON.stringify(input.videoIds), JSON.stringify(input.languageIds), JSON.stringify(input.videoIds),
+            // One plain text answer is stored as given; no shown answer stores "" as settled. Anything else is stored empty
+            // and waits for confirmation, like an unproven ratio after 0012.
+            aspectFormat.confirmed ? "[]" : JSON.stringify(input.videoIds), config.intakeOwnerEmail, at, at),
+        db.prepare("INSERT INTO deseret_handoff_history(id,project_id,source_revision,submission_version,snapshot_json,received_at) VALUES(?,?,?,?,?,?)").bind(randomUUID(), input.projectId, envelope.sourceRevision, version, JSON.stringify(payload), at),
+        ...materialStatements(db, input.projectId, envelope.sourceRevision, validated, at),
+        responseStatement(db, envelope.eventId, "deseret", input.projectId, hash, response, at),
+        serviceAuditStatement(db, input.projectId, envelope, config.intakeOwnerEmail, at),
+        deseretOutboxStatement(db, input.projectId, envelope.projectId, envelope.sourceRevision, "project.accepted", { aigcProjectId: input.projectId, videoIds: input.videoIds, languageTaskIds: input.languageIds, submissionVersion: version, intakeState: "pending" }, at),
+        ...(validated.length ? [] : [deseretOutboxStatement(db, input.projectId, envelope.projectId, envelope.sourceRevision, "materials.ready", { direction: "deseret_to_aigc" }, at)]),
+      ];
+    });
     if (!response) reject("Native project creation did not commit the integration mapping.", "DESERET_UNCONFIRMED", 409);
     return response;
   }
@@ -589,7 +620,7 @@ export function createDeseretIntegrationService(deps: IntegrationDependencies) {
       ...(role === "lead" && storyboardDrafts ? { storyboardDraftCount: storyboardDrafts.filter(draft => openTaskIds.has(draft.languageTaskId)).length } : {}),
       ...(role === "producer" && storyboardDrafts ? { storyboardBatchEditing: true } : {}),
       projectId, projectTitle: object(snapshot.project) && typeof snapshot.project.title === "string" ? snapshot.project.title : String(context.project.name), deseretProjectId: String(row.deseret_project_id), sourceRevision: String(row.source_revision), submissionVersion: Number(row.submission_version), role,
-      brief: object(snapshot.brief) ? snapshot.brief : {}, materialManifest: materials.filter(item => item.package_id == null)
+      brief: projectDeseretBrief(snapshot.brief), materialManifest: materials.filter(item => item.package_id == null)
         .map(item => ({ ...JSON.parse(String(item.manifest_json)), ...receipt(item) })),
       tasks: taskRows.map(task => ({ id: String(task.id), videoId: String(task.video_id), language: String(task.language), languageCode: String(task.language_code), status: String(task.status), editorEmail: task.editor_email ? String(task.editor_email) : undefined, reviewerEmail: task.reviewer_email ? String(task.reviewer_email) : undefined })),
       fileCandidates: files.map(file => ({ id: file.id, version: file.version, name: file.name, languageTaskId: file.languageTaskId, size: file.size, mimeType: file.mimeType, sha256: file.sha256, qualityPassed: file.qualityPassed, finalSubmission: file.finalSubmission || previouslyPublishedFinal(state, file), storageReady: file.storageReady })), actions,

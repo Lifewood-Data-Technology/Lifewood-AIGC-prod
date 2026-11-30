@@ -26,6 +26,33 @@ const source = {
   },
 };
 
+test("a selected preview needs both its current frozen authorization and the project-files prefix", async () => {
+  const selected = { ...source, sourceRevision: "v2", file: { ...source.file, id: "selected-preview",
+    objectKey: `project-files/owner/book/selected-preview/${digest}` } };
+  const config = { bucket: "publisher-test", storageProfileId: selected.file.storageProfileId,
+    sourcePrefixes: ["project-files/"], reviewPrefix: "reviews/" };
+  let reads = 0;
+  const authorize = createSourceAuthorizer(publisher, async (_url, options) => {
+    const { requestId, ...requested } = JSON.parse(String(options?.body));
+    if (requested.sourceRevision !== selected.sourceRevision) return new Response(null, { status: 404 });
+    assert.deepEqual(requested, selected);
+    return Response.json({ authorized: true, requestId });
+  });
+  const execute = createExecutor(config, { async send() {
+    reads++;
+    return { ContentLength: payload.length, ETag: '"pinned"', Metadata: { "lifewood-sha256": digest } };
+  } }, fetch, authorize);
+  const head = (identity: typeof selected) => execute({ op: "head", direction: "deseret_to_aigc",
+    key: identity.file.objectKey, source: identity }, new AbortController().signal);
+  assert.equal((await head(selected)).ETag, '"pinned"');
+  assert.equal(reads, 1);
+  await assert.rejects(head({ ...selected, sourceRevision: "v1" }), { code: "SOURCE_NOT_AUTHORIZED" });
+  assert.equal(reads, 1);
+  await assert.rejects(head({ ...selected, file: { ...selected.file, objectKey: selected.file.objectKey.replace("project-files/", "other/") } }),
+    { code: "OUTSIDE_SCOPE" });
+  assert.equal(reads, 1);
+});
+
 test("relay control accepts only the matching signed body, identity and time window", () => {
   const body = JSON.stringify({ op: "head", key: source.file.objectKey });
   const requestId = "request-123";

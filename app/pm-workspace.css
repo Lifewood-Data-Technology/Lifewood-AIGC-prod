@@ -2,6 +2,20 @@
 html:has(.pm-workspace) { scrollbar-gutter:stable; }
 .pm-workspace { color:var(--text); min-width:0; --pm-space:1rem; --pm-panel-line:color-mix(in srgb,#034e34 18%,var(--line)); --pm-panel-radius:14px; }
 .pm-workspace :where(button,input,select,textarea) { font:inherit; }
+.video-aspect, .video-aspect-value { min-inline-size:0; max-inline-size:100%; }
+.video-aspect { display:block; }
+.video-aspect-value { white-space:pre-wrap; overflow-wrap:anywhere; }
+.video-aspect > small { display:block; overflow-wrap:anywhere; }
+.pm-workspace .pm-form-grid > [data-video-aspect] { display:grid; gap:.35rem; align-content:start; }
+.video-aspect-note { color:var(--muted); overflow-wrap:anywhere; }
+/* An older ratio may be several lines of free text; show it whole in the closed select. */
+.pm-workspace [data-video-aspect] .select-trigger { height:auto; white-space:normal; text-align:start; }
+.pm-workspace [data-video-aspect] .select-value { white-space:pre-wrap; overflow-wrap:anywhere; text-overflow:clip; }
+.ai-deliverable-meta .video-aspect-value { padding:0; background:transparent; }
+.pm-workspace .pm-video > header > div:first-child,
+.project-video-task-heading > div:first-child,
+.pm-workspace .pm-form-grid > [data-video-aspect],
+.ai-deliverable-list article > div { min-inline-size:0; max-inline-size:100%; }
 .pm-workspace :where(button) { display:inline-flex; align-items:center; justify-content:center; gap:.4rem; border:1px solid var(--line); border-radius:.625rem; padding:.55rem .85rem; min-height:2.6rem; background:var(--surface); color:var(--accent); cursor:pointer; white-space:nowrap; box-shadow:none; }
 .pm-workspace button:hover:not(:disabled) { background:var(--surface-2); }
 .pm-workspace button:disabled { opacity:.45; cursor:not-allowed; }

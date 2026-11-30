@@ -39,6 +39,7 @@ import DialogSections from "./DialogSections";
 import ConfirmationDialog from "./ConfirmationDialog";
 import TemporaryCredentialCopy from "./TemporaryCredentialCopy";
 import ProjectManagementWorkspace, { ProjectFileActions } from "./ProjectManagementWorkspace";
+import { VideoAspect } from "./VideoAspect";
 import EditorTaskWorkspace from "./EditorTaskWorkspace";
 import DeseretProductionPanel from "./DeseretProductionPanel";
 import EditorTaskList, {type EditorTaskListSnapshot} from "./EditorTaskList";
@@ -724,6 +725,8 @@ function localizedError(message: string, locale: Locale) {
   // UI success notices and already-localized errors are not English errors.
   if (/\p{Script=Han}/u.test(message)) return message;
   const mappings: Array<[string, string]> = [
+    ["the aspect ratio is managed by deseret", "画幅由 Deseret 管理。"],
+    ["confirm the video source before changing its aspect ratio", "请先确认视频来源，再修改画幅。"],
     ["upload destination changed", "上传目标已发生变化，请刷新核对目标后重新上传。"],
     ["upload capacity or account quota", "当前上传并发或暂存配额已满，请完成、核对或取消未完成的上传后重试。"],
     ["upload is still processing", "原上传仍在处理中，请稍后核对，不要重复上传。"],
@@ -6240,9 +6243,7 @@ function ProjectRequestsPage({
                                         {n(item.durationSeconds) ? (
                                           <span>{n(item.durationSeconds)}s</span>
                                         ) : null}
-                                        {s(item.aspectRatio) ? (
-                                          <span>{s(item.aspectRatio)}</span>
-                                        ) : null}
+                                        <VideoAspect value={item.aspectRatio} locale={locale} />
                                         {languages.map((code) => (
                                           <span key={code}>
                                             {projectLanguageOptions.find(
@@ -10892,8 +10893,8 @@ function ProjectDetailPage({
                           </span>
                           <strong>{s(video.name)}</strong>
                           <small>
+                            <VideoAspect value={video.aspect_ratio} source={video.aspect_source} locale={locale} />
                             {[
-                              s(video.aspect_ratio),
                               n(video.duration_seconds)
                                 ? `${n(video.duration_seconds)}s`
                                 : "",

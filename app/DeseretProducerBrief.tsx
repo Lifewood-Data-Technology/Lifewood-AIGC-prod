@@ -62,6 +62,10 @@ function receiptStatus(state: BriefFile["state"], zh: boolean) {
   }
 }
 
+/** Short answers shown beside a character's name instead of as rows: legacy bindings, and the frozen Deseret field ids. */
+const characterFacts = new Set(["character.roleTypeId", "character.ageRangeId", "character.genderId"]);
+const characterFactFields = new Set(["character_type", "animal_species", "animal_age", "animal_sex", "imaginary_age"]);
+
 export default function DeseretProducerBrief({ brief, files, locale, leadView = false }: {
   brief: unknown;
   files: BriefFile[];
@@ -80,9 +84,48 @@ export default function DeseretProducerBrief({ brief, files, locale, leadView = 
       <dd className="deseret-production-script">
         {row.value}
         {row.files.length > 0 && <DeseretBriefFiles files={row.files} visible={visible} locale={locale} />}
-        {row.children.length > 0 && renderRows(row.children, visible)}
+        {row.binding === "creative.characters" && row.children.length > 0 ? renderCast(row.children, visible)
+          : row.children.length > 0 && renderRows(row.children, visible)}
       </dd>
     </div>)}</dl>;
+  }
+
+  /**
+   * One card per character (2026-11-28): the picture, name and short facts come first, then the descriptions, so people with
+   * similar names read as separate characters. The name is the card title; a missing required name stays visible as a gap.
+   */
+  function renderCast(entries: BriefRow[], visible: boolean) {
+    return <ol className="deseret-cast">{entries.map(entry => {
+      // The picture comes from the preview field itself. Only that file leaves the details; other files in the row, and the
+      // same picture in another field (such as older reference pictures), stay where the form put them.
+      // The first preview field that holds a file; an unreadable one before it stays in the details as a check note.
+      const previewRow = entry.children.find(row => row.purpose === "character-preview" && row.files.length)
+        ?? entry.children.find(row => row.purpose === "character-preview");
+      const preview = previewRow?.files[0];
+      const facts = entry.children.filter(row => (characterFacts.has(row.binding ?? "") || characterFactFields.has(row.fieldId ?? ""))
+        && row.value && !/[\r\n\u2028\u2029]/.test(row.value) && row.value.length <= 24 && !row.missingRequired && !row.children.length && !row.files.length);
+      const details = entry.children.flatMap(row => {
+        if (facts.includes(row) || (row.binding === "character.name" && !row.missingRequired)) return [];
+        // Without a picture the row stays as it is, so an empty required preview still reads as a gap.
+        if (row !== previewRow || !preview) return [row];
+        const rest = row.files.filter(file => file !== preview);
+        return rest.length ? [{ ...row, files: rest }] : [];
+      });
+      const awaiting = preview?.state === "pending" || preview?.state === "running";
+      return <li key={entry.id}>
+        <div className="deseret-cast-portrait">
+          {preview?.state === "ready" && preview.nativeVersionId
+            ? <DeseretBriefFiles files={[preview]} visible={visible} locale={locale} />
+            : <p>{!preview ? (zh ? "无预览图" : "No preview") : awaiting ? (zh ? "预览图待接收" : "Preview awaiting transfer") : (zh ? "预览图暂不可用" : "Preview unavailable")}</p>}
+        </div>
+        <div className="deseret-cast-body">
+          <h5>{entry.label}</h5>
+          {facts.length > 0 && <ul className="deseret-cast-facts">{facts.map(row =>
+            <li key={row.id}><span className="deseret-cast-fact-label">{row.label}{zh ? "：" : ": "}</span>{row.value}</li>)}</ul>}
+          {details.length > 0 && renderRows(details, visible, "deseret-cast-details")}
+        </div>
+      </li>;
+    })}</ol>;
   }
 
   const [receiptsOpen, setReceiptsOpen] = useState(false);

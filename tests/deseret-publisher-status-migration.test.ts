@@ -21,14 +21,13 @@ const normalize = (sql: string) => sql.replace(/\s+/g, " ").trim();
 
 describe("schema 0011 registration", () => {
   it("is appended after 0010 without changing earlier migrations", () => {
-    assert.equal(migrationNames.at(-1), NAME);
-    assert.equal(migrationNames.at(-2), "0010-deseret-production-archives.sql");
-    assert.equal(migrationNames.length, 11);
-    assert.equal(currentSchemaVersion, "0011");
+    assert.equal(migrationNames[10], NAME);
+    assert.equal(migrationNames[9], "0010-deseret-production-archives.sql");
+    assert.ok(currentSchemaVersion >= "0011");
   });
 
   it("is read by the migration runner as its own checksummed version", async () => {
-    const migration = (await readMigrations()).at(-1)!;
+    const migration = (await readMigrations()).find(row => row.version === "0011")!;
     assert.equal(migration.version, "0011");
     assert.match(migration.digest, /^[a-f0-9]{64}$/);
     assert.deepEqual(migration.statements, statements);
@@ -115,7 +114,7 @@ describe("schema 0011 on MySQL", { skip: mysqlUrl ? false : "set LIFEWOOD_MIGRAT
     const c = await mysql.createConnection({ uri: mysqlUrl!, database, charset: "utf8mb4_bin", timezone: "Z", multipleStatements: false });
     try {
       const migrations = await readMigrations();
-      for (const migration of migrations.slice(0, -1)) for (const statement of migration.statements) await c.query(statement);
+      for (const migration of migrations.filter(row => row.version < "0011")) for (const statement of migration.statements) await c.query(statement);
 
       const tables = (contract as unknown as { tables: Record<string, Table> }).tables;
       const insert = async (table: string, values: Row) => {
@@ -173,7 +172,7 @@ describe("schema 0011 on MySQL", { skip: mysqlUrl ? false : "set LIFEWOOD_MIGRAT
         return { tasks: tasks as Row[], projects: projects as Row[], links: links as Row[] };
       };
       const before = await snapshot();
-      for (const statement of migrations.at(-1)!.statements) await c.query(statement);
+      for (const statement of migrations.find(row => row.version === "0011")!.statements) await c.query(statement);
       const after = await snapshot();
 
       const expected: Record<string, string> = { a1: "待客户预览", a2: "待客户预览", a3: "客户要求修改", a4: "客户要求修改", a5: "客户要求修改", a6: "待客户预览" };
@@ -198,7 +197,7 @@ describe("schema 0011 on MySQL", { skip: mysqlUrl ? false : "set LIFEWOOD_MIGRAT
       assert.deepEqual(after.links, before.links, "integration state is not rewritten");
 
       // Applying the same statements again changes nothing further.
-      for (const statement of migrations.at(-1)!.statements) await c.query(statement);
+      for (const statement of migrations.find(row => row.version === "0011")!.statements) await c.query(statement);
       const again = await snapshot();
       assert.deepEqual(again.tasks, after.tasks);
       assert.deepEqual(again.projects, after.projects);
@@ -217,12 +216,12 @@ describe("schema 0011 on MySQL", { skip: mysqlUrl ? false : "set LIFEWOOD_MIGRAT
     const c = await mysql.createConnection({ uri: mysqlUrl!, database, charset: "utf8mb4_bin", timezone: "Z" });
     try {
       const migrations = await readMigrations();
-      for (const migration of migrations.slice(0, -1)) for (const statement of migration.statements) await c.query(statement);
+      for (const migration of migrations.filter(row => row.version < "0011")) for (const statement of migration.statements) await c.query(statement);
       await c.query("INSERT INTO projects (id,client_id,name,sales_email,project_owner_email,status,priority,specification,due_date,updated_at,revision) VALUES ('p','c','p','','','制作中','standard','','',?,1)", [T0]);
       await c.query("INSERT INTO project_videos (id,project_id,video_code,name,brief,aspect_ratio,priority,due_date,sort_order,updated_at,revision) VALUES ('v','p','VID-001','v','','16:9','standard','',0,?,1)", [T0]);
       await c.query("INSERT INTO language_projects (id,project_id,video_id,project_type_id,language,language_code,production_progress_note,status,requirements,material_standard_version,due_date,updated_at,revision) VALUES ('t','p','v','','en','en','','制作中','',1,'',?,1)", [T0]);
       await c.query("INSERT INTO deseret_project_links (id,deseret_project_id,source_revision,submission_version,snapshot_json,state_json,native_video_ids,native_task_ids,revision,created_by,created_at,updated_at) VALUES ('p','d','r',1,'{}',?,'[]','[\"t\"]',1,'',?,?)", [JSON.stringify(state("storyboard_review", [pack({ tasks: ["t"] })])), T0, T0]);
-      const [setAt, start, repair] = migrations.at(-1)!.statements;
+      const [setAt, start, repair] = migrations.find(row => row.version === "0011")!.statements;
       await c.query(setAt);
       await c.query(start);
       await c.query(repair);

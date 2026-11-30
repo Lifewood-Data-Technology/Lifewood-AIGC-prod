@@ -6422,6 +6422,20 @@
           "notNull": true,
           "autoincrement": false
         },
+        "imported_video_ids": {
+          "name": "imported_video_ids",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "pending_aspect_video_ids": {
+          "name": "pending_aspect_video_ids",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
         "native_task_ids": {
           "name": "native_task_ids",
           "type": "text",
