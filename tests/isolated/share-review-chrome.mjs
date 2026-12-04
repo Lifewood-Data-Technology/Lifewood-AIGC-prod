@@ -71,7 +71,7 @@ export async function checkReviewInChrome({base,prefix,bucket,preview,delivery,p
 
     stage="customer comment and confirmed receipt";
     const text="Browser review of the final opening shot";
-    await one.getByRole("button",{name:"Add comment",exact:true}).click();
+    await one.locator(".review-compose textarea").focus();
     if(!await one.getByLabel("Name",{exact:true}).isVisible())await one.locator(".review-byline summary").click();
     await one.getByLabel("Name",{exact:true}).fill("Browser reviewer");
     await one.locator(".review-compose textarea").fill(text);

@@ -30,7 +30,7 @@ export const isAdminPermission = (key: string) => key === "accounts.manage" || k
 // A permission enables a function inside a role; it must never create another role.
 export const rolePermissionAllowlist: Record<string, readonly string[]> = {
   client: ["customers.manage", "requests.create", "files.upload", "delivery.manage"],
-  project: ["customers.manage", "projects.manage", "standards.manage", "files.upload"],
+  project: ["customers.manage", "projects.manage", "standards.manage", "files.upload", "delivery.manage"],
   production: ["standards.manage", "files.upload", "assets.manage"],
   quality: ["files.upload", "quality.review"],
   system: ["accounts.manage", "system.manage"],
@@ -72,8 +72,8 @@ export const accountPermissionGuidance: Record<AccountPermissionKey, { purpose: 
     disabled: ["无法提交需要质检决策权限的通过或退回结果。", "Approval or rejection decisions requiring this permission cannot be submitted."],
   },
   "delivery.manage": {
-    purpose: ["为有权访问且符合流程条件的成片创建客户预览与交付链接。", "Create customer preview and delivery links for accessible final cuts that meet workflow conditions."],
-    disabled: ["无法创建需要此权限的客户预览与交付链接；此开关不等同于撤回已有链接。", "Cannot create preview or delivery links requiring this permission; this switch does not itself revoke existing links."],
+    purpose: ["管理客户预览与交付链接，登记本人负责项目的客户结论和交付结果。项目负责人签批还需项目管理权限。", "Manage customer preview and delivery links and record customer decisions and delivery for assigned projects. Project managers also need project management permission to sign off."],
+    disabled: ["无法创建客户分享链接、提交客户结论或确认交付。已有链接仍按原有效期生效。", "Cannot create customer share links, submit customer decisions or confirm delivery. Existing links keep their original expiry."],
   },
   "accounts.manage": {
     purpose: ["管理账号及员工权限，仅管理员可用。", "Manage accounts and employee permissions; administrators only."],

@@ -1,6 +1,6 @@
 "use client";
 /* eslint-disable jsx-a11y/media-has-caption -- User-provided media does not always have a caption track. */
-import { useCallback, useEffect, useRef, useState, type ComponentPropsWithRef, type SyntheticEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type ComponentPropsWithRef, type ReactNode, type SyntheticEvent } from "react";
 import { workspaceFetch } from "../lib/tab-session";
 import { directTransferEnabled, validateSignedTransferUrl } from "../lib/direct-upload-client";
 import { useBusinessLocale } from "./BusinessText";
@@ -59,7 +59,7 @@ export function useVideoSource(src:string|undefined,controls:boolean){
   const unavailable=read.error||buffered&&buffer.status==='failed';
   return {read,buffer,buffered,unavailable,mediaSource:unavailable?undefined:buffer.src};
 }
-export function FileVideo({src,onError,onLoadedMetadata,onPlay,recoverInterruptedPlayback=false,ref:forwardedRef,...props}:Omit<ComponentPropsWithRef<'video'>,'src'>&{src?:string;recoverInterruptedPlayback?:boolean}){
+export function FileVideo({src,onError,onLoadedMetadata,onPlay,recoverInterruptedPlayback=false,unavailableFallback,ref:forwardedRef,...props}:Omit<ComponentPropsWithRef<'video'>,'src'>&{src?:string;recoverInterruptedPlayback?:boolean;unavailableFallback?:ReactNode}){
   const {read,buffer,buffered,unavailable,mediaSource}=useVideoSource(src,Boolean(props.controls)),locale=useBusinessLocale();
   const {remember}=read;
   const player=useRef<HTMLVideoElement|null>(null);
@@ -79,7 +79,7 @@ export function FileVideo({src,onError,onLoadedMetadata,onPlay,recoverInterrupte
     if(!buffer.failover(()=>read.remember(event.currentTarget))&&!read.onError(event))onError?.(event);
   };
   // Cache diagnostics stay in DOM data attributes; normal playback adds no hint row or tooltip.
-  return <><video {...props} ref={attach} data-preview-cache={buffered?buffer.status:undefined} data-preview-loaded-bytes={buffered?loadedBytes:undefined} data-preview-total-bytes={buffered?totalBytes:undefined} src={mediaSource} crossOrigin={read.active?'anonymous':props.crossOrigin} onPlay={event=>{buffer.fill();onPlay?.(event);}} onError={videoError} onLoadedMetadata={event=>{read.loaded(event);onLoadedMetadata?.(event);}}/>{unavailable?<ReadError/>:buffered&&recoverInterruptedPlayback&&buffer.status==='partial'&&<button type="button" onClick={continueLoading}>{locale==='en'?'Continue loading':'继续加载'}</button>}</>;
+  return <><video {...props} ref={attach} data-preview-cache={buffered?buffer.status:undefined} data-preview-loaded-bytes={buffered?loadedBytes:undefined} data-preview-total-bytes={buffered?totalBytes:undefined} src={mediaSource} crossOrigin={read.active?'anonymous':props.crossOrigin} onPlay={event=>{buffer.fill();onPlay?.(event);}} onError={videoError} onLoadedMetadata={event=>{read.loaded(event);onLoadedMetadata?.(event);}}/>{unavailable?(unavailableFallback??<ReadError/>):buffered&&recoverInterruptedPlayback&&buffer.status==='partial'&&<button type="button" onClick={continueLoading}>{locale==='en'?'Continue loading':'继续加载'}</button>}</>;
 }
 export function FileAudio({src,onError,onLoadedMetadata,...props}:Omit<ComponentPropsWithRef<'audio'>,'src'>&{src?:string}){const read=useDirectFile(src);return <><audio {...props} src={read.src} crossOrigin={read.active?'anonymous':props.crossOrigin} onError={event=>{if(!read.onError(event))onError?.(event);}} onLoadedMetadata={event=>{read.loaded(event);onLoadedMetadata?.(event);}}/>{read.error&&<ReadError/>}</>;}
 // Private uploaded images require native browser loading and expiring URL renewal.

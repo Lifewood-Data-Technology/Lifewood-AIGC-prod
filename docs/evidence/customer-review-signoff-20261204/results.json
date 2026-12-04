@@ -1,0 +1,103 @@
+{
+  "base": "2da7a5e81abaeafa7cb3111dcc276b01c97f7e8e",
+  "sourceSnapshotSha256": "f3ea4f254d36a8948d0215d2e8ee9b3e017f3966505522cebaaabc11ee07f663",
+  "sourceFiles": 558,
+  "browser": "Chrome 158.0.8127.108",
+  "screenshots": 81,
+  "workflowImages": 64,
+  "archiveSha256": "022fd03e02fbc221415fd3edd8f556893c2faefd12228ecba944fbed0f6c790a",
+  "testTotals": {
+    "unit": 632,
+    "native": 16,
+    "failed": 0,
+    "skipped": 0
+  },
+  "restore": {
+    "mysql": "8.4.13",
+    "pageBytes": 16384,
+    "migration": "0013",
+    "migrationDigest": "9b34a55fe093a0658dc88462c259509507199fea9a31fff01d62b1f2f59f1457",
+    "tables": 83,
+    "triggers": 76,
+    "dumpBytes": 236062,
+    "dumpSha256": "0a6d8c38071fc40aea48950629efdc8a155ea49a3bd01c34a7e56e6e0bf2fe2a",
+    "sourceTargetTableDigest": "bc157d3912dd7be6dce9119d425d66969cbf74feabcc107e3632a7864baa9cbc",
+    "triggerDefinitionsAndDefinersMatched": true,
+    "definerSchemaScopes": 2,
+    "fiveRoleFixtureGroups": 5,
+    "objectReferencesChecked": true,
+    "postRestoreGuardCases": 3,
+    "sourceUnchanged": true
+  },
+  "realBrowser": {
+    "lockedTabs": 2,
+    "nativeSeek": true,
+    "playback": true,
+    "rangeResponses": 2,
+    "confirmedPosts": 1,
+    "verifiedDownloads": 1,
+    "unapprovedRequests": 0,
+    "pageErrors": 0
+  },
+  "logs": {
+    "types": {
+      "exitCode": 0,
+      "file": "lw-watch-final-ts.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "lint": {
+      "exitCode": 0,
+      "file": "lw-watch-final-lint.log",
+      "sha256": "91e84f4d2cc48a358978468beaa31d49ac7d5647e27ba519778166dd4d4c081c"
+    },
+    "build": {
+      "exitCode": 0,
+      "file": "lw-watch-final-build.log",
+      "sha256": "ba4239c214acbd7cd7e2a080ffdb3c553e6b2332a3ada8d1e14da3db591cac8a"
+    },
+    "unit": {
+      "exitCode": 0,
+      "file": "lw1204-review-suite-f3ea4f25.log",
+      "sha256": "e038d81ec1969d7fb9e91e818a1597a85597941325c3bf8e0c8304c9d9e4bb85"
+    },
+    "native": {
+      "exitCode": 0,
+      "file": "lw1204-review-native-f3ea4f25.log",
+      "sha256": "dd74a755cd57d36176a93643e3261a877425b5237efd0361706f367371c03422"
+    },
+    "restore": {
+      "exitCode": 0,
+      "file": "lw1204-review-restore-f3ea4f25.log",
+      "sha256": "7802f52e0da2a4b40475bb1251cab880c1359dc50f3e2356c017329f1d80df14"
+    },
+    "historical": {
+      "exitCode": 0,
+      "file": "lw1204-review-history-f3ea4f25.log",
+      "sha256": "b7f28717bc161d31b7c13a1175cfafa0c2e76d8e8bb6cdb0dbcab5271d7fa052"
+    },
+    "wasabi": {
+      "exitCode": 0,
+      "file": "lw1204-review-wasabi-f3ea4f25.log",
+      "sha256": "90d24544e45447c3f46624ae6d25149c78818d2e4662f051c5009fa32dc50329"
+    },
+    "reviewChrome": {
+      "exitCode": 0,
+      "file": "lw-1205-final-ui.log",
+      "sha256": "2c73ef125d49aae0c0f2ba311985c474e16c0fcf18cb8530e18c01114c7a45f9"
+    },
+    "assignmentChrome": {
+      "exitCode": 0,
+      "file": "lw-1205-final-assignment.log",
+      "sha256": "985b4b39cb8a41611adc5224eb447ae7c897885d2c8c511024f14972a00d0585"
+    }
+  },
+  "cleanup": {
+    "storageRun": "ea320afc-861a-43dc-a2ba-41b29757a1e8",
+    "objects": 0,
+    "versions": 0,
+    "deleteMarkers": 0,
+    "multipartUploads": 0,
+    "ownedContainersRemaining": 0,
+    "ownedRunDirectoriesRemaining": 0
+  }
+}

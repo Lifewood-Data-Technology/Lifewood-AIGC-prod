@@ -17,7 +17,7 @@ function Thumbnail({source,version}:{source:Selection;version:ReviewVersion}){
     {read.src&&failed!==read.src
       // eslint-disable-next-line @next/next/no-img-element -- Per-version storage signature.
       ? <img src={read.src} loading="lazy" alt="" onError={e=>{if(!read.onError(e))setFailed(read.src!);}}/>
-      : <span>▶</span>}</span>;
+      : <svg viewBox="0 0 32 32" width="24" height="24" fill="none"><rect x="3" y="6" width="26" height="20" rx="4" stroke="currentColor" strokeWidth="1.5"/><path d="M13 11.5 21 16l-8 4.5z" fill="currentColor"/></svg>}</span>;
 }
 function Notes({version,source,locale,editable,onRefresh,onDirty}:{version:ReviewVersion;source:Selection;locale:Locale;editable:boolean;onRefresh:()=>void;onDirty:(value:boolean)=>void}){
   const t=translate(locale),write=useReviewWrite(locale);
@@ -27,10 +27,10 @@ function Notes({version,source,locale,editable,onRefresh,onDirty}:{version:Revie
   const changed=draft!==null&&draft.expectedRevision!==version.revision;
   const payload={body:draft?.body.trim()||"",expectedRevision:draft?.expectedRevision??0};
   const saved=(close:boolean)=>{if(close)setDraft(null);onRefresh();};
-  return <section className="review-card review-notes"><div className="review-heading"><h3>{t("对客修改说明","Release notes")}</h3>
-    {editable&&!draft&&<button type="button" onClick={()=>setDraft({body:version.releaseNotes||"",expectedRevision:version.revision||0})}>{t("编辑说明","Edit notes")}</button>}</div>
+  return <section className="review-notes"><div className="review-heading"><h3>{t("版本说明","Version notes")}</h3>
+    {editable&&!draft&&<button type="button" onClick={()=>setDraft({body:version.releaseNotes||"",expectedRevision:version.revision||0})}>{t("编辑","Edit")}</button>}</div>
     {draft?<form onFocusCapture={write.rememberFocus} onSubmit={e=>{e.preventDefault();void write.send(reviewUrl(source,"metadata")+"/versions/"+encodeURIComponent(version.versionId)+"/notes","PUT",payload,()=>saved(true),saved);}}>
-      <label>{t("发布后客户可见","Visible to the customer after publishing")}<textarea required rows={3} maxLength={2000} value={draft.body} disabled={write.busy} onChange={e=>setDraft({...draft,body:e.target.value})}/></label>
+      <textarea aria-label={t("版本说明","Version notes")} placeholder={t("向客户介绍本次更新…","Describe this update for the customer…")} required rows={3} maxLength={2000} value={draft.body} disabled={write.busy} onChange={e=>setDraft({...draft,body:e.target.value})}/>
       {changed&&<p role="alert">{t("已有新说明。请核对最新内容，再继续编辑。","The notes have changed. Review the latest text before editing again.")}</p>}
       {write.message&&<p role="alert">{write.message}</p>}
       {changed&&<blockquote>{version.releaseNotes}</blockquote>}
@@ -39,14 +39,14 @@ function Notes({version,source,locale,editable,onRefresh,onDirty}:{version:Revie
         <button className="review-primary" disabled={write.busy||changed||!draft.body.trim()}>{t("确认发布","Publish notes")}</button>
         {write.message&&<button type="button" onClick={onRefresh}>{t("刷新核对","Refresh")}</button>}
         {write.pending&&<button type="button" onClick={()=>void write.check(source,payload)}>{t("核对回执","Check receipt")}</button>}</div>
-    </form>:<p>{version.releaseNotes||t("此版本暂无对客说明。","No release notes for this version.")}</p>}
+    </form>:<p>{version.releaseNotes||t("本版暂未填写更新说明","No update notes yet for this version.")}</p>}
   </section>;
 }
 
 export default function TaskReviewPanel({taskId,token,locale,initial,reviewRole,onQuote,onInvalid}:Props){
   const t=translate(locale);
   const [data,setData]=useState<ReviewData|null>(initial||null),[error,setError]=useState("");
-  const [selectedId,setSelectedId]=useState(""),[retry,setRetry]=useState(0),[videoError,setVideoError]=useState(false);
+  const [selectedId,setSelectedId]=useState(""),[retry,setRetry]=useState(0),[failedVideo,setFailedVideo]=useState("");
   const [downloadError,setDownloadError]=useState("");
   const [notesDirty,setNotesDirty]=useState(false);
   const video=useRef<HTMLVideoElement|null>(null),pendingSeek=useRef<{id:string;seconds:number}|null>(null);
@@ -83,7 +83,7 @@ export default function TaskReviewPanel({taskId,token,locale,initial,reviewRole,
   useEffect(()=>()=>{download.current?.abort();},[effectiveId]);
   function select(id:string){
     if(id!==effectiveId&&notesDirty&&!window.confirm(t("放弃当前版本的说明草稿？","Discard the release note draft for this version?")))return false;
-    pendingSeek.current=null;download.current?.abort();setDownloadError("");setVideoError(false);setSelectedId(id);return true;
+    pendingSeek.current=null;download.current?.abort();setDownloadError("");if(id!==effectiveId)setFailedVideo("");setSelectedId(id);return true;
   }
   function seek(node:HTMLVideoElement,id:string){
     const target=pendingSeek.current;
@@ -106,27 +106,33 @@ export default function TaskReviewPanel({taskId,token,locale,initial,reviewRole,
   }
   if(!data)return <section className="task-review"><p role="status">{error||t("正在读取审片信息…","Loading review…")} {error&&<button type="button" onClick={()=>void refresh()}>{t("重试","Retry")}</button>}</p></section>;
   const source={taskId,token};
-  return <div className="task-review"><div className="review-title"><div><small>{t("客户审片","Client review")} · {data.language}</small><h2>{data.projectName}</h2></div>
-    {data.expiresAt&&<small>{t("有效期至","Expires")} {new Date(data.expiresAt).toLocaleDateString(locale==="zh"?"zh-CN":"en-GB")}</small>}</div>
+  const videoError=failedVideo===effectiveId;
+  const date=(value:string)=>new Date(value).toLocaleDateString(locale==="zh"?"zh-CN":"en-GB");
+  const playbackFailure=<div role="alert" className="review-video-error">
+    <span>{t("视频暂时无法播放。","This video could not be played.")}</span>
+    <button type="button" onClick={()=>{setRetry(n=>n+1);setFailedVideo("");}}>{t("重试","Retry")}</button>
+  </div>;
+  return <div className="task-review">
     {error&&<p role="alert">{error} <button type="button" onClick={()=>void refresh()}>{t("重试","Retry")}</button></p>}
-    {!selected?<p className="review-card">{t("尚无可供客户审阅的成片。","No versions available for customer review.")}</p>:<>
+    {!selected?<p>{t("暂无可审阅的成片。","No versions are available for review yet.")}</p>:<>
     <div className="review-layout">
-      <div className="review-player"><FileVideo key={selected.versionId+":"+retry} ref={video} controls playsInline preload="metadata" controlsList={selected.canDownload?undefined:"nodownload"}
+      <div className="review-player"><div className="review-screen"><FileVideo key={selected.versionId+":"+retry} ref={video} controls playsInline preload="metadata" controlsList={selected.canDownload?undefined:"nodownload"}
         src={reviewUrl(source,"media",{versionId:selected.versionId,asset:"video",intent:"play"})} aria-label={selected.title}
-        onError={()=>setVideoError(true)} onLoadedMetadata={e=>seek(e.currentTarget,selected.versionId)} />
-        <div className="review-caption"><strong>v{selected.number} · {selected.title}</strong><span>{versionStatus(selected,locale,data.taskStatus)}</span></div>
-        {videoError&&<span role="alert">{t("视频暂不可用。","Video unavailable.")}</span>}
-        <div className="review-tools"><button type="button" onClick={()=>{setRetry(n=>n+1);setVideoError(false);}}>{t("重新载入视频","Reload video")}</button>
-        {selected.canDownload?<button type="button" onClick={()=>void downloadVersion(selected.versionId)}>{t("下载此版本","Download this version")}</button>:data.kind==="delivery"&&<small>{t("仅已交付版本可下载","Only delivered versions can be downloaded")}</small>}</div>
+        unavailableFallback={videoError?false:playbackFailure} onError={()=>setFailedVideo(selected.versionId)} onLoadedMetadata={e=>{setFailedVideo("");seek(e.currentTarget,selected.versionId);}} />
+        {videoError&&playbackFailure}</div>
+        <div className="review-title"><h2>{data.projectName}</h2></div>
+        <div className="review-caption"><div><strong>v{selected.number} · {selected.title}</strong>
+          <span>{data.language}</span><span>{versionStatus(selected,locale,data.taskStatus)}</span>
+          {data.expiresAt&&<span>{t("有效期至","Expires")} {date(data.expiresAt)}</span>}</div>
+          {selected.canDownload?<button type="button" onClick={()=>void downloadVersion(selected.versionId)}>{t("下载此版本","Download this version")}</button>:data.kind==="delivery"&&<small>{t("仅已交付版本可下载","Only delivered versions can be downloaded")}</small>}</div>
         {downloadError&&<p role="alert">{downloadError}</p>}
       </div>
       <Notes key={selected.versionId} version={selected} source={source} locale={locale} editable={reviewRole==="pm"} onRefresh={refresh} onDirty={setNotesDirty}/>
-      <aside className="review-card review-versions"><h3>{t("成片版本","Versions")} <small>{data.versions.length}</small></h3><div>
+      <aside className="review-versions"><h3>{t("成片版本","Versions")} <small>{data.versions.length}</small></h3><div>
         {data.versions.map(v=><button key={v.versionId} type="button" aria-pressed={selected.versionId===v.versionId} onClick={()=>select(v.versionId)}>
-          <Thumbnail source={source} version={v}/><span><b>v{v.number} · {v.title}</b><small>{versionStatus(v,locale,data.taskStatus)} · {v.commentCount} {t("条讨论","comments")}</small>
-          <small>{v.publishedAt&&new Date(v.publishedAt).toLocaleDateString(locale==="zh"?"zh-CN":"en-GB")}</small></span></button>)}</div></aside>
-    </div>
+          <Thumbnail source={source} version={v}/><span><b>v{v.number} · {v.title}</b><small>{versionStatus(v,locale,data.taskStatus)}</small>
+          {v.publishedAt&&<time dateTime={v.publishedAt}>{date(v.publishedAt)}</time>}</span></button>)}</div></aside>
     <ReviewDiscussion source={source} data={data} selected={selected} locale={locale} onRefresh={refresh} onQuote={onQuote} onSeek={jump}
       readTime={id=>id===selected.versionId&&video.current?.readyState?Math.floor(video.current.currentTime):null}/>
-    </>}</div>;
+    </div></>}</div>;
 }

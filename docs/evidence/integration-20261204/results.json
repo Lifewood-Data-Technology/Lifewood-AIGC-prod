@@ -1,5 +1,5 @@
 {
-  "candidateCommit": null,
+  "candidateCommit": "2da7a5e81abaeafa7cb3111dcc276b01c97f7e8e",
   "base": "d9d62ec2ecffc4bb36bbc54b0425d9232d2262c6",
   "sourceSnapshotSha256": "dedeffe2797d6b650ce59d8796945232839dd993cc7dd8d9cd6b038451b8f459",
   "checks": {
@@ -124,5 +124,21 @@
   "baselineLintErrors": [
     "db/production-workspace.ts:241:110 unused _",
     "tests/direct-upload-versioned-storage.test.ts:422:21 unused service"
-  ]
+  ],
+  "singaporeProduction": {
+    "service": "aigc-public",
+    "activeAt": "2026-12-04T20:23:35+08:00",
+    "revision": "2da7a5e81abaeafa7cb3111dcc276b01c97f7e8e",
+    "migration": "0013",
+    "completedMigrations": 13,
+    "tables": 83,
+    "triggers": 76,
+    "visibilityIndexPrefix": 191,
+    "cutoverBackupSha256": "31ea6553b00882370f34ee57bede43837241b5c4a94a5e41dad0914be74e61ea",
+    "publicHttp": {
+      "home": 200,
+      "anonymousSession": 401,
+      "anonymousTaskReview": 401
+    }
+  }
 }

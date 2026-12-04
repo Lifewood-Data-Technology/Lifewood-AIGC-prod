@@ -5557,17 +5557,35 @@ function liveSalesFinalSql() {
     1) = 1`;
 }
 
-function salesFinalGuard(projectId: string, taskId: string, fileId: string, stage: string, revision: number, salesEmail: string) {
+async function signoffAuthority(db: Database, actor: PublicAccount) {
+  if (actor.access !== "client" && actor.access !== "project")
+    throw new PublicError("Customer sign-off permission is required.", 403);
+  const delivery = await mutationAuthority(db, actor, "delivery.manage");
+  const scope = projectScope(actor);
+  if (actor.access === "client") return { authority: delivery, scope };
+  const management = await mutationAuthority(db, actor, "projects.manage");
+  return {
+    authority: {sql: `(${delivery.sql}) AND (${management.sql})`, values: [...delivery.values, ...management.values]},
+    scope: {sql: `(${scope.sql}) AND p.project_owner_email = ?`, values: [...scope.values, actor.email]},
+  };
+}
+
+function checkSignoffRevision(expected: string | undefined, current: unknown) {
+  if (expected !== undefined && String(expected) !== String(current))
+    throw new PublicError("The task changed. Review the current final before saving.", 409, "STALE_RECORD");
+}
+
+function salesFinalGuard(projectId: string, taskId: string, fileId: string, stage: string, revision: number, scope: ReturnType<typeof projectScope>) {
   return {
     sql: `EXISTS (SELECT 1 FROM language_projects task JOIN projects p ON p.id = task.project_id
       JOIN clients customer ON customer.id = p.client_id
-      WHERE task.id = ? AND p.id = ? AND task.status = ? AND task.revision = ? AND p.sales_email = ?
-        AND customer.status <> 'Disabled' AND p.status NOT IN ('已终止','已归档') AND ${visibleProjectSql("p")})
+      WHERE task.id = ? AND p.id = ? AND task.status = ? AND task.revision = ? AND (${scope.sql})
+        AND customer.status <> 'Disabled' AND p.status NOT IN ('已终止','已归档'))
       AND ? = (SELECT CASE WHEN pf.status IN ('qc_approved','final') THEN pf.id END FROM project_files pf
         WHERE pf.project_id = ? AND pf.language_project_id = ? AND pf.mime_type LIKE 'video/%'
           AND pf.status IN ('qc_approved','customer_revision_requested','final','delivered') AND ${liveSalesFinalSql()}
         ORDER BY pf.version DESC, pf.created_at DESC, pf.id DESC LIMIT 1)`,
-    values: [taskId, projectId, stage, revision, salesEmail, fileId, projectId, taskId],
+    values: [taskId, projectId, stage, revision, ...scope.values, fileId, projectId, taskId],
   };
 }
 
@@ -11139,8 +11157,7 @@ export async function runWorkflowAction(
     return { ok: true, reportFileId, reportName, roundNumber };
   }
   if (action === "sales.customer_feedback") {
-    if (actor.access !== "client")
-      throw new PublicError("Customer feedback is available to sales accounts only.");
+    const { authority, scope } = await signoffAuthority(db, actor);
     if (!["confirmed", "revision"].includes(payload.decision))
       throw new PublicError("Choose a valid customer decision.");
     const summary =
@@ -11150,22 +11167,21 @@ export async function runWorkflowAction(
       throw new PublicError("Customer revision notes are required.");
     const target = await db
       .prepare(
-        `SELECT lp.id, lp.project_id, lp.status AS workflow_status, lp.revision AS workflow_revision, lp.language, p.name AS project_name, p.client_id, p.sales_email, p.project_owner_email, pf.id AS file_id, pf.status AS file_status FROM language_projects lp JOIN projects p ON p.id = lp.project_id JOIN project_files pf ON pf.id = ? AND pf.language_project_id = lp.id WHERE lp.id = ?`,
+        `SELECT lp.id, lp.project_id, lp.status AS workflow_status, lp.revision AS workflow_revision, lp.language, p.name AS project_name, p.client_id, p.project_owner_email, pf.id AS file_id, pf.status AS file_status FROM language_projects lp JOIN projects p ON p.id = lp.project_id JOIN project_files pf ON pf.id = ? AND pf.project_id = p.id AND pf.language_project_id = lp.id WHERE lp.id = ? AND (${scope.sql})`,
       )
-      .bind(payload.fileId, payload.languageProjectId)
+      .bind(payload.fileId, payload.languageProjectId, ...scope.values)
       .first<Record<string, unknown>>();
+    if (!target) throw new PublicError("This project final is unavailable for sign-off.", 403);
+    checkSignoffRevision(payload.expectedRevision, target.workflow_revision);
     if (
-      !target ||
-      target.sales_email !== actor.email ||
       target.workflow_status !== "待客户预览" ||
       !["qc_approved", "final"].includes(String(target.file_status))
     )
       throw new PublicError("This final is not awaiting customer feedback.");
     if (await db.prepare("SELECT id FROM deseret_project_links WHERE id=?").bind(target.project_id).first())
       throw new PublicError("Publisher review must be completed in Deseret Book.", 409, "DESERET_REVIEW_REQUIRED");
-    const salesAuthority = await authorityGuard("delivery.manage");
     const targetGuard = salesFinalGuard(String(target.project_id), String(target.id), String(target.file_id),
-      "待客户预览", Number(target.workflow_revision), actor.email);
+      "待客户预览", Number(target.workflow_revision), scope);
     const feedbackId = crypto.randomUUID();
     const confirmed = payload.decision === "confirmed";
     const nextStatus = confirmed ? "已交付" : "待最终确认";
@@ -11207,7 +11223,7 @@ export async function runWorkflowAction(
         )
         .bind(now, now, target.client_id),
       prepareAuditStatement(db, `INSERT INTO audit_logs (action, actor_email, subject, details, created_at) VALUES ('customer.feedback_recorded', ?, ?, ?, ?)`)
-        .bind(actor.email, feedbackId, `${payload.decision}: ${summary}`, now),
+        .bind(actor.email, feedbackId, JSON.stringify({actorRole: actor.access, decision: payload.decision, summary}), now),
     ];
     if (!confirmed) {
       statements.push(
@@ -11272,7 +11288,7 @@ export async function runWorkflowAction(
             now,
           ),
         prepareAuditStatement(db, `INSERT INTO audit_logs (action, actor_email, subject, details, created_at) VALUES ('project.delivered', ?, ?, ?, ?)`)
-          .bind(actor.email, target.file_id, summary, now),
+          .bind(actor.email, target.file_id, JSON.stringify({actorRole: actor.access, summary}), now),
       );
     }
     if (target.project_owner_email)
@@ -11305,8 +11321,8 @@ export async function runWorkflowAction(
           action
           ),
       );
-    await guardedMutation(db, `${salesAuthority.sql} AND ${targetGuard.sql}`,
-      [...salesAuthority.values, ...targetGuard.values], statements);
+    await guardedMutation(db, `${authority.sql} AND ${targetGuard.sql} AND NOT EXISTS (SELECT 1 FROM deseret_project_links WHERE id = ?)`,
+      [...authority.values, ...targetGuard.values, String(target.project_id)], statements);
     return { ok: true, feedbackId, status: nextStatus, allDelivered };
   }
   if (action === "project.customer_feedback.resolve") {
@@ -11576,22 +11592,21 @@ export async function runWorkflowAction(
     );
   }
   if (action === "project.deliver") {
-    if (actor.access !== "client")
-      throw new PublicError(
-        "Only the assigned sales account can confirm customer delivery.",
-      );
+    const { authority, scope } = await signoffAuthority(db, actor);
     const file = await fileRecord(payload.fileId);
-    const deliveryLink = file ? await db.prepare("SELECT * FROM deseret_project_links WHERE id=?").bind(file.project_id).first<Record<string, unknown>>() : null;
-    if (deliveryLink && file) {
+    if (!file || payload.languageProjectId !== undefined && payload.languageProjectId !== file.language_project_id ||
+      !await db.prepare(`SELECT p.id FROM projects p WHERE p.id = ? AND (${scope.sql})`)
+      .bind(file.project_id, ...scope.values).first())
+      throw new PublicError("This project final is unavailable for sign-off.", 403);
+    checkSignoffRevision(payload.expectedRevision, file.workflow_revision);
+    const deliveryLink = await db.prepare("SELECT * FROM deseret_project_links WHERE id=?").bind(file.project_id).first<Record<string, unknown>>();
+    if (deliveryLink) {
       const state = readDeseretState(deliveryLink);
       const latest = state.packages.filter(pack => pack.phase === "final" && !pack.withdrawn && pack.files.some(item => item.languageTaskId === file.language_project_id)).at(-1);
       if (state.stage !== "delivery" || latest?.conclusion !== "approved" || !latest.files.some(item => item.fileVersionId === payload.fileId))
         throw new PublicError("Publisher approval of the latest final is required before Deseret delivery.", 409, "DESERET_FINAL_APPROVAL_REQUIRED");
     }
     if (
-      !file ||
-      file.sales_email !== actor.email ||
-      !(await canAccessProject(actor, String(file.project_id))) ||
       file.workflow_status !== "待交付" ||
       !["qc_approved", "final"].includes(String(file.status))
     )
@@ -11612,11 +11627,10 @@ export async function runWorkflowAction(
       .bind(file.language_project_id)
       .first<{ id: string }>();
     if (!finalFolder) throw new PublicError("The final delivery folder is missing.");
-    const salesAuthority = await authorityGuard("delivery.manage");
     const targetGuard = salesFinalGuard(String(file.project_id), String(file.language_project_id), payload.fileId,
-      "待交付", Number(file.workflow_revision), actor.email);
-    const deliveryGuard = `${salesAuthority.sql} AND ${targetGuard.sql} AND EXISTS (SELECT 1 FROM aigc_folders dest WHERE dest.id=? AND dest.language_project_id=? AND dest.folder_code='05.final' AND ${liveFolderSql("dest.id")})`;
-    const deliveryValues = [...salesAuthority.values,...targetGuard.values,finalFolder.id,String(file.language_project_id)];
+      "待交付", Number(file.workflow_revision), scope);
+    const deliveryGuard = `${authority.sql} AND ${targetGuard.sql} AND EXISTS (SELECT 1 FROM aigc_folders dest WHERE dest.id=? AND dest.language_project_id=? AND dest.folder_code='05.final' AND ${liveFolderSql("dest.id")})`;
+    const deliveryValues = [...authority.values,...targetGuard.values,finalFolder.id,String(file.language_project_id)];
     const deliveryStatements: DatabaseStatement[] = [
       db
         .prepare(
@@ -11690,7 +11704,7 @@ export async function runWorkflowAction(
         .bind(
           actor.email,
           payload.fileId,
-          payload.notes?.trim() || `${file.project_name} · ${file.language}`,
+          JSON.stringify({actorRole: actor.access, summary: payload.notes?.trim() || `${file.project_name} · ${file.language}`}),
           now,
         ),
     ];
@@ -11704,7 +11718,8 @@ export async function runWorkflowAction(
           db.prepare("UPDATE deseret_project_links SET state_json=?,revision=revision+1,updated_at=? WHERE id=?").bind(JSON.stringify(state), now, file.project_id),
           deseretOutboxStatement(db, String(file.project_id), String(deliveryLink.deseret_project_id), String(deliveryLink.source_revision), "project.delivered", { fileVersionId: payload.fileId, languageTaskId: file.language_project_id, languageTaskIds: [file.language_project_id], deliveredPackageIds: state.packages.filter(pack => pack.phase === "final" && !pack.withdrawn && pack.files.some(item => item.languageTaskId === file.language_project_id && item.fileVersionId === payload.fileId)).map(pack => pack.id), allDelivered, deliveryLocked: allDelivered }, now),
         ]);
-    } else await guardedMutation(db,deliveryGuard,deliveryValues,deliveryStatements);
+    } else await guardedMutation(db, `${deliveryGuard} AND NOT EXISTS (SELECT 1 FROM deseret_project_links WHERE id = ?)`,
+      [...deliveryValues, String(file.project_id)], deliveryStatements);
     return { ok: true, allDelivered };
   }
   if (["showcase.publish", "showcase.withdraw"].includes(action)) {

@@ -34,7 +34,7 @@ import {folderTreeUploadPurpose,uploadTypeError,uploadAccept} from "../lib/uploa
 import {uploadDisplayMime,type UploadedFileReference} from "../lib/upload-file-reference";
 import { projectStatusLabel, projectStatusTone, publisherReviewStatus, publisherTaskDisplayStatus } from "../lib/project-status";
 import TaskReviewPanel, {quoteReviewComment} from "./TaskReviewPanel";
-import TaskReviewLinks, {reviewPasswordLabel, RevokeReviewLink} from "./TaskReviewLinks";
+import TaskReviewLinks, {reviewScopeLabel, reviewPasswordLabel, RevokeReviewLink} from "./TaskReviewLinks";
 import { salesFinalFile, salesPreviewStatuses, salesDeliveryStatuses } from "../lib/sales-final-file";
 import {uploadWithFeedback,uploadOrigin,uploadActivityEvent,type UploadActivity} from "../lib/upload-activity";
 import DialogSections from "./DialogSections";
@@ -80,7 +80,6 @@ import { validCalendarDate, canCloseProject, hasReviewIssues } from "../lib/empl
 
 import {
   Children,
-  Fragment,
   isValidElement,
   cloneElement,
   DragEvent,
@@ -9123,8 +9122,6 @@ function SalesProjectWorkflow({
   openFiles,
   uploadFile,
   compact = false,
-  mode = "combined",
-  focusLanguageId = "",
 }: {
   platform: Platform;
   uploadFile: UploadHandler;
@@ -9140,27 +9137,16 @@ function SalesProjectWorkflow({
     folderCode?: string,
   ) => void;
   compact?: boolean;
-  mode?: "combined" | "preview" | "delivery";
-  focusLanguageId?: string;
 }) {
-  const [quoteDrafts,setQuoteDrafts]=useState<Record<string,{target:string;version:number;body:string}>>({});
-  const discardQuote=(id:string)=>setQuoteDrafts(current=>{const next={...current};delete next[id];return next;});
-  useDraftRisk(Object.keys(quoteDrafts).length>0);
-  const [feedbackNotes, setFeedbackNotes] = useState<Record<string, string>>(
-    {},
-  );
-  const [deliveryNotes, setDeliveryNotes] = useState<Record<string, string>>(
-    {},
-  );
-  const [busyKey, setBusyKey] = useState("");
+  const [quote, setQuote] = useState<{ taskId: string; notes: string } | null>(null);
   const [uploadLanguage, setUploadLanguage] = useState<Row | null>(null);
   const [expandedLanguage, setExpandedLanguage] = useState("");
-  const operationLock = useRef(false);
-  const canWrite = Boolean(platform.permissions.canDeliver);
+  const canManageTaskLinks = taskLinkAccess(platform, project);
+  const canReadTaskReview = taskWatchAccess(platform, project);
   const authority = `${platform.account.email}:${platform.account.access}:${s(project.id)}`;
   // Platform files contain the current sales projection. An older approved cut may
   // remain reviewable after a new submission. Only the review endpoint can confirm it.
-  const historyCandidates = JSON.stringify(compact && canWrite && platform.account.access==="client"
+  const historyCandidates = JSON.stringify(compact && canReadTaskReview
     ? languages.filter(task=>clientReviewStages.has(s(task.status))&&!salesFinalFile(platform.files,s(task.id))).map(task=>s(task.id)) : []);
   const [history,setHistory]=useState<{authority:string;ids:Set<string>}|null>(null);
   useEffect(()=>{
@@ -9183,60 +9169,8 @@ function SalesProjectWorkflow({
     })();
     return()=>controller.abort();
   },[historyCandidates,authority]);
-  const currentAuthority = useRef({ authority, canWrite });
-  useLayoutEffect(() => {
-    currentAuthority.current = { authority, canWrite };
-    return () => { currentAuthority.current = { authority: "", canWrite: false }; };
-  }, [authority, canWrite]);
-  useDraftRisk(Object.values(feedbackNotes).some(value=>value.trim()) || Object.values(deliveryNotes).some(value=>value.trim()) || Boolean(busyKey));
   const zh = locale === "zh";
-  const copyLink = async (token: unknown) => {
-    const link = `${window.location.origin}/share/${s(token)}`;
-    await copyShareLink(link, locale, toast);
-  };
-  const createLink = async (fileId: string, kind: "preview" | "delivery") => {
-    if (!currentAuthority.current.canWrite || operationLock.current) return;
-    operationLock.current = true;
-    const key = `${fileId}-${kind}`;
-    setBusyKey(key);
-    try {
-      const response = await fetch("/api/shares", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ fileId, kind, expiresInDays: 7, password: "" }),
-      });
-      const body = (await response.json()) as {
-        error?: string;
-        token?: string;
-      };
-      if (currentAuthority.current.authority !== authority || !currentAuthority.current.canWrite) return;
-      if (!response.ok || !body.token) toast(body.error ?? text[locale].error);
-      else {
-        await copyLink(body.token);
-        refresh();
-      }
-    } catch {
-      if (currentAuthority.current.authority === authority) toast(text[locale].error);
-    } finally {
-      operationLock.current = false;
-      setBusyKey("");
-    }
-  };
-  const submitDecision = async (action: string, payload: Record<string, string>, success: string, clearNotes: () => void) => {
-    if (!currentAuthority.current.canWrite || operationLock.current) return;
-    operationLock.current = true;
-    setBusyKey(action);
-    try {
-      const confirmed = await act(action, payload);
-      if (currentAuthority.current.authority !== authority || !currentAuthority.current.canWrite) return;
-      if (confirmed) { clearNotes(); toast(success); }
-    } catch {
-      if (currentAuthority.current.authority === authority) toast(text[locale].error);
-    } finally {
-      operationLock.current = false;
-      setBusyKey("");
-    }
-  };
+  const copyLink = (token: unknown) => copyShareLink(`${window.location.origin}/share/${s(token)}`, locale, toast);
   const stageIndex = (status: unknown) => {
     const value = s(status);
     if (["已交付", "已归档"].includes(value)) return 3;
@@ -9245,25 +9179,19 @@ function SalesProjectWorkflow({
     if (["待客户预览", "待最终确认", "客户要求修改"].includes(value)) return 1;
     return -1;
   };
-  const visibleLanguages = focusLanguageId
-    ? languages.filter((language) => s(language.id) === focusLanguageId)
-    : languages;
-  const workflowTitle = mode === "preview"
-    ? (zh ? "客户预览处理" : "Customer preview")
-    : mode === "delivery"
-      ? (zh ? "交付处理" : "Delivery")
-      : (zh ? "客户预览与交付" : "Customer preview and delivery");
   return (
     <Panel
-      id={mode === "preview" ? "preview-workflow" : "delivery-workflow"}
-      title={compact ? (zh ? "视频与成片" : "Videos and finals") : workflowTitle}
-      meta={`${visibleLanguages.length}`}
+      id="delivery-workflow"
+      title={compact ? (zh ? "视频与成片" : "Videos and finals") : (zh ? "客户预览与交付" : "Customer preview and delivery")}
+      meta={`${languages.length}`}
     >
-      {mode === "combined" && uploadLanguage && platform.permissions.canUpload && <SalesAssetUploadDialog locale={locale} project={project} language={uploadLanguage} folders={platform.folders} uploadFile={uploadFile} close={() => setUploadLanguage(null)} refresh={refresh} />}
+      {quote && <ReviewActionDialog platform={platform} languageId={quote.taskId} kind="decision" notes={quote.notes}
+        locale={locale} act={act} toast={toast} refresh={refresh} close={()=>setQuote(null)} />}
+      {uploadLanguage && platform.permissions.canUpload && <SalesAssetUploadDialog locale={locale} project={project} language={uploadLanguage} folders={platform.folders} uploadFile={uploadFile} close={() => setUploadLanguage(null)} refresh={refresh} />}
       <div className={compact ? "sales-compact-workflow" : "sales-workflow-list"}>
-        {compact && visibleLanguages.length > 0 && <div className="sales-language-columns" aria-hidden="true">{(zh ? ["视频名称","语言版本","当前状态","操作"] : ["Video","Language","Status","Actions"]).map(label=><span key={label}>{label}</span>)}</div>}
-        {compact && !visibleLanguages.length && <p className="muted">{zh ? "暂无语言版本" : "No language versions yet"}</p>}
-        {[...visibleLanguages].sort((left,right)=>compact ? s(left.video_id || left.video_name).localeCompare(s(right.video_id || right.video_name)) : 0).map((language, index, ordered) => {
+        {compact && languages.length > 0 && <div className="sales-language-columns" aria-hidden="true">{(zh ? ["视频名称","语言版本","当前状态","操作"] : ["Video","Language","Status","Actions"]).map(label=><span key={label}>{label}</span>)}</div>}
+        {compact && !languages.length && <p className="muted">{zh ? "暂无语言版本" : "No language versions yet"}</p>}
+        {[...languages].sort((left,right)=>compact ? s(left.video_id || left.video_name).localeCompare(s(right.video_id || right.video_name)) : 0).map((language, index, ordered) => {
           const languageId = s(language.id);
           const status = s(language.status);
           const stage = language.deseret_stage ?? project.deseret_stage;
@@ -9291,18 +9219,7 @@ function SalesProjectWorkflow({
           const delivery = platform.deliveryRecords.find(
             (item) => s(item.language_project_id) === languageId,
           );
-          const shares = final
-            ? platform.shares.filter(
-                (item) => s(item.file_id) === s(final.id) && n(item.enabled),
-              )
-            : [];
-          const previewShare = shares.find(
-            (item) => s(item.kind) === "preview",
-          );
-          const deliveryShare = shares.find(
-            (item) => s(item.kind) === "delivery",
-          );
-          const reviewRole = platform.account.access === "client" && canWrite;
+          const reviewRole = canReadTaskReview;
           const reviewStage = clientReviewStages.has(status);
           const historicReview = reviewRole && history?.authority===authority && history.ids.has(languageId);
           const canExpand = Boolean(reviewStage && (final || historicReview));
@@ -9366,7 +9283,7 @@ function SalesProjectWorkflow({
                   </div>
                 </section>
               ) : null}
-              {mode === "combined" && !compact ? <div className="production-file-actions"><button type="button" className="secondary-button" onClick={()=>openBusinessFiles(s(project.id),languageId)}>{zh?"查看任务文件":"View task files"}</button>{platform.permissions.canUpload&&status!=="待补充资料"&&<button type="button" className="secondary-button" onClick={()=>setUploadLanguage(language)}>{zh?"上传客户素材":"Upload client assets"}</button>}</div> : null}
+              {!compact ? <div className="production-file-actions"><button type="button" className="secondary-button" onClick={()=>openBusinessFiles(s(project.id),languageId)}>{zh?"查看任务文件":"View task files"}</button>{platform.permissions.canUpload&&status!=="待补充资料"&&<button type="button" className="secondary-button" onClick={()=>setUploadLanguage(language)}>{zh?"上传客户素材":"Upload client assets"}</button>}</div> : null}
               {project.source_system !== "deseret_book" && <div className="sales-stage-strip">
                 {(zh
                   ? ["质检通过", "客户预览", "最终确认", "已交付"]
@@ -9378,15 +9295,14 @@ function SalesProjectWorkflow({
                   </span>
                 ))}
               </div>}
-              {reviewRole && reviewStage && (!compact || canExpand) && <>
-                <TaskReviewPanel key={authority+":"+languageId+":"+status+":"+s(final?.id)} reviewRole="sales" taskId={languageId} locale={locale}
-                  onQuote={status==="待客户预览"&&final&&canWrite?(row,version)=>{
-                    if(quoteDrafts[languageId]&&!window.confirm(zh?"替换已引用的草稿？":"Replace the quoted draft?"))return;
-                    setQuoteDrafts(current=>({...current,[languageId]:{target:s(final.id),version:n(final.version),body:quoteReviewComment(row,version)}}));
-                  }:undefined}/>
+              {reviewRole && reviewStage && (!compact || canExpand) &&
+                <TaskReviewPanel key={authority+":"+languageId+":"+status+":"+s(final?.id)} reviewRole={platform.account.access === "project" ? "pm" : "sales"} taskId={languageId} locale={locale}
+                  onQuote={signoffAvailable(platform, project, language, final) && status === "待客户预览" ? (row, version) => {
+                    if (mayLeaveDrafts(locale)) setQuote({ taskId: languageId, notes: quoteReviewComment(row, version) });
+                  } : undefined}/>}
+              {canManageTaskLinks && reviewStage && (!compact || canExpand) &&
                 <TaskReviewLinks key={authority+":"+languageId} taskId={languageId} locale={locale} status={status} fileId={s(final?.id)}
-                  canManage={canWrite} links={platform.shares.filter(link=>s(link.language_project_id)===languageId)} refresh={refresh} copyLink={copyLink}/>
-              </>}
+                  canManage={canManageTaskLinks} links={platform.shares.filter(link=>s(link.language_project_id)===languageId)} refresh={refresh} copyLink={copyLink}/>}
               {final ? (
                 <div className={reviewRole ? "sales-review-actions" : "sales-preview-layout"}>
                   {!reviewRole && <div className="sales-video">
@@ -9408,7 +9324,7 @@ function SalesProjectWorkflow({
                       </div>
                     )}
                   </div>}
-                  <fieldset className="sales-final-actions" disabled={!canWrite || Boolean(busyKey)}>
+                  <div className="sales-final-summary">
                     <div className="sales-file-meta">
                       <strong>
                         {s(final.storage_name || final.original_name)}
@@ -9445,113 +9361,9 @@ function SalesProjectWorkflow({
                     ) : null}
                     {publisherStatus ? (
                       <div className="workflow-message"><strong>{labelStatus(publisherStatus, locale)}</strong></div>
-                    ) : status === "待客户预览" ? (
-                      <>
-                        {!reviewRole && <div className="sales-link-row">
-                          {previewShare ? (
-                            <button
-                              className="secondary-button"
-                              onClick={() => void copyLink(previewShare.token)}
-                            >
-                              {zh ? "复制客户预览链接" : "Copy preview link"}
-                            </button>
-                          ) : (
-                            <button
-                              className="secondary-button"
-                              disabled={busyKey === `${s(final.id)}-preview`}
-                              onClick={() =>
-                                void createLink(s(final.id), "preview")
-                              }
-                            >
-                              {zh ? "生成客户预览链接" : "Create preview link"}
-                            </button>
-                          )}
-                          <small>
-                            {zh
-                              ? "客户无需登录，仅可在线播放"
-                              : "No sign-in; streaming only"}
-                          </small>
-                        </div>}
-                        {quoteDrafts[languageId]&&<section className="review-quote" aria-label={zh?"引用的修改意见":"Quoted revision"}>
-                          <h4>{zh?"引用为修改意见":"Quoted revision request"} · {zh?"提交至":"Submit against"} v{quoteDrafts[languageId].version}</h4>
-                          <label>{zh?"引文与修改意见":"Source and revision notes"}<textarea rows={4} value={quoteDrafts[languageId].body}
-                            onChange={event=>setQuoteDrafts(current=>({...current,[languageId]:{...current[languageId],body:event.target.value}}))}/></label>
-                          {quoteDrafts[languageId].target!==s(final.id)&&<p role="alert">{zh?"当前成片已变更，请重新核对后引用。":"The current final changed. Review it and quote again."}</p>}
-                          <button type="button" disabled={!quoteDrafts[languageId].body.trim()||quoteDrafts[languageId].target!==s(final.id)} onClick={async()=>{
-                            await submitDecision("sales.customer_feedback",{languageProjectId:languageId,fileId:s(final.id),decision:"revision",comments:quoteDrafts[languageId].body},
-                              zh?"修改意见已提交项目负责人。":"Revision sent to the project manager.",()=>discardQuote(languageId));
-                          }}>{zh?"确认提交修改意见":"Confirm revision request"}</button>
-                          <button type="button" onClick={()=>discardQuote(languageId)}>{zh?"取消引用":"Cancel quote"}</button>
-                        </section>}
-                        <label className="sales-feedback-field">
-                          <span>
-                            {zh ? "客户反馈记录" : "Customer feedback"}
-                          </span>
-                          <textarea
-                            rows={4}
-                            value={feedbackNotes[languageId] ?? ""}
-                            onChange={(event) =>
-                              setFeedbackNotes((current) => ({
-                                ...current,
-                                [languageId]: event.target.value,
-                              }))
-                            }
-                            placeholder={
-                              zh
-                                ? "客户要求修改时，必须填写完整、可执行的意见"
-                                : "Complete, actionable notes are required for a revision request"
-                            }
-                          />
-                        </label>
-                        <div className="sales-decision-row">
-                          <button
-                            className="secondary-button danger"
-                            disabled={!feedbackNotes[languageId]?.trim()}
-                            onClick={async () => {
-                              await submitDecision("sales.customer_feedback", {
-                                  languageProjectId: languageId,
-                                  fileId: s(final.id),
-                                  decision: "revision",
-                                  comments: feedbackNotes[languageId] ?? "",
-                                },
-                                  zh
-                                    ? "客户意见已提交项目负责人确认。"
-                                    : "Customer feedback sent to the project manager.",
-                                  () => setFeedbackNotes(current => ({ ...current, [languageId]: "" })),
-                                );
-                            }}
-                          >
-                            {zh ? "客户要求修改" : "Revision requested"}
-                          </button>
-                          <button
-                            className="primary-button"
-                            onClick={async () => {
-                              if (!currentAuthority.current.canWrite || operationLock.current) return;
-                              if (
-                                !window.confirm(
-                                  zh
-                                    ? "确认客户已经认可该语言成品？"
-                                    : "Confirm that the customer approved this language final?",
-                                )
-                              )
-                                return;
-                              await submitDecision("sales.customer_feedback", {
-                                  languageProjectId: languageId,
-                                  fileId: s(final.id),
-                                  decision: "confirmed",
-                                  comments: feedbackNotes[languageId] ?? "",
-                                },
-                                  zh
-                                    ? "客户确认已记录，成品已完成交付。"
-                                    : "Customer confirmation recorded; the final is delivered.",
-                                  () => setFeedbackNotes(current => ({ ...current, [languageId]: "" })),
-                                );
-                            }}
-                          >
-                            {zh ? "客户确认成品" : "Customer approved"}
-                          </button>
-                        </div>
-                      </>
+                    ) : status === "待客户预览" || status === "待交付" ? (
+                      signoffAvailable(platform, project, language, final) &&
+                        <TaskConclusion key={authority + languageId} language={language} final={final} locale={locale} act={act} toast={toast} />
                     ) : status === "待最终确认" ? (
                       <div className="workflow-message warn">
                         <strong>
@@ -9574,78 +9386,6 @@ function SalesProjectWorkflow({
                             : "The project manager confirmed the feedback and the editor is revising this language version independently."}
                         </p>
                       </div>
-                    ) : status === "待交付" ? (
-                      <>
-                        {!reviewRole && <div className="sales-link-row">
-                          {deliveryShare ? (
-                            <button
-                              className="secondary-button"
-                              onClick={() => void copyLink(deliveryShare.token)}
-                            >
-                              {zh ? "复制交付下载链接" : "Copy delivery link"}
-                            </button>
-                          ) : (
-                            <button
-                              className="secondary-button"
-                              disabled={busyKey === `${s(final.id)}-delivery`}
-                              onClick={() =>
-                                void createLink(s(final.id), "delivery")
-                              }
-                            >
-                              {zh ? "生成交付下载链接" : "Create delivery link"}
-                            </button>
-                          )}
-                          <small>
-                            {zh
-                              ? "客户确认后才可生成下载链接"
-                              : "Available after customer approval"}
-                          </small>
-                        </div>}
-                        <label className="sales-feedback-field">
-                          <span>
-                            {zh
-                              ? "交付备注（可选）"
-                              : "Delivery note (optional)"}
-                          </span>
-                          <textarea
-                            rows={3}
-                            value={deliveryNotes[languageId] ?? ""}
-                            onChange={(event) =>
-                              setDeliveryNotes((current) => ({
-                                ...current,
-                                [languageId]: event.target.value,
-                              }))
-                            }
-                            placeholder={
-                              zh
-                                ? "例如：已通过邮件发送下载链接"
-                                : "For example: download link sent by email"
-                            }
-                          />
-                        </label>
-                        <button
-                          className="primary-button sales-deliver-button"
-                          onClick={async () => {
-                            if (!currentAuthority.current.canWrite || operationLock.current) return;
-                            if (
-                              !window.confirm(
-                                zh
-                                  ? "确认已经把该语言成品实际交付给客户？"
-                                  : "Confirm that this language final was delivered to the customer?",
-                              )
-                            )
-                              return;
-                            await submitDecision("project.deliver", {
-                                fileId: s(final.id),
-                                notes: deliveryNotes[languageId] ?? "",
-                              }, text[locale].deliverySaved,
-                              () => setDeliveryNotes(current => ({ ...current, [languageId]: "" })),
-                            );
-                          }}
-                        >
-                          {zh ? "确认已交付客户" : "Confirm customer delivery"}
-                        </button>
-                      </>
                     ) : status === "已交付" ? (
                       <div className="workflow-message ok">
                         <strong>
@@ -9658,14 +9398,6 @@ function SalesProjectWorkflow({
                               ? "该语言成品已完成交付。"
                               : "This language final has been delivered."}
                         </p>
-                        {!reviewRole && deliveryShare ? (
-                          <button
-                            className="secondary-button"
-                            onClick={() => void copyLink(deliveryShare.token)}
-                          >
-                            {zh ? "复制交付链接" : "Copy delivery link"}
-                          </button>
-                        ) : null}
                       </div>
                     ) : (
                       <div className="workflow-message">
@@ -9679,7 +9411,7 @@ function SalesProjectWorkflow({
                         </p>
                       </div>
                     )}
-                  </fieldset>
+                  </div>
                 </div>
               ) : publisherStatus ? (
                 <div className="workflow-message"><strong>{labelStatus(publisherStatus, locale)}</strong></div>
@@ -9721,70 +9453,152 @@ function SalesProjectWorkflow({
   );
 }
 
-function CustomerWorkflowDialog({
-  platform,
-  languageId,
-  mode,
-  locale,
-  act,
-  toast,
-  refresh,
-  openFiles,
-  uploadFile,
-  close,
-}: {
+type ReviewPageProps = {
   platform: Platform;
-  languageId: string;
-  mode: "preview" | "delivery";
   locale: Locale;
   act: (action: string, payload: Record<string, string>) => Promise<boolean>;
   toast: (message: string) => void;
   refresh: () => void;
-  openFiles: (projectId: string, languageId?: string, folderCode?: string) => void;
-  uploadFile: UploadHandler;
-  close: () => void;
-}) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  const language = platform.languages.find((item) => s(item.id) === languageId);
-  const project = language
-    ? platform.projects.find((item) => s(item.id) === s(language.project_id))
-    : undefined;
+};
+
+function taskLinkAccess({ account, permissions }: Platform, project?: Row) {
+  return Boolean(project && permissions.canDeliver && (account.access === "project" ||
+    (account.access === "client" && project.sales_email === account.email)));
+}
+
+function taskWatchAccess(platform: Platform, project?: Row) {
+  return platform.account.access === "project"
+    ? Boolean(project && platform.permissions.canManageProjects)
+    : taskLinkAccess(platform, project);
+}
+
+function signoffAvailable(platform: Platform, project: Row | undefined, task: Row, final?: Row) {
+  if (!project || !taskLinkAccess(platform, project) || !final ||
+      !["qc_approved", "final"].includes(s(final.status)) ||
+      !["待客户预览", "待交付"].includes(s(task.status))) return false;
+  if (project.deleted_at || ["已终止", "已归档"].includes(s(project.status)) ||
+      platform.clients.some(client=>client.id === project.client_id && (client.deleted_at || client.status === "Disabled"))) return false;
+  if (project.source_system === "deseret_book" &&
+      (task.status !== "待交付" || (task.deseret_stage ?? project.deseret_stage) !== "delivery")) return false;
+  return platform.account.access === "client" ||
+    (platform.permissions.canManageProjects && project.project_owner_email === platform.account.email);
+}
+
+function TaskConclusion({ language, final, locale, act, toast, initialNotes = "" }: {
+  language: Row; final: Row; initialNotes?: string;
+} & Pick<ReviewPageProps, "locale" | "act" | "toast">) {
   const zh = locale === "zh";
-  useEffect(() => {
-    dialog.current?.showModal();
-  }, []);
+  const delivery = language.status === "待交付";
+  const fileId = s(final.id), revision = s(language.revision);
+  const [target, setTarget] = useState({ fileId, revision });
+  const [notes, setNotes] = useState(initialNotes);
+  const [busy, setBusy] = useState(false);
+  const lock = useRef(false), active = useRef(true);
+  useLayoutEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
+  useDraftRisk(Boolean(notes.trim()) || busy);
+  const changed = fileId !== target.fileId || revision !== target.revision;
+  async function submit(decision: "revision" | "confirmed" | "delivery") {
+    if (lock.current || changed || !active.current || (decision === "revision" && !notes.trim())) return;
+    if (decision !== "revision" && !window.confirm(decision === "delivery"
+      ? (zh ? "确认客户已收到这版成片？" : "Confirm that the customer received this final?")
+      : (zh ? "确认客户已通过这版成片？" : "Confirm that the customer approved this final?"))) return;
+    lock.current = true;
+    setBusy(true);
+    const payload: Record<string, string> = { fileId };
+    if (revision) payload.expectedRevision = revision;
+    try {
+      const saved = decision === "delivery"
+        ? await act("project.deliver", { ...payload, notes: notes.trim() })
+        : await act("sales.customer_feedback", { ...payload, languageProjectId: s(language.id), decision, comments: notes.trim() });
+      if (active.current && saved) {
+        setNotes("");
+        toast(decision === "revision" ? (zh ? "修改意见已提交。" : "Revision request submitted.")
+          : decision === "delivery" ? text[locale].deliverySaved : (zh ? "客户通过已记录。" : "Customer approval recorded."));
+      }
+    } catch {
+      if (active.current) toast(text[locale].error);
+    } finally {
+      lock.current = false;
+      if (active.current) setBusy(false);
+    }
+  }
+  return <fieldset className="sales-final-actions" disabled={busy}>
+    <label className="sales-feedback-field">{delivery ? (zh ? "交付备注（选填）" : "Delivery note (optional)") : (zh ? "客户意见" : "Customer feedback")}
+      <textarea rows={3} value={notes} onChange={event => setNotes(event.target.value)}
+        placeholder={delivery ? undefined : zh ? "退回修改时，请填写需要调整的内容" : "Describe the changes needed for a revision"} />
+    </label>
+    {changed && <p role="alert">{zh ? "成片或任务状态已更新。" : "The final or task status has changed."} <button type="button"
+      onClick={()=>setTarget({fileId, revision})}>{zh ? "已核对当前成片" : "I reviewed the current final"}</button></p>}
+    <div className="sales-decision-row">{delivery ?
+      <button type="button" className="primary-button" disabled={changed} onClick={()=>void submit("delivery")}>{zh ? "确认已交付客户" : "Confirm customer delivery"}</button> : <>
+      <button type="button" className="secondary-button" disabled={changed || !notes.trim()} onClick={()=>void submit("revision")}>{zh ? "退回修改" : "Request changes"}</button>
+      <button type="button" className="primary-button" disabled={changed} onClick={()=>void submit("confirmed")}>{zh ? "确认客户通过" : "Confirm customer approval"}</button>
+    </>}</div>
+  </fieldset>;
+}
+
+type ReviewAction = "links" | "watch" | "decision";
+type ReviewSelection = { languageId: string; kind: ReviewAction; notes?: string };
+
+function ReviewRowActions({ platform, language, locale, open }: {
+  platform: Platform; language: Row; locale: Locale; open: (kind: ReviewAction) => void;
+}) {
+  const project = platform.projects.find(item => item.id === language.project_id);
+  const final = salesFinalFile(platform.files, s(language.id));
+  const zh = locale === "zh";
+  return <div className="table-actions review-row-actions">
+    {taskLinkAccess(platform, project) && <button onClick={()=>open("links")}>{zh ? "分享链接" : "Share links"}</button>}
+    {taskWatchAccess(platform, project) && <button onClick={()=>open("watch")}>{zh ? "审片与讨论" : "Review and discussion"}</button>}
+    {signoffAvailable(platform, project, language, final) && <button onClick={()=>open("decision")}>{language.status === "待交付"
+      ? (zh ? "确认交付" : "Confirm delivery") : (zh ? "提交结论" : "Submit decision")}</button>}
+  </div>;
+}
+
+function ReviewActionDialog({ platform, languageId, kind, notes, locale, act, toast, refresh, close }: ReviewPageProps & ReviewSelection & { close: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const language = platform.languages.find(item => item.id === languageId);
+  const project = language && platform.projects.find(item => item.id === language.project_id);
+  const final = salesFinalFile(platform.files, languageId);
+  const zh = locale === "zh";
+  const sharing = kind === "links";
+  const title = sharing ? (zh ? "分享链接" : "Share links") : language?.status === "待交付"
+    ? (zh ? "确认交付" : "Confirm delivery") : (zh ? "提交结论" : "Submit decision");
+  useEffect(() => { dialog.current?.showModal(); }, []);
   const attemptClose = () => { if (mayLeaveDrafts(locale)) close(); };
-  return (
-    <dialog
-      ref={dialog}
-      className="account-access-dialog customer-workflow-dialog"
-      data-workflow={project?.source_system === "deseret_book" && mode === "delivery" ? "deseret" : undefined}
-      aria-labelledby="customer-workflow-dialog-title"
-      onCancel={(event) => { event.preventDefault(); attemptClose(); }}
-    ><DialogSections>
-      <header>
-        <div>
-          <h2 id="customer-workflow-dialog-title">{mode === "preview" ? (zh ? "客户预览处理" : "Customer preview") : (zh ? "交付处理" : "Delivery")}</h2>
-          <p>{project && language ? `${s(project.client_name)} · ${s(project.name)} · ${s(language.video_name)} · ${s(language.language)}` : (zh ? "任务已不可用" : "Task unavailable")}</p>
-        </div>
-        <button className="secondary-button" onClick={attemptClose}>{zh ? "关闭" : "Close"}</button>
-      </header>
-      {project && language ? <SalesProjectWorkflow
-        key={`${platform.account.email}:${s(project.id)}:${languageId}`}
-        platform={platform}
-        project={project}
-        languages={[language]}
-        locale={locale}
-        act={act}
-        toast={toast}
-        refresh={refresh}
-        openFiles={openFiles}
-        uploadFile={uploadFile}
-        mode={mode}
-        focusLanguageId={languageId}
-      /> : <div className="workflow-message bad"><strong>{zh ? "任务已不可用" : "Task unavailable"}</strong><p>{zh ? "请关闭弹窗并刷新列表。" : "Close this dialog and refresh the list."}</p></div>}
-    </DialogSections></dialog>
-  );
+  return <dialog ref={dialog} className="account-access-dialog review-action-dialog" aria-labelledby="review-action-title"
+    onCancel={event => { event.preventDefault(); attemptClose(); }}><DialogSections>
+    <header><div><h2 id="review-action-title">{title}</h2>
+      {project && language && <p>{[project.name, language.video_name, language.language].filter(Boolean).join(" · ")}</p>}</div>
+      <button className="secondary-button" onClick={attemptClose}>{zh ? "关闭" : "Close"}</button></header>
+    {!project || !language ? <p>{zh ? "任务已不可用" : "Task unavailable"}</p> : sharing ?
+      taskLinkAccess(platform, project) && <TaskReviewLinks standalone key={platform.account.email + languageId} taskId={languageId}
+        locale={locale} status={s(language.status)} fileId={s(final?.id)} canManage links={platform.shares.filter(link=>link.language_project_id === languageId)}
+        refresh={refresh} copyLink={token=>copyShareLink(`${window.location.origin}/share/${s(token)}`, locale, toast)} /> :
+      <div className="review-conclusion"><div className="sales-file-meta">
+        {final && <><strong>{s(final.original_name)}</strong><small>v{n(final.version)} · {formatSize(final.size_bytes)}</small></>}
+        <Status value={publisherTaskDisplayStatus(project.source_system, language.status, language.deseret_stage ?? project.deseret_stage)} locale={locale}/>
+      </div>{final && signoffAvailable(platform, project, language, final) &&
+        <TaskConclusion key={platform.account.email + ":" + platform.account.access + ":" + languageId + ":" + s(language.status)}
+          language={language} final={final} locale={locale} act={act} toast={toast} initialNotes={notes}/>}</div>}
+  </DialogSections></dialog>;
+}
+
+function FullTaskWatch({ platform, languageId, locale, delivery, back, quote }: {
+  platform: Platform; languageId: string; locale: Locale; delivery?: boolean; back: () => void; quote: (notes: string) => void;
+}) {
+  const language = platform.languages.find(item => item.id === languageId);
+  const project = language && platform.projects.find(item => item.id === language.project_id);
+  const backButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => { backButton.current?.focus(); }, [languageId]);
+  return <section className="full-task-watch">
+    <button ref={backButton} type="button" className="link-button review-back" onClick={()=>{if (mayLeaveDrafts(locale)) back();}}>
+      ← {delivery ? (locale === "zh" ? "返回交付列表" : "Back to deliveries") : (locale === "zh" ? "返回客户预览列表" : "Back to customer previews")}</button>
+    {language && taskWatchAccess(platform, project) ? <TaskReviewPanel key={platform.account.email + ":" + platform.account.access + ":" + languageId}
+      locale={locale} taskId={languageId} reviewRole={platform.account.access === "project" ? "pm" : "sales"}
+      onQuote={language.status === "待客户预览" && signoffAvailable(platform, project, language, salesFinalFile(platform.files, languageId))
+        ? (row,version)=>quote(quoteReviewComment(row,version)) : undefined} /> :
+      <p>{locale === "zh" ? "任务已不可用" : "Task unavailable"}</p>}
+  </section>;
 }
 
 function ProjectLifecyclePanel({
@@ -18268,30 +18082,20 @@ function QualityWorkbenchPage({
   );
 }
 
-function SharesPage({
-  platform,
-  locale,
-  act,
-  refresh,
-  toast,
-  openFiles,
-  uploadFile,
-}: {
-  platform: Platform;
-  locale: Locale;
-  act: (action: string, payload: Record<string, string>) => Promise<boolean>;
-  refresh: () => void;
-  toast: (message: string) => void;
-  openFiles: (projectId: string, languageId?: string, folderCode?: string) => void;
-  uploadFile: UploadHandler;
-}) {
+function SharesPage({ platform, locale, act, refresh, toast }: ReviewPageProps) {
   const t = text[locale];
   const [tab, setTab] = useState<"queue" | "history">("queue");
-  const [expandedLanguageId, setExpandedLanguageId] = useState("");
   const [query, setQuery] = useState("");
   const [clientFilter, setClientFilter] = useState("");
   const [languageFilter, setLanguageFilter] = useState("");
-  const [previewLanguageId, setPreviewLanguageId] = useState("");
+  const [watch, setWatch] = useState("");
+  const [action, setAction] = useState<ReviewSelection | null>(null);
+  const open = (languageId: string, kind: ReviewAction) => {
+    if (kind === "watch") setWatch(languageId);
+    else setAction({languageId, kind});
+  };
+  const actionDialog = action && <ReviewActionDialog key={action.languageId + action.kind} {...action}
+    platform={platform} locale={locale} act={act} refresh={refresh} toast={toast} close={()=>setAction(null)} />;
   const previewClients = [
     ...new Set(
       [...platform.languages, ...platform.shares]
@@ -18336,6 +18140,8 @@ function SharesPage({
       refresh();
     } else toast(t.error);
   };
+  if (watch) return <><FullTaskWatch languageId={watch} platform={platform} locale={locale} back={()=>setWatch("")}
+    quote={notes=>setAction({languageId:watch,kind:"decision",notes})} />{actionDialog}</>;
   return (
     <>
       <Heading locale={locale} title={t.previews} />
@@ -18426,48 +18232,23 @@ function SharesPage({
                 (link) => s(link.language_project_id) === languageId,
               );
               const latest = links[0];
-              const expanded = expandedLanguageId === languageId;
+              const scopes = [...new Set(links.map(link => reviewScopeLabel(link, locale)))];
               return (
-                <Fragment key={languageId}>
-                  <tr><td><strong>{s(item.project_name)}</strong></td><td>{s(item.client_name)}</td><td>{languageLabel(item.language_code, item.language, locale)}</td><td><Status value={publisherStatus || item.status} locale={locale}/></td>
-                    <td><strong>{final ? s(final.original_name) : "—"}</strong><small>{latest ? `${formatDate(latest.expires_at, locale)} · ${n(latest.access_count)} ${locale === "zh" ? "次访问" : "visits"}` : locale === "zh" ? "尚未创建预览链接" : "No preview link yet"}</small></td>
-                    <td><div className="table-actions"><button type="button" onClick={() => setPreviewLanguageId(languageId)}>{publisherStatus ? (locale === "zh" ? "查看状态" : "View status") : (locale === "zh" ? "处理客户预览" : "Handle preview")}</button><button type="button" aria-expanded={expanded} onClick={() => setExpandedLanguageId(expanded ? "" : languageId)}>{expanded ? (locale === "zh" ? "收起记录" : "Hide history") : (locale === "zh" ? "预览记录" : "Preview history")}</button></div></td>
+                  <tr key={languageId}><td><strong>{s(item.project_name)}</strong></td><td>{s(item.client_name)}</td><td>{languageLabel(item.language_code, item.language, locale)}</td><td><Status value={publisherStatus || item.status} locale={locale}/></td>
+                    <td><strong>{final ? s(final.original_name) : "—"}</strong><small>{latest ? `${scopes.join(" / ")} · ${formatDate(latest.expires_at, locale)} · ${n(latest.access_count)} ${locale === "zh" ? "次访问" : "visits"}` : locale === "zh" ? "尚未创建预览链接" : "No preview link yet"}</small></td>
+                    <td><ReviewRowActions platform={platform} language={item} locale={locale} open={kind => open(languageId, kind)} /></td>
                   </tr>
-                  {expanded ? (
-                    <tr className="preview-expanded"><td colSpan={6}><div className="preview-link-history">
-                      <strong>{locale === "zh" ? "该任务的预览记录" : "Preview history for this task"}</strong>
-                      {links.length ? links.map((link) => {
-                        const href = `/share/${s(link.token)}`;
-                        return (
-                          <div key={s(link.id)}>
-                            <span><Status value={n(link.enabled) ? "active" : "disabled"} locale={locale} /></span>
-                            <span>{s(link.original_name)} · {reviewPasswordLabel(link,locale)}</span>
-                            <span>{formatDate(link.expires_at, locale)}</span>
-                            <span>{n(link.access_count)} {locale === "zh" ? "次" : "visits"}</span>
-                            <div className="table-actions">
-                              {n(link.enabled) ? <>
-                                <button onClick={() => void copyShareLink(`${window.location.origin}${href}`, locale, toast)}>{t.copy}</button>
-                                <a href={href} target="_blank" rel="noreferrer">{t.visit}</a>
-                                {link.scope_type==="language_task"?<RevokeReviewLink shareId={s(link.id)} taskId={s(link.language_project_id)} locale={locale} refresh={refresh}/>:<button className="danger" onClick={() => void revoke(s(link.id))}>{locale === "zh" ? "撤销" : "Revoke"}</button>}
-                              </> : null}
-                            </div>
-                          </div>
-                        );
-                      }) : <small>{locale === "zh" ? "暂无记录" : "No history yet"}</small>}
-                    </div></td></tr>
-                  ) : null}
-                </Fragment>
               );
             })}
             {!queue.length ? <tr><td colSpan={6}><Empty locale={locale}/></td></tr> : null}
           </tbody></table></DataListTable>
         ) : (
         <DataListTable className="work-table-wrap" ariaLabel={locale === "zh" ? "数据表格" : "Data table"}>
-          <table className="work-table">
+          <table className="work-table preview-history-table">
             <thead>
               <tr>
                 <th>{t.project}</th>
-                <th>{t.fileName}</th>
+                <th>{locale === "zh" ? "分享范围 / 文件" : "Scope / file"}</th>
                 <th>{t.status}</th>
                 <th>{t.expiresAt}</th>
                 <th>{t.accessCount}</th>
@@ -18483,8 +18264,8 @@ function SharesPage({
                         <strong>{s(item.project_name)}</strong>
                         <small>{s(item.client_name)}</small>
                       </td>
-                      <td>{s(item.original_name)}<small>{reviewPasswordLabel(item,locale)}</small>
-                        {platform.account.access==="client"&&item.language_project_id!=null&&<button type="button" onClick={()=>setPreviewLanguageId(s(item.language_project_id))}>{locale==="zh"?"打开任务审片":"Open task review"}</button>}
+                      <td><strong>{reviewScopeLabel(item,locale)}</strong><small>{s(item.original_name)}</small><small>{reviewPasswordLabel(item,locale)}</small>
+
                       </td>
                       <td>
                         <Status
@@ -18492,10 +18273,12 @@ function SharesPage({
                           locale={locale}
                         />
                       </td>
-                      <td>{formatDate(item.expires_at, locale)}</td>
-                      <td>{n(item.access_count)}</td>
+                      <td><span className="review-history-label">{t.expiresAt} · </span>{formatDate(item.expires_at, locale)}</td>
+                      <td><span className="review-history-label">{t.accessCount} · </span>{n(item.access_count)}</td>
                       <td>
                         <div className="table-actions">
+                        {Boolean(item.language_project_id) && taskWatchAccess(platform, platform.projects.find(p=>p.id===item.project_id)) &&
+                          <button type="button" onClick={()=>open(s(item.language_project_id),"watch")}>{locale==="zh"?"审片与讨论":"Review and discussion"}</button>}
                           {n(item.enabled) ? (
                             <>
                               <button
@@ -18506,12 +18289,12 @@ function SharesPage({
                               <a href={href} target="_blank" rel="noreferrer">
                                 {t.visit}
                               </a>
-                              {item.scope_type==="language_task"?<RevokeReviewLink shareId={s(item.id)} taskId={s(item.language_project_id)} locale={locale} refresh={refresh}/>:<button
+                              {taskLinkAccess(platform,platform.projects.find(p=>p.id===item.project_id)) && (item.scope_type==="language_task"?<RevokeReviewLink shareId={s(item.id)} taskId={s(item.language_project_id)} locale={locale} refresh={refresh}/>:<button
                                 className="danger"
                                 onClick={() => void revoke(s(item.id))}
                               >
                                 {locale === "zh" ? "撤销" : "Revoke"}
-                              </button>}
+                              </button>)}
                             </>
                           ) : (
                             "—"
@@ -18526,28 +18309,12 @@ function SharesPage({
         </DataListTable>
         )}
       </Panel>
-      {previewLanguageId ? <CustomerWorkflowDialog platform={platform} languageId={previewLanguageId} mode="preview" locale={locale} act={act} toast={toast} refresh={refresh} openFiles={openFiles} uploadFile={uploadFile} close={() => setPreviewLanguageId("")} /> : null}
+      {actionDialog}
     </>
   );
 }
 
-function DeliveriesPage({
-  platform,
-  locale,
-  act,
-  refresh,
-  toast,
-  openFiles,
-  uploadFile,
-}: {
-  platform: Platform;
-  locale: Locale;
-  act: (action: string, payload: Record<string, string>) => Promise<boolean>;
-  refresh: () => void;
-  toast: (message: string) => void;
-  openFiles: (projectId: string, languageId?: string, folderCode?: string) => void;
-  uploadFile: UploadHandler;
-}) {
+function DeliveriesPage({ platform, locale, act, refresh, toast }: ReviewPageProps) {
   const t = platform.account.access === "client" ? {...text[locale], deliveries: locale === "zh" ? "客户交付" : "Customer delivery"} : text[locale];
   const [tab, setTab] = useState<"ready" | "delivered">("ready");
   const [page, setPage] = useState(1);
@@ -18555,7 +18322,14 @@ function DeliveriesPage({
   const [query, setQuery] = useState("");
   const [clientFilter, setClientFilter] = useState("");
   const [languageFilter, setLanguageFilter] = useState("");
-  const [deliveryLanguageId, setDeliveryLanguageId] = useState("");
+  const [watch, setWatch] = useState("");
+  const [action, setAction] = useState<ReviewSelection | null>(null);
+  const open = (languageId: string, kind: ReviewAction) => {
+    if (kind === "watch") setWatch(languageId);
+    else setAction({languageId, kind});
+  };
+  const actionDialog = action && <ReviewActionDialog key={action.languageId + action.kind} {...action}
+    platform={platform} locale={locale} act={act} refresh={refresh} toast={toast} close={()=>setAction(null)} />;
   const stages = {
     ready: ["待交付"],
     delivered: ["已交付", "已归档"],
@@ -18589,6 +18363,8 @@ function DeliveriesPage({
     setTab(value);
     setPage(1);
   };
+  if (watch) return <><FullTaskWatch languageId={watch} platform={platform} locale={locale} delivery back={()=>setWatch("")}
+    quote={notes=>setAction({languageId:watch,kind:"decision",notes})} />{actionDialog}</>;
   return (
     <>
       <Heading locale={locale} title={t.deliveries} />
@@ -18702,6 +18478,7 @@ function DeliveriesPage({
             <tbody>
               {visibleRows.map((item) => {
                 const final = salesFinalFile(platform.files, s(item.id), salesDeliveryStatuses);
+                const receipt = tab === "delivered" && platform.deliveryRecords.find(record=>record.language_project_id === item.id);
                 return (
                   <tr key={s(item.id)} data-workflow={item.source_system === "deseret_book" || platform.projects?.some(project => project.id === item.project_id && project.source_system === "deseret_book") ? "deseret" : undefined}>
                     <td>
@@ -18716,6 +18493,8 @@ function DeliveriesPage({
                           <small>
                             v{n(final.version)} · {formatSize(final.size_bytes)}
                           </small>
+                          {receipt && <small>{[s(receipt.owner_name), formatDate(receipt.delivered_at, locale)].filter(Boolean).join(" · ")}
+                            {receipt.notes ? <> · <BusinessText value={receipt.notes} /></> : null}</small>}
                         </>
                       ) : (
                         "—"
@@ -18725,12 +18504,7 @@ function DeliveriesPage({
                       <Status value={item.status} locale={locale} />
                     </td>
                     <td>
-                      <button
-                        className="row-action"
-                        onClick={() => setDeliveryLanguageId(s(item.id))}
-                      >
-                        {locale === "zh" ? (tab === "delivered" ? "查看交付详情" : "办理交付") : (tab === "delivered" ? "View delivery" : "Handle delivery")}
-                      </button>
+                      <ReviewRowActions platform={platform} language={item} locale={locale} open={kind=>open(s(item.id),kind)} />
                     </td>
                   </tr>
                 );
@@ -18751,7 +18525,7 @@ function DeliveriesPage({
         />
         {!rows.length ? <Empty locale={locale} /> : null}
       </Panel>
-      {deliveryLanguageId ? <CustomerWorkflowDialog platform={platform} languageId={deliveryLanguageId} mode="delivery" locale={locale} act={act} toast={toast} refresh={refresh} openFiles={openFiles} uploadFile={uploadFile} close={() => setDeliveryLanguageId("")} /> : null}
+      {actionDialog}
     </>
   );
 }
@@ -23403,8 +23177,6 @@ if (account.access === "project") return <ProjectManagementWorkspace platform={p
             act={act}
             refresh={refresh}
             toast={toast}
-            openFiles={openFiles}
-            uploadFile={uploadFile}
           />
         );
       case "deliveries":
@@ -23415,8 +23187,6 @@ if (account.access === "project") return <ProjectManagementWorkspace platform={p
             act={act}
             refresh={refresh}
             toast={toast}
-            openFiles={openFiles}
-            uploadFile={uploadFile}
           />
         );
       case "assets":

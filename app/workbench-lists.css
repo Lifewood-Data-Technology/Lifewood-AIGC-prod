@@ -102,3 +102,28 @@
   .app-shell .workbench-data-list .standards-toolbar > .data-list-field { min-width: 0; max-width: none; width: 100%; }
 }
 .production-discard-confirm{display:flex;flex-wrap:wrap;align-items:center;gap:6px;flex-basis:100%}.production-discard-confirm>span{flex-basis:100%;overflow-wrap:anywhere}
+
+/* Customer preview and delivery actions share a task, but have separate workspaces. */
+.full-task-watch { width:100%; min-width:0; }
+.full-task-watch .review-back { margin:0 0 1rem; }
+.app-shell dialog.account-access-dialog.review-action-dialog:has(> .dialog-scroll-body) { width:min(38rem,calc(100% - 2rem)); height:fit-content; max-height:calc(100dvh - 2rem); }
+.app-shell dialog.account-access-dialog.review-action-dialog:has(> .dialog-scroll-body) > .dialog-scroll-body { padding:1.25rem; overflow:auto; min-width:0; flex:0 1 auto; }
+.review-conclusion { display:grid; gap:1rem; }
+.review-conclusion .sales-file-meta { display:grid; justify-items:start; gap:.35rem; overflow-wrap:anywhere; }
+.review-conclusion .sales-final-actions { display:grid; gap:1rem; border:0; margin:0; padding:0; min-width:0; }
+.review-conclusion textarea { width:100%; resize:vertical; }
+.review-conclusion .sales-decision-row,.app-shell .review-row-actions { display:flex; flex-wrap:wrap; gap:.5rem; }
+.review-conclusion .sales-decision-row { justify-content:flex-end; }
+.review-history-label {display:none}
+@media (max-width:760px) {
+  .review-history-label {display:inline;color:var(--muted)}
+  .app-shell .workbench-data-list :is(.preview-queue-table,.preview-history-table,.delivery-record-table) { display:block; min-width:0; width:100%; }
+  .app-shell :is(.preview-queue-table,.preview-history-table,.delivery-record-table) thead { position:absolute; width:1px; height:1px; clip-path:inset(50%); overflow:hidden; }
+  .app-shell :is(.preview-queue-table,.preview-history-table,.delivery-record-table) tbody { display:grid; }
+  .app-shell :is(.preview-queue-table,.preview-history-table,.delivery-record-table) tbody tr { display:flex; flex-wrap:wrap; align-items:center; gap:.45rem .75rem; padding:.85rem; border-bottom:1px solid var(--line); }
+  .app-shell .workbench-data-list :is(.preview-queue-table,.preview-history-table,.delivery-record-table) td { display:block; height:auto; min-height:0; width:auto; max-width:100%; min-width:0; border:0; padding:0; white-space:normal; overflow-wrap:anywhere; }
+  .app-shell .workbench-data-list :is(.preview-queue-table,.preview-history-table,.delivery-record-table) td:is(:first-child,:last-child),
+  .app-shell .workbench-data-list .preview-queue-table td:nth-child(5),
+  .app-shell .workbench-data-list .preview-history-table td:nth-child(2) { flex-basis:100%; }
+  .app-shell .preview-history-table td .table-actions { display:flex; flex-wrap:wrap; }
+}

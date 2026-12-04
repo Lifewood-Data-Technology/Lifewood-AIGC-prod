@@ -331,6 +331,45 @@ test("customer review through real sessions, storage transfers and concurrent tr
     assert.equal(after.status, "已交付");
   }
   t.diagnostic("Sales feedback and delivery reject stale/video-mismatched targets and record each formal confirmation once");
+  // Use the same run-owned project with delegated accounts and independently authenticated requests.
+  const otherPm = await login("otherPm", password);
+  const pmRequest = (session, action, decision, expectedRevision) => agent.request(session, "/api/workflow", "POST", {
+    action, payload: {fileId:legacyFinal, languageProjectId:task, expectedRevision:String(expectedRevision),
+      decision, comments:"Synthetic customer decision", notes:"Synthetic delivery confirmation"},
+  });
+  const grant = async (who, key, allowed) => insertInto(db, "account_permissions", {
+    id:randomUUID(),account_email:email(who),permission_key:key,allowed,updated_by:email("system"),
+  });
+  const ungranted = await pmRequest(pm, "project.deliver", "", 1);
+  assert.equal(ungranted.status, 403);
+  await ungranted.body?.cancel();
+  for (const who of ["pm","otherPm"]) await grant(who, "delivery.manage", 1);
+  for (const [action, decision, stage, nextStatus] of [
+    ["sales.customer_feedback","revision","待客户预览","待最终确认"],
+    ["sales.customer_feedback","confirmed","待客户预览","已交付"],
+    ["project.deliver","","待交付","已交付"],
+  ]) {
+    await db.execute("UPDATE language_projects SET status=?,revision=revision+1 WHERE id=?", [stage,task]);
+    await db.execute("UPDATE project_files SET status='qc_approved' WHERE id=?", [legacyFinal]);
+    await db.execute("UPDATE aigc_files SET status='qc_approved' WHERE current_version_id=?", [legacyFinal]);
+    const [[current]] = await db.execute("SELECT revision FROM language_projects WHERE id=?", [task]);
+    const rev = Number(current.revision);
+    assert.equal((await pmRequest(otherPm,action,decision,rev)).status, 403);
+    await grant("pm", "projects.manage", 0);
+    assert.equal((await pmRequest(pm,action,decision,rev)).status, 403);
+    await db.execute("DELETE FROM account_permissions WHERE account_email=? AND permission_key='projects.manage'", [email("pm")]);
+    assert.equal((await pmRequest(pm,action,decision,rev-1)).status, 409);
+    const responses = await Promise.all([pmRequest(pm,action,decision,rev), pmRequest(pm,action,decision,rev)]);
+    assert.deepEqual(responses.map(res=>res.status).sort(), [200,409]);
+    for (const response of responses) await response.body?.cancel();
+    const [[after]] = await db.execute("SELECT revision,status FROM language_projects WHERE id=?", [task]);
+    assert.deepEqual([Number(after.revision),after.status], [rev+1,nextStatus]);
+    const [audits] = await db.execute("SELECT details FROM audit_logs WHERE actor_email=? AND action=?", [email("pm"),action==="project.deliver"?"project.delivered":"customer.feedback_recorded"]);
+    assert.ok(audits.some(row=>JSON.parse(row.details).actorRole==="project"));
+    const [[notification]] = await db.execute("SELECT COUNT(*) n FROM notifications WHERE actor_email=? AND actor_role='project' AND event_action=?", [email("pm"),action]);
+    assert.ok(Number(notification.n) > 0);
+  }
+  t.diagnostic("Delegated manager signed three decisions with assigned scope, revision conflict, audit and notification checks");
   await delay(Math.max(0,stale.expiresAt-Date.now()+2000));
   const expired=await fetch(stale.url,{redirect:"error",signal:timed(),cache:"no-store"});
   assert.equal(expired.status,403,"Wasabi must reject the old signed URL after expiry");

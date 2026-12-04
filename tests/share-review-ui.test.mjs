@@ -15,6 +15,7 @@ const data={scopeType:"language_task",taskId:"one",projectName:"Synthetic",langu
 const note=(number)=>({id:"n"+number,versionId:"id"+number,parentId:null,displayName:"Guest",authorType:"customer",body:"Opinion "+number,createdAt:"2026-01-01T00:00:00Z",timecodeSeconds:12});
 const click=async el=>{assert.ok(el);await act(async()=>el.click());};
 const button=label=>[...document.querySelectorAll("button")].find(el=>el.textContent===label);
+const focusComposer=()=>act(async()=>document.querySelector(".review-compose textarea").focus());
 async function input(el,value){
   const type=el.tagName==="TEXTAREA"?"HTMLTextAreaElement":"HTMLInputElement";
   await act(async()=>{Object.getOwnPropertyDescriptor(dom.window[type].prototype,"value").set.call(el,value);el.dispatchEvent(new dom.window.Event("input",{bubbles:true}));});
@@ -44,7 +45,7 @@ test("rapid version changes drop old reads and expose download only on the entit
     assert.equal(versionsList[1].getAttribute("aria-pressed"),"true");
     assert.match(document.body.textContent,/Notes 2/);assert.match(document.body.textContent,/Opinion 2/);
     assert.doesNotMatch(document.body.textContent,/Opinion 1|Opinion 3/);assert.equal(button("Download this version"),undefined);
-    assert.ok(requests.every(url=>url.searchParams.get("token")==="a"));assert.equal(button("Add internal note"),undefined);
+    assert.ok(requests.every(url=>url.searchParams.get("token")==="a"));assert.equal(button("Internal note"),undefined);
   });
 });
 test("a lost public comment response preserves the exact request ID and the version-bound draft",async()=>{
@@ -57,7 +58,8 @@ test("a lost public comment response preserves the exact request ID and the vers
     return Response.json({url:"https://local-aigc.s3.ap-southeast-1.wasabisys.com/test",expiresAt:Date.now()+60000});
   },async render=>{
     await render(Review,{reviewRole:"customer",locale:"en",token:"a",initial:data});
-    await click(button("Add comment"));await input(document.querySelector("textarea"),"Keep this exact cut");
+    assert.equal(button("Post"),undefined);
+    await focusComposer();await input(document.querySelector("textarea"),"Keep this exact cut");
     await click(button("Post"));assert.match(document.body.textContent,/Submission unconfirmed/);
     await click(document.querySelectorAll(".review-versions button")[1]);
     assert.equal(document.querySelector("textarea").value,"Keep this exact cut");
@@ -81,7 +83,7 @@ test("an earlier receipt confirms its own byline and leaves a newer draft and it
       return Response.json({url:"https://local-aigc.s3.ap-southeast-1.wasabisys.com/test",expiresAt:Date.now()+60000});
     },async render=>{
       await render(Review,{reviewRole:"customer",locale:"en",token:"snapshot-a",initial:data});
-      await click(button("Add comment"));
+      await focusComposer();
       const area=document.querySelector("textarea"),name=document.querySelector(".review-byline input"),email=document.querySelector('input[type="email"]');
       await input(name,"First guest");await input(email,"first@example.test");await input(area,"First comment");await click(button("Post"));
       await input(name,"Changed guest");await input(email,"changed@example.test");await input(area,"Unsent changes");
@@ -91,7 +93,7 @@ test("an earlier receipt confirms its own byline and leaves a newer draft and it
       assert.equal(document.querySelector("textarea"),area);assert.equal(area.value,"Unsent changes");
       assert.equal(document.activeElement,area);assert.equal(name.value,"Changed guest");assert.equal(email.value,"changed@example.test");
       assert.match(document.body.textContent,/edits remain a draft/);
-      approve=true;await click(button("Cancel"));await click(button("Add comment"));
+      approve=true;await click(button("Cancel"));await focusComposer();
       assert.equal(document.querySelector(".review-byline input").value,"First guest");
       assert.equal(document.querySelector('input[type="email"]').value,"first@example.test");
       const next=document.querySelector("textarea");await input(next,"Second");await click(button("Post"));await input(next,"Third");
@@ -106,7 +108,29 @@ test("task link creation gates prefill on a valid password and sends a fresh ID 
     await render(Links,{taskId:"one",fileId:"id3",locale:"en",status:"待交付",links:[],refresh(){},copyLink:async()=>{},canManage:true});
     const pwd=document.querySelector('input[type="password"]'),prefill=document.querySelector('input[type="checkbox"]');
     assert.equal(prefill.disabled,true);await input(pwd,"example-secret");assert.equal(prefill.disabled,false);await click(prefill);
-    await click(button("Create task link"));assert.equal(writes[0].prefillContact,true);assert.equal(writes[0].scopeType,"language_task");
-    assert.equal(prefill.disabled,true);await click(button("Create task link"));assert.notEqual(writes[1].submissionId,writes[0].submissionId);assert.equal(writes[1].prefillContact,false);
+    await click(button("Generate preview link"));assert.equal(writes[0].prefillContact,true);assert.equal(writes[0].scopeType,"language_task");
+    assert.equal(prefill.disabled,true);
+    const type=document.querySelector("select");
+    await act(async()=>{type.value="delivery";type.dispatchEvent(new dom.window.Event("change",{bubbles:true}));});
+    await click(button("Generate delivery link"));assert.equal(writes[1].kind,"delivery");assert.notEqual(writes[1].submissionId,writes[0].submissionId);assert.equal(writes[1].prefillContact,false);
+  });
+});
+test("a signed media failure alone offers retry and reauthorizes just the selected video",async()=>{
+  let attempts=0;
+  await withRoot(async path=>{
+    const url=new URL(path,dom.window.location.origin);
+    if(url.pathname.endsWith("comments"))return Response.json({comments:[],total:0});
+    assert.equal(url.searchParams.get("versionId"),"id3");
+    if(++attempts===1)return new Response(null,{status:503});
+    return Response.json({url:"https://local-aigc.s3.ap-southeast-1.wasabisys.com/test",expiresAt:Date.now()+60000});
+  },async render=>{
+    await render(Review,{reviewRole:"customer",locale:"en",token:"retry",initial:data});
+    assert.equal(document.querySelectorAll(".review-video-error button").length,1);
+    assert.ok(document.querySelector(".review-notes").textContent.includes("Notes 3"));
+    await click(button("Retry"));
+    assert.equal(attempts,2);
+    assert.equal(document.querySelector(".review-video-error"),null);
+    assert.equal(button("Retry"),undefined);
+    assert.equal(button("Edit"),undefined);
   });
 });
