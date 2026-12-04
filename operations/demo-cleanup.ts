@@ -14,7 +14,7 @@ export const DEMO_TABLES = [
   "business_name_translations",
   "production_flow_files", "production_flow_events",
   "production_final_submission_files", "production_final_submissions", "production_submission_receipts", "production_staged_files",
-  "share_access_sessions", "share_links", "asset_collection_files", "asset_lineage", "asset_collections",
+  "share_review_receipts", "share_review_comments", "share_review_releases", "share_access_sessions", "share_links", "asset_collection_files", "asset_lineage", "asset_collections",
   "production_checkpoint_files", "checkpoint_environment_snapshots", "task_material_links", "handover_records",
   "production_checkpoint_drafts", "production_checkpoints", "upload_sessions", "aigc_file_operations",
   "aigc_file_previews", "aigc_file_versions", "aigc_files", "aigc_storage_objects",

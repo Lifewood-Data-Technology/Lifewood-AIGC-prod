@@ -51,8 +51,8 @@ async function finishAudit(db: Database, context: AuditRequestContext, route: st
   const outcome: Outcome = uncertain ? "unconfirmed" : status >= 400 ? "failure" : "success";
   if (!committed && outcome === "success") return; // Successful no-op or unrecorded helper: do not invent a business event.
   const statements: DatabaseStatement[] = [];
-  if (!committed) statements.push(prepareAuditStatement(db, "INSERT INTO audit_logs (action, actor_email, subject, details, created_at) VALUES (?, ?, ?, ?, ?)")
-    .bind(`request.${auditedMutationRoutes[route]}.${outcome}`, context.actorEmail, route, JSON.stringify({ method, status, ...(errorCode ? { code: errorCode } : {}) }), new Date().toISOString()));
+  if (!committed || (context.assignment && outcome === "unconfirmed")) statements.push(prepareAuditStatement(db, "INSERT INTO audit_logs (action, actor_email, subject, details, created_at) VALUES (?, ?, ?, ?, ?)")
+    .bind(`request.${auditedMutationRoutes[route]}.${outcome}`, context.actorEmail, route, JSON.stringify({ method, status, ...(route === "/api/workflow" ? context.assignment : {}), ...(errorCode ? { code: errorCode } : {}) }), new Date().toISOString()));
   // A log may have been permanently deleted after the count above. Resolve this predicate
   // inside the same atomic batch as any new failure record; never resurrect orphan metadata.
   statements.push(db.prepare("INSERT INTO audit_request_metadata (request_id, ip_address, outcome, duration_ms, error_code) SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM audit_logs WHERE request_id = ?)")

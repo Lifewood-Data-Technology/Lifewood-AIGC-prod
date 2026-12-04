@@ -419,7 +419,7 @@ describe("records without version receipts fail closed on a versioned bucket", (
     await rejects(service.complete(actor, id), { code: "UPLOAD_RECONCILIATION_REQUIRED" });
   });
   test("a bucket with versioning Suspended is refused before any storage write", async () => {
-    const { bucket, service, transmit } = setup("suspended");
+    const { bucket, transmit } = setup("suspended");
     await rejects(transmit(), { code: "DIRECT_STORAGE_VERSIONING", status: 503 });
     assert.equal(bucket.uploads.size, 0);
   });

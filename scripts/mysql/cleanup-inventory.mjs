@@ -1,11 +1,10 @@
 import {validateEnvironment} from '../../runtime/environment.ts';
-import {readFile} from 'node:fs/promises';
 import mysql from 'mysql2/promise';
 import {mysqlOptions} from '../../db/mysql/config.ts';
 import {verifySchema} from './verify-schema.mjs';
 import {verifyTriggers} from './verify-triggers.mjs';
 import {lex,word,identifier} from '../../db/mysql/sql.ts';
-import {migrationNames} from './migrations.mjs';
+import {assertCompleteMigrationHistory,readMigrations} from './migrations.mjs';
 export async function reviewedMysqlInventory(){
  const location=validateEnvironment();
  const c=await mysql.createConnection(mysqlOptions());
@@ -17,7 +16,11 @@ export async function reviewedMysqlInventoryWithConnection(c,location=validateEn
   const [[identity]]=await c.query('SELECT DATABASE() db');
   if(identity.db!==process.env.MYSQL_DATABASE)throw Error('SCHEMA_SCOPE_CHANGED');
   await verifySchema(c);
-  const statements=(await Promise.all(migrationNames.map(name=>readFile(new URL('../../db/mysql/migrations/'+name,import.meta.url),'utf8')))).flatMap(s=>s.split('--> statement-breakpoint'));
+  const migrations=await readMigrations();
+  const [history]=await c.query('SELECT version,sha256,completed FROM _lifewood_migrations ORDER BY version');
+  assertCompleteMigrationHistory(history);
+  if(history.some((row,index)=>row.sha256!==migrations[index].digest))throw Error('SCHEMA_SCOPE_CHANGED');
+  const statements=migrations.flatMap(migration=>migration.statements);
   await verifyTriggers(c,statements);
   const names=statements.map(s=>lex(s)).filter(ts=>ts.some(t=>word(t,'TRIGGER'))).map(ts=>identifier(ts[ts.findIndex(t=>word(t,'TRIGGER'))+1]));
   const [triggers]=await c.query('SELECT TRIGGER_NAME name,ACTION_STATEMENT `sql` FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() ORDER BY TRIGGER_NAME');

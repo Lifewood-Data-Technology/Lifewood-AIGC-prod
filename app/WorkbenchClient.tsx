@@ -33,11 +33,14 @@ import { copyText } from "../lib/clipboard";
 import {folderTreeUploadPurpose,uploadTypeError,uploadAccept} from "../lib/upload-policy";
 import {uploadDisplayMime,type UploadedFileReference} from "../lib/upload-file-reference";
 import { projectStatusLabel, projectStatusTone, publisherReviewStatus, publisherTaskDisplayStatus } from "../lib/project-status";
+import TaskReviewPanel, {quoteReviewComment} from "./TaskReviewPanel";
+import TaskReviewLinks, {reviewPasswordLabel, RevokeReviewLink} from "./TaskReviewLinks";
 import { salesFinalFile, salesPreviewStatuses, salesDeliveryStatuses } from "../lib/sales-final-file";
 import {uploadWithFeedback,uploadOrigin,uploadActivityEvent,type UploadActivity} from "../lib/upload-activity";
 import DialogSections from "./DialogSections";
 import ConfirmationDialog from "./ConfirmationDialog";
 import TemporaryCredentialCopy from "./TemporaryCredentialCopy";
+import { confirmPlatformToken } from "../lib/platform-sync";
 import ProjectManagementWorkspace, { ProjectFileActions } from "./ProjectManagementWorkspace";
 import { VideoAspect } from "./VideoAspect";
 import EditorTaskWorkspace from "./EditorTaskWorkspace";
@@ -725,6 +728,16 @@ function localizedError(message: string, locale: Locale) {
   // UI success notices and already-localized errors are not English errors.
   if (/\p{Script=Han}/u.test(message)) return message;
   const mappings: Array<[string, string]> = [
+    ["choose an active assignee", "请选择启用中的负责人。"],
+    ["invalid assignment selection", "人员安排选择无效，请重新核对。"],
+    ["invalid assignment notes", "请核对交接原因和说明的长度。"],
+    ["a handover attachment is not available", "交接附件已不可用。"],
+    ["a handover attachment is outside", "交接附件不属于所选任务。"],
+    ["a selected task changed", "任务已更新，请核对最新安排。"],
+    ["choose a different assignee", "所选人员已负责该任务，请核对最新安排。"],
+    ["reassignment requires", "更换负责人需要填写变更原因和交接说明。"],
+    ["resolve the existing pending handover", "请先处理已有的待确认交接。"],
+    ["closed tasks cannot be reassigned", "任务已关闭，人员安排已锁定。"],
     ["the aspect ratio is managed by deseret", "画幅由 Deseret 管理。"],
     ["confirm the video source before changing its aspect ratio", "请先确认视频来源，再修改画幅。"],
     ["upload destination changed", "上传目标已发生变化，请刷新核对目标后重新上传。"],
@@ -9097,6 +9110,8 @@ async function copyShareLink(link: string, locale: Locale, toast: (message: stri
   }
 }
 
+const clientReviewStages = new Set(["待客户预览","客户要求修改","待最终确认","待交付","已交付","已归档"]);
+
 function SalesProjectWorkflow({
   platform,
   project,
@@ -9128,6 +9143,9 @@ function SalesProjectWorkflow({
   mode?: "combined" | "preview" | "delivery";
   focusLanguageId?: string;
 }) {
+  const [quoteDrafts,setQuoteDrafts]=useState<Record<string,{target:string;version:number;body:string}>>({});
+  const discardQuote=(id:string)=>setQuoteDrafts(current=>{const next={...current};delete next[id];return next;});
+  useDraftRisk(Object.keys(quoteDrafts).length>0);
   const [feedbackNotes, setFeedbackNotes] = useState<Record<string, string>>(
     {},
   );
@@ -9140,6 +9158,31 @@ function SalesProjectWorkflow({
   const operationLock = useRef(false);
   const canWrite = Boolean(platform.permissions.canDeliver);
   const authority = `${platform.account.email}:${platform.account.access}:${s(project.id)}`;
+  // Platform files contain the current sales projection. An older approved cut may
+  // remain reviewable after a new submission. Only the review endpoint can confirm it.
+  const historyCandidates = JSON.stringify(compact && canWrite && platform.account.access==="client"
+    ? languages.filter(task=>clientReviewStages.has(s(task.status))&&!salesFinalFile(platform.files,s(task.id))).map(task=>s(task.id)) : []);
+  const [history,setHistory]=useState<{authority:string;ids:Set<string>}|null>(null);
+  useEffect(()=>{
+    const ids=JSON.parse(historyCandidates) as string[];
+    if(!ids.length)return;
+    const controller=new AbortController();
+    void (async()=>{
+      const available=new Set<string>();
+      for(const id of ids){
+        if(controller.signal.aborted)return;
+        try{
+          const response=await fetch("/api/tasks/"+encodeURIComponent(id)+"/review",{cache:"no-store",signal:controller.signal});
+          if(response.ok){
+            const details=await response.json() as {versions?:unknown[]};
+            if(details.versions?.length)available.add(id);
+          }
+        }catch{if(controller.signal.aborted)return;}
+      }
+      if(!controller.signal.aborted)setHistory({authority,ids:available});
+    })();
+    return()=>controller.abort();
+  },[historyCandidates,authority]);
   const currentAuthority = useRef({ authority, canWrite });
   useLayoutEffect(() => {
     currentAuthority.current = { authority, canWrite };
@@ -9259,7 +9302,10 @@ function SalesProjectWorkflow({
           const deliveryShare = shares.find(
             (item) => s(item.kind) === "delivery",
           );
-          const canExpand = Boolean(final && ["待客户预览","客户要求修改","待最终确认","待交付","已交付","已归档"].includes(status));
+          const reviewRole = platform.account.access === "client" && canWrite;
+          const reviewStage = clientReviewStages.has(status);
+          const historicReview = reviewRole && history?.authority===authority && history.ids.has(languageId);
+          const canExpand = Boolean(reviewStage && (final || historicReview));
           const step = stageIndex(status);
           const materialCount = platform.fileRecords.filter(
             (file) =>
@@ -9332,9 +9378,18 @@ function SalesProjectWorkflow({
                   </span>
                 ))}
               </div>}
+              {reviewRole && reviewStage && (!compact || canExpand) && <>
+                <TaskReviewPanel key={authority+":"+languageId+":"+status+":"+s(final?.id)} reviewRole="sales" taskId={languageId} locale={locale}
+                  onQuote={status==="待客户预览"&&final&&canWrite?(row,version)=>{
+                    if(quoteDrafts[languageId]&&!window.confirm(zh?"替换已引用的草稿？":"Replace the quoted draft?"))return;
+                    setQuoteDrafts(current=>({...current,[languageId]:{target:s(final.id),version:n(final.version),body:quoteReviewComment(row,version)}}));
+                  }:undefined}/>
+                <TaskReviewLinks key={authority+":"+languageId} taskId={languageId} locale={locale} status={status} fileId={s(final?.id)}
+                  canManage={canWrite} links={platform.shares.filter(link=>s(link.language_project_id)===languageId)} refresh={refresh} copyLink={copyLink}/>
+              </>}
               {final ? (
-                <div className="sales-preview-layout">
-                  <div className="sales-video">
+                <div className={reviewRole ? "sales-review-actions" : "sales-preview-layout"}>
+                  {!reviewRole && <div className="sales-video">
                     {final.object_key ? (
                       <FileVideo
                         controls
@@ -9352,7 +9407,7 @@ function SalesProjectWorkflow({
                         </small>
                       </div>
                     )}
-                  </div>
+                  </div>}
                   <fieldset className="sales-final-actions" disabled={!canWrite || Boolean(busyKey)}>
                     <div className="sales-file-meta">
                       <strong>
@@ -9392,7 +9447,7 @@ function SalesProjectWorkflow({
                       <div className="workflow-message"><strong>{labelStatus(publisherStatus, locale)}</strong></div>
                     ) : status === "待客户预览" ? (
                       <>
-                        <div className="sales-link-row">
+                        {!reviewRole && <div className="sales-link-row">
                           {previewShare ? (
                             <button
                               className="secondary-button"
@@ -9416,7 +9471,18 @@ function SalesProjectWorkflow({
                               ? "客户无需登录，仅可在线播放"
                               : "No sign-in; streaming only"}
                           </small>
-                        </div>
+                        </div>}
+                        {quoteDrafts[languageId]&&<section className="review-quote" aria-label={zh?"引用的修改意见":"Quoted revision"}>
+                          <h4>{zh?"引用为修改意见":"Quoted revision request"} · {zh?"提交至":"Submit against"} v{quoteDrafts[languageId].version}</h4>
+                          <label>{zh?"引文与修改意见":"Source and revision notes"}<textarea rows={4} value={quoteDrafts[languageId].body}
+                            onChange={event=>setQuoteDrafts(current=>({...current,[languageId]:{...current[languageId],body:event.target.value}}))}/></label>
+                          {quoteDrafts[languageId].target!==s(final.id)&&<p role="alert">{zh?"当前成片已变更，请重新核对后引用。":"The current final changed. Review it and quote again."}</p>}
+                          <button type="button" disabled={!quoteDrafts[languageId].body.trim()||quoteDrafts[languageId].target!==s(final.id)} onClick={async()=>{
+                            await submitDecision("sales.customer_feedback",{languageProjectId:languageId,fileId:s(final.id),decision:"revision",comments:quoteDrafts[languageId].body},
+                              zh?"修改意见已提交项目负责人。":"Revision sent to the project manager.",()=>discardQuote(languageId));
+                          }}>{zh?"确认提交修改意见":"Confirm revision request"}</button>
+                          <button type="button" onClick={()=>discardQuote(languageId)}>{zh?"取消引用":"Cancel quote"}</button>
+                        </section>}
                         <label className="sales-feedback-field">
                           <span>
                             {zh ? "客户反馈记录" : "Customer feedback"}
@@ -9510,7 +9576,7 @@ function SalesProjectWorkflow({
                       </div>
                     ) : status === "待交付" ? (
                       <>
-                        <div className="sales-link-row">
+                        {!reviewRole && <div className="sales-link-row">
                           {deliveryShare ? (
                             <button
                               className="secondary-button"
@@ -9534,7 +9600,7 @@ function SalesProjectWorkflow({
                               ? "客户确认后才可生成下载链接"
                               : "Available after customer approval"}
                           </small>
-                        </div>
+                        </div>}
                         <label className="sales-feedback-field">
                           <span>
                             {zh
@@ -9592,7 +9658,7 @@ function SalesProjectWorkflow({
                               ? "该语言成品已完成交付。"
                               : "This language final has been delivered."}
                         </p>
-                        {deliveryShare ? (
+                        {!reviewRole && deliveryShare ? (
                           <button
                             className="secondary-button"
                             onClick={() => void copyLink(deliveryShare.token)}
@@ -18375,14 +18441,14 @@ function SharesPage({
                         return (
                           <div key={s(link.id)}>
                             <span><Status value={n(link.enabled) ? "active" : "disabled"} locale={locale} /></span>
-                            <span>{s(link.original_name)}</span>
+                            <span>{s(link.original_name)} · {reviewPasswordLabel(link,locale)}</span>
                             <span>{formatDate(link.expires_at, locale)}</span>
                             <span>{n(link.access_count)} {locale === "zh" ? "次" : "visits"}</span>
                             <div className="table-actions">
                               {n(link.enabled) ? <>
                                 <button onClick={() => void copyShareLink(`${window.location.origin}${href}`, locale, toast)}>{t.copy}</button>
                                 <a href={href} target="_blank" rel="noreferrer">{t.visit}</a>
-                                <button className="danger" onClick={() => void revoke(s(link.id))}>{locale === "zh" ? "撤销" : "Revoke"}</button>
+                                {link.scope_type==="language_task"?<RevokeReviewLink shareId={s(link.id)} taskId={s(link.language_project_id)} locale={locale} refresh={refresh}/>:<button className="danger" onClick={() => void revoke(s(link.id))}>{locale === "zh" ? "撤销" : "Revoke"}</button>}
                               </> : null}
                             </div>
                           </div>
@@ -18417,7 +18483,9 @@ function SharesPage({
                         <strong>{s(item.project_name)}</strong>
                         <small>{s(item.client_name)}</small>
                       </td>
-                      <td>{s(item.original_name)}</td>
+                      <td>{s(item.original_name)}<small>{reviewPasswordLabel(item,locale)}</small>
+                        {platform.account.access==="client"&&item.language_project_id!=null&&<button type="button" onClick={()=>setPreviewLanguageId(s(item.language_project_id))}>{locale==="zh"?"打开任务审片":"Open task review"}</button>}
+                      </td>
                       <td>
                         <Status
                           value={n(item.enabled) ? "active" : "disabled"}
@@ -18438,12 +18506,12 @@ function SharesPage({
                               <a href={href} target="_blank" rel="noreferrer">
                                 {t.visit}
                               </a>
-                              <button
+                              {item.scope_type==="language_task"?<RevokeReviewLink shareId={s(item.id)} taskId={s(item.language_project_id)} locale={locale} refresh={refresh}/>:<button
                                 className="danger"
                                 onClick={() => void revoke(s(item.id))}
                               >
                                 {locale === "zh" ? "撤销" : "Revoke"}
-                              </button>
+                              </button>}
                             </>
                           ) : (
                             "—"
@@ -22740,41 +22808,46 @@ function Workspace({
     setToastKind(kind || "info");
     setToastMessage(localizedError(message, locale));
   };
-  useEffect(() => {
-    let current = true;
+  const platformGeneration = useRef(0);
+  const platformRead = useRef<Promise<Platform> | null>(null);
+  const platformController = useRef<AbortController | null>(null);
+  const refreshPlatform = useCallback(async (fresh = true): Promise<Platform> => {
+    const generation = platformGeneration.current;
+    const active = platformRead.current;
+    if (active) {
+      if (!fresh) return active;
+      try { await active; } catch { /* An explicit read still needs a fresh snapshot. */ }
+      if (generation !== platformGeneration.current) throw new Error("Workspace closed.");
+      if (platformRead.current) return platformRead.current;
+    }
     const controller = new AbortController();
-    const timeout = window.setTimeout(() => {
-      if (current) setWorkspaceError(true);
-      controller.abort();
-    }, 15_000);
-    fetch(canOpenFileCentre(account.access)?"/api/platform?view=files":"/api/platform", { cache: "no-store", signal: controller.signal })
-      .then(async (response) => {
-        if (response.status === 401) {
-          if (current) logout(sessionExitReason(response.headers.get("x-lifewood-session-reason")));
-          return;
-        }
-        if (!response.ok) throw new Error();
-        const body = (await response.json()) as Platform;
-        if (current && !controller.signal.aborted) {
-          setPlatform(body);
-          setWorkspaceError(false);
-        }
-      })
-      .catch(() => {
-        if (current) {
-          setWorkspaceError(true);
-          setToastKind("error");
-          setToastMessage(
-            "无法加载工作台，请稍后重试。 / Unable to load the workspace.",
-          );
-        }
-      }).finally(() => window.clearTimeout(timeout));
-    return () => {
-      current = false;
-      window.clearTimeout(timeout);
-      controller.abort();
-    };
-  }, [account.email, account.access, refreshKey, logout]);
+    platformController.current = controller;
+    const timer = window.setTimeout(() => controller.abort(), 15000);
+    const read = (async () => {
+      const response = await fetch(canOpenFileCentre(account.access) ? "/api/platform?view=files" : "/api/platform", {cache:"no-store", signal:controller.signal});
+      if (response.status === 401 && !controller.signal.aborted) logout(sessionExitReason(response.headers.get("x-lifewood-session-reason")));
+      if (!response.ok) throw new Error("Platform refresh failed.");
+      const body = await response.json() as Platform;
+      controller.signal.throwIfAborted();
+      setPlatform(body);
+      setWorkspaceError(false);
+      return body;
+    })();
+    platformRead.current = read;
+    try { return await read; }
+    catch (error) { if (platformController.current === controller) setWorkspaceError(true); throw error; }
+    finally {
+      window.clearTimeout(timer);
+      if (platformController.current === controller) { platformRead.current = null; platformController.current = null; }
+    }
+  }, [account.access, logout]);
+  useEffect(() => () => {
+    platformGeneration.current++;
+    platformController.current?.abort();
+    platformController.current = null;
+    platformRead.current = null;
+  }, [account.email, refreshPlatform]);
+  useEffect(() => { void refreshPlatform().catch(() => {}); }, [account.email, refreshKey, refreshPlatform]);
   useEffect(() => {
     let current = true;
     syncTokenRef.current = "";
@@ -22798,11 +22871,7 @@ function Workspace({
         const body = (await response.json()) as { token?: string };
         if (!current) return;
         if (!body.token) return;
-        if (!syncTokenRef.current) syncTokenRef.current = body.token;
-        else if (syncTokenRef.current !== body.token) {
-          syncTokenRef.current = body.token;
-          setRefreshKey((value) => value + 1);
-        }
+        await confirmPlatformToken(body.token,syncTokenRef,refreshPlatform,()=>current);
       } catch {
         /* The next lightweight sync check will retry without replacing current data. */
       } finally {
@@ -22831,7 +22900,7 @@ function Workspace({
       window.removeEventListener('lifewood:automatic-preview',previewReady);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [account.email, logout]);
+  }, [account.email, logout, refreshPlatform]);
   useEffect(() => {
     const handle = () => {
       const rawProjectId =
@@ -23036,7 +23105,7 @@ function Workspace({
   const actResult = async (
     action: string,
     payload: Record<string, string>,
-    onError?: (message: string) => void,
+    onError?: (message: string, status?: number, code?: string, error?: string) => void,
   ): Promise<Row | null> => {
     try {
     const { response, body } = await requestWorkflow<Row & { error?: string }>(action, payload);
@@ -23046,8 +23115,16 @@ function Workspace({
     }
     if (!response.ok) {
       const message = localizedError(body.error ?? t.error, locale);
-      if (onError) onError(message); else toast(message, "error");
+      if (onError) onError(message, response.status, s(body.code), body.error); else toast(message, "error");
       return null;
+    }
+    if (action === "project.schedule" && Array.isArray(body.tasks)) {
+      platformController.current?.abort();
+      const tasks = body.tasks as Row[];
+      setPlatform(previous => previous && ({...previous, languages: previous.languages.map(task => {
+        const saved = tasks.find(row => row.id === task.id && Number(row.revision) >= Number(task.revision));
+        return saved ? {...task,...saved} : task;
+      })}));
     }
     refresh();
     return body;
@@ -23061,9 +23138,11 @@ function Workspace({
   const act = async (action: string, payload: Record<string, string>) =>
     Boolean(await actResult(action, payload));
   const projectActResult = async (action: string, payload: Record<string, string>) => {
-    let message = "";
-    const result = await actResult(action, payload, error => { message = error; });
-    if (!result && message) throw new Error(message);
+    let failure: Error | undefined;
+    const result = await actResult(action, payload, (message,status,code,error) => {
+      failure = Object.assign(new Error(message), {status, code:code || "RESULT_UNKNOWN", error});
+    });
+    if (failure) throw failure;
     return result;
   };
   useEffect(() => {
@@ -23224,7 +23303,7 @@ function Workspace({
           />
         );
       case "projects":
-if (account.access === "project") return <ProjectManagementWorkspace platform={platform} locale={locale} search={search} initialClientId={projectClientFilter} onOpen={openProject} onBack={()=>navigate("projects")} onProjectDeleted={refresh} mutate={projectActResult} toast={toast} renderFile={file=><ProjectFileActions file={file} locale={locale}/>}/>;
+if (account.access === "project") return <ProjectManagementWorkspace platform={platform} locale={locale} search={search} initialClientId={projectClientFilter} onOpen={openProject} onBack={()=>navigate("projects")} onProjectDeleted={refresh} refreshPlatform={refreshPlatform} mutate={projectActResult} toast={toast} renderFile={file=><ProjectFileActions file={file} locale={locale}/>}/>;
         return account.access === "production" ? (
           <ProductionTasksPage
             key={`${editorListOwner}:${editorListRouteVersion}`}
@@ -23252,7 +23331,7 @@ if (account.access === "project") return <ProjectManagementWorkspace platform={p
           />
         );
       case "project-detail":
-        if (account.access === "project") return <ProjectManagementWorkspace platform={platform} locale={locale} selectedProjectId={selectedProjectId} selectedLanguageId={selectedLanguageId} onOpen={openProject} onBack={returnFromProject} onProjectDeleted={refresh} mutate={projectActResult} toast={toast} renderFile={file=><ProjectFileActions file={file} locale={locale}/>}/>;
+        if (account.access === "project") return <ProjectManagementWorkspace platform={platform} locale={locale} selectedProjectId={selectedProjectId} selectedLanguageId={selectedLanguageId} onOpen={openProject} onBack={returnFromProject} onProjectDeleted={refresh} refreshPlatform={refreshPlatform} mutate={projectActResult} toast={toast} renderFile={file=><ProjectFileActions file={file} locale={locale}/>}/>;
         if(account.access === "production") {
           const task=platform.languages.find(item=>item.id===selectedLanguageId&&item.project_id===selectedProjectId);
           const project=platform.projects.find(item=>item.id===selectedProjectId);

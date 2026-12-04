@@ -20,8 +20,8 @@ it("reads a single frozen aspect verbatim with only outer whitespace trimmed", (
 });
 
 it("registers 0012 with one atomic ALTER and preserves all historical schema shapes", async () => {
-  assert.equal(currentSchemaVersion, "0012");
-  assert.equal(migrationNames.at(-1), "0012-deseret-video-provenance.sql");
+  assert.equal(currentSchemaVersion, "0013");
+  assert.equal(migrationNames.at(-2), "0012-deseret-video-provenance.sql");
   const migration = (await readMigrations()).find(row => row.version === "0012")!;
   assert.match(migration.digest, /^[a-f0-9]{64}$/);
   assert.equal(migration.statements.length, 1);
@@ -166,13 +166,13 @@ async function inDisposableDatabase(run: (c: Connection) => Promise<void>) {
   } finally { await admin.end(); }
 }
 
-it("upgrades an empty MySQL database, verifies all twelve ledger rows and permits a second run", mysqlOnly, async () => {
+it("upgrades an empty MySQL database, verifies all thirteen ledger rows and permits a second run", mysqlOnly, async () => {
   await inDisposableDatabase(async c => {
     const { runMigrations } = await import("../scripts/mysql-migrate.mjs");
     await runMigrations(c);
     await runMigrations(c);
     const [[ledger]] = await c.query<RowDataPacket[]>("SELECT COUNT(*) AS n, SUM(completed) AS complete FROM _lifewood_migrations");
-    assert.deepEqual([Number(ledger.n), Number(ledger.complete)], [12, 12]);
+    assert.deepEqual([Number(ledger.n), Number(ledger.complete)], [13, 13]);
   });
 });
 

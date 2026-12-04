@@ -1,7 +1,17 @@
 import snapshot from "../../db/mysql/schema-contract.json" with {type:'json'};
-export function schemaForVersion(version='0012') {
- if (!['0001','0002','0003','0004','0005','0006','0007','0008','0009','0010','0011','0012'].includes(version)) throw Error('Unknown schema version');
+import {currentSchemaVersion, migrationNames} from './migrations.mjs';
+import {verifyReviewDefinitions} from './verify-review-schema.mjs';
+export function schemaForVersion(version=currentSchemaVersion) {
+ if (!migrationNames.some(name => name.slice(0, 4) === version)) throw Error('Unknown schema version');
  const schema=structuredClone(snapshot);
+ if (version < '0013') {
+  for (const name of ['share_review_releases','share_review_comments','share_review_receipts']) delete schema.tables[name];
+  const share = schema.tables.share_links;
+  for (const name of ['scope_type','language_project_id','prefill_contact']) delete share.columns[name];
+  delete share.indexes.idx_share_task;
+  delete share.checkConstraints.share_review_scope;
+  delete share.checkConstraints.share_review_prefill;
+ }
  if(version<'0012'){
   delete schema.tables.deseret_project_links.columns.imported_video_ids;
   delete schema.tables.deseret_project_links.columns.pending_aspect_video_ids;
@@ -39,7 +49,7 @@ async function verifyKnownTestFixture(c, tables) {
  if(JSON.stringify(await indexes('mysql_test_rates_fixture'))!==JSON.stringify(await indexes('security_rate_limits')))throw Error('Test fixture indexes mismatch');
  return true;
 }
-export async function verifySchema(c, version='0012'){
+export async function verifySchema(c, version=currentSchemaVersion){
  const snapshot=schemaForVersion(version);
  const [tables]=await c.query('SELECT TABLE_NAME,ENGINE,TABLE_COLLATION FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()');
  const knownTestFixture=await verifyKnownTestFixture(c,tables);
@@ -60,6 +70,7 @@ export async function verifySchema(c, version='0012'){
   for(const index of expectedIndexes)if(!indexes.some(i=>i.INDEX_NAME===index.name&&Boolean(i.NON_UNIQUE)===!index.isUnique))throw Error('Missing index: '+index.name);
   if(indexes.length!==expectedIndexes.length+Number(Object.values(source.columns).some(c=>c.primaryKey)))throw Error('Unexpected indexes: '+source.name);
  }
+ if (version >= '0013') await verifyReviewDefinitions(c, snapshot.tables);
  const [checks]=await c.query("SELECT CONSTRAINT_NAME,ENFORCED FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA=DATABASE() AND CONSTRAINT_TYPE='CHECK'");
  for(const table of Object.values(snapshot.tables))for(const check of Object.values(table.checkConstraints))if(!checks.some(c=>c.CONSTRAINT_NAME===check.name&&c.ENFORCED==='YES'))throw Error('Missing enforced check: '+check.name);
  const [triggers]=await c.query('SELECT TRIGGER_NAME,ACTION_TIMING,EVENT_MANIPULATION FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE()');

@@ -1,3 +1,4 @@
+import { captureAssignmentAudit } from "../db/audit-context";
 import type { Database } from "../db/database";
 import { assertBusinessAvailable, businessScopes, withBusinessOperation } from "../db/business-deletion";
 import { PublicError } from "../lib/security-controls";
@@ -5,14 +6,14 @@ import { boundedUploadRequest } from "../lib/upload-security";
 import { withUploadAdmission } from "./upload-admission";
 
 const businessRoutes = new Set(["/api/workflow", "/api/files", "/api/folders", "/api/production-workspace", "/api/request-documents", "/api/request-analysis", "/api/business-recycle", "/api/shares", "/api/shares/unlock", "/api/public-file", "/api/name-translations", "/api/content-translations"]);
-const inputKeys = /(?:^id$|^ids$|Id$|Ids$|^task$|^file$|^folder$|^project$|^customer$|^client$|^token$|^targets$|^children$)/;
+const inputKeys = /(?:^id$|^ids$|Id$|Ids$|^task$|^file$|^folder$|^project$|^customer$|^client$|^token$|^assignments$|^targets$|^children$)/;
 type Input = { key: string; value: string };
 function collect(value: unknown, found: Input[], key = "") {
   if (found.length > 2000) throw new PublicError("Too many business references.", 400);
   if (Array.isArray(value)) { for (const item of value) collect(item, found, key); return; }
   if (value && typeof value === "object") { for (const [name, item] of Object.entries(value)) collect(item, found, name); return; }
   if (typeof value !== "string" || !inputKeys.test(key)) return;
-  if (value.startsWith("[") || value.startsWith("{")) { try { collect(JSON.parse(value), found, key); } catch (error) { if (error instanceof PublicError) throw error; } return; }
+  if (value.trimStart().startsWith("[") || value.trimStart().startsWith("{")) { try { collect(JSON.parse(value), found, key); } catch (error) { if (error instanceof PublicError) throw error; } return; }
   if (value && value.length <= 255) found.push({ key, value });
 }
 /**
@@ -29,6 +30,11 @@ async function resolveInputs(db: Database, inputs: Input[], writes = false) {
     for (const row of children) { out.add(`language:${row.id}`); if (row.video_id) out.add(`video:${row.video_id}`); }
     if (!videoId) for (const row of (await db.prepare("SELECT id FROM project_videos WHERE project_id=?").bind(projectId).all<{ id: string }>()).results) out.add(`video:${row.id}`);
   };
+  for (const id of new Set(inputs.filter(input => input.key === "attachmentIds").map(input => input.value))) {
+    out.add(`version:${id}`);
+    const version = await db.prepare("SELECT file_id FROM aigc_file_versions WHERE id=?").bind(id).first<{file_id:string}>();
+    if (version) out.add(`file:${version.file_id}`);
+  }
   for (const id of [...new Set(inputs.map(input => input.value))]) {
     // IDs are looked up in fixed, bounded tables. Persisted parentage determines scope.
     const common = await businessScopes(db, { customerId: undefined, projectId: undefined, taskId: id, fileId: id, folderId: id, requestId: id });
@@ -87,6 +93,7 @@ async function admittedBusinessLifecycleResponse(request: Request, db: Database,
         if(!(direct?.[1]&&request.method==='DELETE'&&!text.trim())){
           let value:unknown;
           try{value=JSON.parse(text);}catch(error){if(error instanceof SyntaxError)throw new PublicError('Invalid JSON request body.',400,'INVALID_JSON');throw error;}
+          if (url.pathname === "/api/workflow") captureAssignmentAudit(value);
           collect(value,inputs);
         }
       }

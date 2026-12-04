@@ -1,3 +1,4 @@
 # Preserve verified source bytes, including checksummed SQL migrations.
 * -text
 *.sh text eol=lf
+db/mysql/migrations/0013-task-share-review.sql text eol=lf

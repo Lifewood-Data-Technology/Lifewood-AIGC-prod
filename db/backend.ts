@@ -1,3 +1,5 @@
+import { parseAssignments } from "../lib/assignment-request";
+import { auditRequestContext } from "./audit-context";
 import { qualityReviewTransition } from "./deseret-quality-review";
 import { deseretSceneSubmission } from "./deseret-scene-submission";
 import { batchHandoverCheckpoint, deseretHandoverStatements, plannedHandoverArchive } from "./deseret-production-archive";
@@ -2714,7 +2716,7 @@ export async function getPlatformData(email: string) {
   const rawFiles = (
     await db
       .prepare(
-        `SELECT pf.*, fv.file_id AS logical_file_id, p.name AS project_name, c.name AS client_name, lp.language, lp.video_id, pv.name AS video_name, lp.status AS workflow_status FROM project_files pf LEFT JOIN aigc_file_versions fv ON fv.id=pf.id JOIN projects p ON p.id = pf.project_id JOIN clients c ON c.id = p.client_id JOIN language_projects lp ON lp.id = pf.language_project_id LEFT JOIN project_videos pv ON pv.id = lp.video_id WHERE ${scopedLanguages.sql} ORDER BY pf.created_at DESC`,
+        `SELECT pf.*, ${account.access === "client" ? `CASE WHEN pf.mime_type LIKE 'video/%' AND pf.status IN ('qc_approved','customer_revision_requested','final','delivered') AND ${liveSalesFinalSql()} THEN 1 ELSE 0 END AS sales_final_live,` : ""} fv.file_id AS logical_file_id, p.name AS project_name, c.name AS client_name, lp.language, lp.video_id, pv.name AS video_name, lp.status AS workflow_status FROM project_files pf LEFT JOIN aigc_file_versions fv ON fv.id=pf.id JOIN projects p ON p.id = pf.project_id JOIN clients c ON c.id = p.client_id JOIN language_projects lp ON lp.id = pf.language_project_id LEFT JOIN project_videos pv ON pv.id = lp.video_id WHERE ${scopedLanguages.sql} ORDER BY pf.created_at DESC, pf.id DESC`,
       )
       .bind(...scopedLanguages.values)
       .all<Record<string, unknown>>()
@@ -2936,9 +2938,11 @@ export async function getPlatformData(email: string) {
   const shares = (
     await db
       .prepare(
-        `SELECT sl.id, sl.project_id, sl.file_id, sl.kind, sl.token, sl.enabled, sl.expires_at, sl.creator_email, sl.access_count, sl.created_at, p.name AS project_name, c.name AS client_name, pf.language_project_id, lp.language, lp.language_code, pf.original_name FROM share_links sl JOIN projects p ON p.id = sl.project_id JOIN clients c ON c.id = p.client_id JOIN project_files pf ON pf.id = sl.file_id JOIN language_projects lp ON lp.id = pf.language_project_id WHERE ${scopedLanguages.sql} ORDER BY sl.created_at DESC`,
+        `SELECT sl.id, sl.project_id, sl.file_id, sl.scope_type, (sl.password_hash IS NOT NULL) AS has_password, sl.kind, sl.token, sl.enabled, sl.expires_at, sl.creator_email, sl.access_count, sl.created_at, p.name AS project_name, c.name AS client_name, pf.language_project_id, lp.language, lp.language_code, pf.original_name FROM share_links sl JOIN projects p ON p.id = sl.project_id JOIN clients c ON c.id = p.client_id JOIN project_files pf ON pf.id = sl.file_id JOIN language_projects lp ON lp.id = pf.language_project_id WHERE (${scopedLanguages.sql}) AND (sl.scope_type = 'file' OR
+        (? = 1 AND sl.scope_type = 'language_task' AND sl.language_project_id = lp.id AND c.status <> 'Disabled'
+         AND p.status <> '已终止' AND lp.status <> '已终止')) ORDER BY sl.created_at DESC, sl.id DESC`,
       )
-      .bind(...scopedLanguages.values)
+      .bind(...scopedLanguages.values, Number((account.access === "project" || account.access === "client") && capabilities["delivery.manage"]))
       .all<Record<string, unknown>>()
   ).results;
   const publications = (
@@ -5539,6 +5543,34 @@ export async function uploadLibraryThumbnail(
   return { ok: true, objectKey, cached: false };
 }
 
+// Sales ranks approved video files by the visible project_files version. Older imports
+// may lack an immutable mapping or store the logical file under the project file ID.
+function liveSalesFinalSql() {
+  const live = `logical.language_project_id = pf.language_project_id AND logical.file_kind = 'video'
+    AND ${liveLogicalFileSql("logical")}`;
+  return `pf.deleted_at IS NULL AND COALESCE(
+    (SELECT CASE WHEN (${live}) AND
+        (immutable.mime_type LIKE 'video/%' OR COALESCE(immutable.mime_type, '') IN ('', 'application/octet-stream'))
+      THEN 1 ELSE 0 END FROM aigc_file_versions immutable
+      LEFT JOIN aigc_files logical ON logical.id = immutable.file_id WHERE immutable.id = pf.id),
+    (SELECT CASE WHEN ${live} THEN 1 ELSE 0 END FROM aigc_files logical WHERE logical.id = pf.id),
+    1) = 1`;
+}
+
+function salesFinalGuard(projectId: string, taskId: string, fileId: string, stage: string, revision: number, salesEmail: string) {
+  return {
+    sql: `EXISTS (SELECT 1 FROM language_projects task JOIN projects p ON p.id = task.project_id
+      JOIN clients customer ON customer.id = p.client_id
+      WHERE task.id = ? AND p.id = ? AND task.status = ? AND task.revision = ? AND p.sales_email = ?
+        AND customer.status <> 'Disabled' AND p.status NOT IN ('已终止','已归档') AND ${visibleProjectSql("p")})
+      AND ? = (SELECT CASE WHEN pf.status IN ('qc_approved','final') THEN pf.id END FROM project_files pf
+        WHERE pf.project_id = ? AND pf.language_project_id = ? AND pf.mime_type LIKE 'video/%'
+          AND pf.status IN ('qc_approved','customer_revision_requested','final','delivered') AND ${liveSalesFinalSql()}
+        ORDER BY pf.version DESC, pf.created_at DESC, pf.id DESC LIMIT 1)`,
+    values: [taskId, projectId, stage, revision, salesEmail, fileId, projectId, taskId],
+  };
+}
+
 async function fileRecord(fileId: string) {
   return database()
     .prepare(
@@ -6619,7 +6651,7 @@ export async function revokeShareLink(actorEmail: string, shareId: string) {
 async function publicShareRow(token: string) {
   const row = await database()
     .prepare(
-      `SELECT sl.*, pf.original_name, pf.storage_name, pf.object_key, pf.mime_type, pf.size_bytes, p.name AS project_name, c.name AS client_name, lp.language FROM share_links sl JOIN project_files pf ON pf.id = sl.file_id JOIN aigc_file_versions version ON version.id = pf.id JOIN aigc_files logical ON logical.id = version.file_id JOIN projects p ON p.id = sl.project_id AND p.id = pf.project_id JOIN clients c ON c.id = p.client_id JOIN language_projects lp ON lp.id = pf.language_project_id AND lp.project_id = p.id WHERE sl.token = ? AND (${visibleProjectSql("p")} ) AND pf.deleted_at IS NULL AND pf.status <> 'deleted' AND c.deleted_at IS NULL AND c.status <> 'Disabled' AND ${liveLogicalFileSql("logical")}`,
+      `SELECT sl.*, pf.original_name, pf.storage_name, pf.object_key, pf.mime_type, pf.size_bytes, p.name AS project_name, c.name AS client_name, lp.language FROM share_links sl JOIN project_files pf ON pf.id = sl.file_id JOIN aigc_file_versions version ON version.id = pf.id JOIN aigc_files logical ON logical.id = version.file_id JOIN projects p ON p.id = sl.project_id AND p.id = pf.project_id JOIN clients c ON c.id = p.client_id JOIN language_projects lp ON lp.id = pf.language_project_id AND lp.project_id = p.id WHERE sl.token = ? AND (sl.scope_type = 'file' OR (sl.scope_type = 'language_task' AND sl.language_project_id=lp.id AND lp.status <> '已终止' AND p.status <> '已终止')) AND (${visibleProjectSql("p")} ) AND pf.deleted_at IS NULL AND pf.status <> 'deleted' AND c.deleted_at IS NULL AND c.status <> 'Disabled' AND ${liveLogicalFileSql("logical")}`,
     )
     .bind(token)
     .first<Record<string, unknown>>();
@@ -6630,6 +6662,13 @@ async function publicShareRow(token: string) {
   )
     throw new PublicError("LINK_INVALID");
   return row;
+}
+
+/** Select the right cookie namespace before resolving a public link. */
+export async function publicShareIdentity(token: string) {
+  if (!token || token.length > 255) throw new PublicError("LINK_INVALID", 410, "LINK_INVALID");
+  const share = await publicShareRow(token);
+  return {id: String(share.id), task: share.scope_type === "language_task"};
 }
 
 async function validShareSession(shareId: string, sessionToken: string) {
@@ -6716,6 +6755,7 @@ export async function resolvePublicShare(
     id: row.id,
     kind: row.kind,
     fileId: row.file_id,
+    scopeType: row.scope_type,
     projectName: row.project_name,
     clientName: row.client_name,
     language: row.language,
@@ -6731,17 +6771,19 @@ export async function resolvePublicShare(
 export async function streamPublicShare(
   token: string,
   sessionToken = "",
-  rangeHeader: string | null = null,
 ) {
   const share = await resolvePublicShare(token, sessionToken, false);
   if (share.locked) throw new PublicError("PASSWORD_REQUIRED");
+  if (share.scopeType === "language_task") throw new PublicError("A version is required.", 400, "INVALID_FIELD");
   if (!share.objectKey) throw new PublicError("SIMULATED_FILE");
-  return streamStoredObject(
+  const bucket = fileBucket();
+  if (!await bucket.head(String(share.objectKey))) throw new PublicError("FILE_NOT_FOUND", 404);
+  return signedFileResponse(
+    bucket,
     String(share.objectKey),
     String(share.storageName || share.originalName),
-    share.kind === "delivery",
-    rangeHeader,
     String(share.mimeType),
+    share.kind === "delivery",
   );
 }
 
@@ -9978,17 +10020,25 @@ export async function runWorkflowAction(
   if (action === "project.schedule") {
     if (actor.access !== "project") throw new PublicError("Project assignment permission is required.",403);
     await requireCapability(actor,"projects.manage");
-    let targets: {id:string;revision:number}[] = [], attachmentIds: string[] = [];
-    try { targets=JSON.parse(payload.targets || "[]"); attachmentIds=JSON.parse(payload.attachmentIds || "[]"); } catch { throw new PublicError("Invalid assignment selection."); }
+    let targets: {id:string;revision:number}[] = [];
+    try { targets=JSON.parse(payload.targets || "[]"); } catch { throw new PublicError("Invalid assignment selection."); }
     if (!Array.isArray(targets) || targets.length<1 || targets.length>20 || targets.some(row=>!row || typeof row.id!=="string" || !Number.isSafeInteger(row.revision)) || new Set(targets.map(row=>row.id)).size!==targets.length) throw new PublicError("Select 1–20 language tasks.");
-    if (!Array.isArray(attachmentIds) || attachmentIds.length>50 || attachmentIds.some(id=>typeof id!=="string")) throw new PublicError("Invalid handover attachments.");
-    const role=payload.role;
-    if (role!=="editor" && role!=="reviewer") throw new PublicError("Choose an assignment role.");
-    const assignee=await db.prepare("SELECT email,name,management_revision FROM accounts WHERE email=? AND access_group=? AND status='active'").bind(payload.assigneeEmail,role==="editor"?"production":"quality").first<Record<string,unknown>>();
-    if(!assignee)throw new PublicError("Choose an active assignee.");
-    const reason=payload.reason?.trim()||"", notes=payload.notes?.trim()||"";
-    if(reason.length>2000||notes.length>10000)throw new PublicError("Assignment notes are too long.");
-    const authority=await authorityGuard("projects.manage"),conditions=[authority.sql,"EXISTS (SELECT 1 FROM accounts WHERE email=? AND management_revision=? AND status='active' AND access_group=?)"],values:(string|number|null)[]=[...authority.values,String(assignee.email),Number(assignee.management_revision),role==="editor"?"production":"quality"],statements:DatabaseStatement[]=[];
+    const assignments = parseAssignments(payload);
+    if (assignments.some(change => change.targetIds?.some(id => !targets.some(target => target.id === id)))) throw new PublicError("Invalid assignment selection.");
+    const audit = auditRequestContext.getStore();
+    const authority = await authorityGuard("projects.manage");
+    const conditions = [authority.sql], values = [...authority.values], statements: DatabaseStatement[] = [];
+    const changes = [];
+    for (const assignment of assignments) {
+      const group = assignment.role === "editor" ? "production" : "quality";
+      const assignee = await db.prepare("SELECT email,name,management_revision FROM accounts WHERE email=? AND access_group=? AND status='active'").bind(assignment.assigneeEmail,group).first<{email:string;name:string;management_revision:number}>();
+      if (!assignee) throw new PublicError("Choose an active assignee.");
+      conditions.push("EXISTS (SELECT 1 FROM accounts WHERE email=? AND management_revision=? AND status='active' AND access_group=?)");
+      values.push(assignee.email,assignee.management_revision,group);
+      changes.push({...assignment, assignee});
+    }
+    const attachmentIds = [...new Set(changes.flatMap(change => change.attachmentIds))];
+    const snapshots = [];
     const projectIds=new Set<string>();
     const handoverFiles: Record<string,unknown>[]=[];
     for(const id of [...new Set(attachmentIds)]){
@@ -9997,48 +10047,77 @@ export async function runWorkflowAction(
       handoverFiles.push(file);
     }
     for(const requested of targets){
-      const task=await db.prepare("SELECT lp.*,p.status AS project_status FROM language_projects lp JOIN projects p ON p.id=lp.project_id WHERE lp.id=?").bind(requested.id).first<Record<string,unknown>>();
+      const task=await db.prepare("SELECT lp.*,p.status AS project_status,e.name AS editor_name,q.name AS reviewer_name FROM language_projects lp JOIN projects p ON p.id=lp.project_id LEFT JOIN accounts e ON e.email=lp.editor_email LEFT JOIN accounts q ON q.email=lp.reviewer_email WHERE lp.id=?").bind(requested.id).first<Record<string,unknown>>();
       if(!task||!(await canAccessProject(actor,String(task.project_id))))throw new PublicError("Task is not available.",403);
       await requireAcceptedIntakeForAssignment(db, String(task.project_id));
       conditions.push(acceptedIntakeOrNativeProject);
       values.push(String(task.project_id));
-      if(Number(task.revision)!==requested.revision)throw new PublicError("A selected task changed. Refresh and review before assigning.",409);
-      if(["已交付","已归档","已终止"].includes(String(task.status))||task.project_status==="已归档")throw new PublicError("Closed tasks cannot be reassigned.");
-      const previous=String(task[role==="editor"?"editor_email":"reviewer_email"]||"");
-      if(previous===assignee.email)throw new PublicError("Choose a different assignee.");
-      if(previous&&(!reason||!notes))throw new PublicError("Reassignment requires a reason and handover notes.");
-      if(await db.prepare("SELECT id FROM handover_records WHERE language_project_id=? AND status='pending'").bind(task.id).first())throw new PublicError("Resolve the existing pending handover first.");
-      const attachments=handoverFiles.filter(file=>file.project_id===task.project_id&&(!file.language_project_id||file.language_project_id===task.id));
-      const editor=role==="editor"?String(assignee.email):String(task.editor_email||""),reviewer=role==="reviewer"?String(assignee.email):String(task.reviewer_email||"");
+      const auditTarget = audit?.assignment?.targets.find(row => row.id === requested.id);
+      if (auditTarget) auditTarget.currentRevision = Number(task.revision);
+      if(Number(task.revision)!==requested.revision)throw new PublicError("A selected task changed. Refresh and review before assigning.",409,"ASSIGNMENT_TASK_CHANGED");
+      if(["已交付","已归档","已终止"].includes(String(task.status))||["已归档","已终止","已交付"].includes(String(task.project_status)))throw new PublicError("Closed tasks cannot be reassigned.",409,"TASK_CLOSED");
+      if(await db.prepare("SELECT id FROM handover_records WHERE language_project_id=? AND status='pending'").bind(task.id).first())throw new PublicError("Resolve the existing pending handover first.",409,"HANDOVER_PENDING");
+      const taskChanges = changes.filter(change => !change.targetIds || change.targetIds.includes(requested.id));
+      if (!taskChanges.length) throw new PublicError("Invalid assignment selection.");
+      const editor = taskChanges.find(change => change.role === "editor")?.assignee.email || String(task.editor_email || "");
+      const reviewer = taskChanges.find(change => change.role === "reviewer")?.assignee.email || String(task.reviewer_email || "");
       const nextStatus=["待分配","待补充资料"].includes(String(task.status))?(editor&&reviewer?"制作中":"待分配"):String(task.status);
-      conditions.push("EXISTS (SELECT 1 FROM language_projects lp JOIN projects p ON p.id=lp.project_id JOIN clients c ON c.id=p.client_id WHERE lp.id=? AND lp.revision=? AND lp.status NOT IN ('已交付','已归档','已终止') AND p.status<>'已归档' AND c.deleted_at IS NULL AND c.status<>'Disabled') AND NOT EXISTS (SELECT 1 FROM handover_records WHERE language_project_id=? AND status='pending')"); values.push(String(task.id),requested.revision,String(task.id));
+      conditions.push("EXISTS (SELECT 1 FROM language_projects lp JOIN projects p ON p.id=lp.project_id JOIN clients c ON c.id=p.client_id WHERE lp.id=? AND lp.revision=? AND lp.status NOT IN ('已交付','已归档','已终止') AND p.status NOT IN ('已归档','已终止','已交付') AND c.deleted_at IS NULL AND c.status<>'Disabled') AND NOT EXISTS (SELECT 1 FROM handover_records WHERE language_project_id=? AND status='pending')"); values.push(String(task.id),requested.revision,String(task.id));
       statements.push(db.prepare("UPDATE language_projects SET editor_email=?,reviewer_email=?,status=?,revision=revision+1,updated_at=? WHERE id=?").bind(editor||null,reviewer||null,nextStatus,now,task.id));
-      statements.push(db.prepare("INSERT INTO language_assignment_history (id,language_project_id,previous_editor_email,new_editor_email,previous_reviewer_email,new_reviewer_email,reason,changed_by,created_at) VALUES (?,?,?,?,?,?,?,?,?)").bind(crypto.randomUUID(),task.id,task.editor_email||null,editor||null,task.reviewer_email||null,reviewer||null,previous?`${reason}\n${notes}`:"Initial assignment",actor.email,now));
-      if(previous){
-        // Deseret editor changes: only the outgoing editor's own valid checkpoint, re-checked in this transaction.
-        const picked=await batchHandoverCheckpoint(db,{projectId:String(task.project_id),taskId:String(task.id),fromEmail:previous,role});
-        const snapshot=picked.checkpoint;
-        conditions.push(picked.guard.sql);values.push(...picked.guard.values);
-        const handoverId=crypto.randomUUID();
-        statements.push(db.prepare("INSERT INTO handover_records (id,language_project_id,checkpoint_id,from_user_email,to_user_email,reason,handover_type,status,completeness_status,risk_notes,attachments_json,initiated_by,accept_notes,created_at,accepted_at) VALUES (?,?,?,?,?,?,'pm_confirmed','accepted',?,?,?,?,?,?,?)").bind(handoverId,task.id,snapshot?.id||null,previous,assignee.email,reason,snapshot?.completeness_status||"incomplete",notes,JSON.stringify(attachments),actor.email,`Confirmed by project manager; role=${role}; progress=${task.production_progress??"unreported"}`,now,now));
-        if(snapshot&&role==="editor")statements.push(db.prepare("UPDATE production_checkpoints SET status='frozen',frozen_at=COALESCE(frozen_at,?),updated_at=? WHERE id=?").bind(now,now,snapshot.id));
-        // Deseret only: the incoming editor inherits the task's archives and records their own verification later.
-        if(role==="editor"){
-          const recorded=await deseretHandoverStatements(db,{handoverId,projectId:String(task.project_id),taskId:String(task.id),kind:"batch",fromEmail:previous,toEmail:String(assignee.email),now});
-          statements.push(...recorded.statements);conditions.push(recorded.guard.sql);values.push(...recorded.guard.values);
+      const historyNotes: string[] = [];
+      for (const {role,assignee,reason,notes,attachmentIds: roleFiles} of taskChanges) {
+        const previous=String(task[role==="editor"?"editor_email":"reviewer_email"]||"");
+        if(previous===assignee.email)throw new PublicError("Choose a different assignee.",409,"ASSIGNEE_ALREADY_ASSIGNED");
+        if(previous&&(!reason||!notes))throw new PublicError("Reassignment requires a reason and handover notes.",409,"REASSIGNMENT_REQUIRES_HANDOVER");
+        const attachments = handoverFiles.filter(file => roleFiles.includes(String(file.file_version_id)) && file.project_id === task.project_id && (!file.language_project_id || file.language_project_id === task.id));
+        if (previous) historyNotes.push((changes.length > 1 ? role + ": " : "") + reason + "\n" + notes);
+        if(previous){
+          // Deseret editor changes: only the outgoing editor's own valid checkpoint, re-checked in this transaction.
+          const picked=await batchHandoverCheckpoint(db,{projectId:String(task.project_id),taskId:String(task.id),fromEmail:previous,role});
+          const snapshot=picked.checkpoint;
+          conditions.push(picked.guard.sql);values.push(...picked.guard.values);
+          const handoverId=crypto.randomUUID();
+          statements.push(db.prepare("INSERT INTO handover_records (id,language_project_id,checkpoint_id,from_user_email,to_user_email,reason,handover_type,status,completeness_status,risk_notes,attachments_json,initiated_by,accept_notes,created_at,accepted_at) VALUES (?,?,?,?,?,?,'pm_confirmed','accepted',?,?,?,?,?,?,?)").bind(handoverId,task.id,snapshot?.id||null,previous,assignee.email,reason,snapshot?.completeness_status||"incomplete",notes,JSON.stringify(attachments),actor.email,`Confirmed by project manager; role=${role}; progress=${task.production_progress??"unreported"}`,now,now));
+          if(snapshot&&role==="editor")statements.push(db.prepare("UPDATE production_checkpoints SET status='frozen',frozen_at=COALESCE(frozen_at,?),updated_at=? WHERE id=?").bind(now,now,snapshot.id));
+          // Deseret only: the incoming editor inherits the task's archives and records their own verification later.
+          if(role==="editor"){
+            const recorded=await deseretHandoverStatements(db,{handoverId,projectId:String(task.project_id),taskId:String(task.id),kind:"batch",fromEmail:previous,toEmail:String(assignee.email),now});
+            statements.push(...recorded.statements);conditions.push(recorded.guard.sql);values.push(...recorded.guard.values);
+          }
         }
+        for(const recipient of [...new Set([String(assignee.email),previous].filter(Boolean))])statements.push(db.prepare("INSERT INTO notifications (id,recipient_email,type,title_zh,title_en,body_zh,body_en,target_type,target_id,is_read,created_at,actor_email,actor_name,actor_role,event_action) VALUES (?,?,'assignment','人员安排已生效','Assignment is effective',?,?,'language',?,0,?,?,?,?,?)").bind(crypto.randomUUID(),recipient,`项目负责人已确认${role==="editor"?"剪辑":"质检"}安排，立即生效。历史日报、成片与进度保留。`,`The project manager confirmed the ${role} assignment, effective immediately. Reports, finals and progress are retained.`,task.id,now,actor.email,actor.name,actor.access,action));
+        statements.push(prepareAuditStatement(db, "INSERT INTO audit_logs (action,actor_email,subject,details,created_at) VALUES ('project.schedule',?,?,?,?)").bind(actor.email,task.id,`${role}: ${previous||"unassigned"} -> ${assignee.email}; ${reason}; ${notes}`,now));
       }
-      for(const recipient of [...new Set([String(assignee.email),previous].filter(Boolean))])statements.push(db.prepare("INSERT INTO notifications (id,recipient_email,type,title_zh,title_en,body_zh,body_en,target_type,target_id,is_read,created_at,actor_email,actor_name,actor_role,event_action) VALUES (?,?,'assignment','人员安排已生效','Assignment is effective',?,?,'language',?,0,?,?,?,?,?)").bind(crypto.randomUUID(),recipient,`项目负责人已确认${role==="editor"?"剪辑":"质检"}安排，立即生效。历史日报、成片与进度保留。`,`The project manager confirmed the ${role} assignment, effective immediately. Reports, finals and progress are retained.`,task.id,now,actor.email,actor.name,actor.access,action));
-      statements.push(prepareAuditStatement(db, "INSERT INTO audit_logs (action,actor_email,subject,details,created_at) VALUES ('project.schedule',?,?,?,?)").bind(actor.email,task.id,`${role}: ${previous||"unassigned"} -> ${assignee.email}; ${reason}; ${notes}`,now));
+      statements.push(db.prepare("INSERT INTO language_assignment_history (id,language_project_id,previous_editor_email,new_editor_email,previous_reviewer_email,new_reviewer_email,reason,changed_by,created_at) VALUES (?,?,?,?,?,?,?,?,?)").bind(crypto.randomUUID(),task.id,task.editor_email||null,editor||null,task.reviewer_email||null,reviewer||null,historyNotes.join("\n") || "Initial assignment",actor.email,now));
+      snapshots.push({editor_name:taskChanges.find(change=>change.role==="editor")?.assignee.name ?? task.editor_name,reviewer_name:taskChanges.find(change=>change.role==="reviewer")?.assignee.name ?? task.reviewer_name,id:task.id,revision:requested.revision+1,editor_email:editor||null,reviewer_email:reviewer||null,status:nextStatus,updated_at:now});
       projectIds.add(String(task.project_id));
     }
-    if(handoverFiles.some(file=>!projectIds.has(String(file.project_id))||(file.language_project_id&&!targets.some(target=>target.id===file.language_project_id))))throw new PublicError("A handover attachment is outside the selected tasks.",403);
+    for (const change of changes) {
+      const allowedTasks = new Set(change.targetIds ?? targets.map(target => target.id));
+      if (handoverFiles.some(file => change.attachmentIds.includes(String(file.file_version_id)) &&
+          (!projectIds.has(String(file.project_id)) || (file.language_project_id && !allowedTasks.has(String(file.language_project_id)))))) {
+        throw new PublicError("A handover attachment is outside the selected tasks.",403);
+      }
+    }
     // Recheck attachment liveness in the same atomic batch as the reassignment.
     conditions.push("NOT EXISTS (SELECT 1 FROM json_each(?) selected WHERE NOT EXISTS (SELECT 1 FROM aigc_file_versions v JOIN aigc_files f ON f.id=v.file_id JOIN aigc_folders folder ON folder.id=f.folder_id WHERE v.id=selected.value AND f.deleted_at IS NULL AND folder.deleted_at IS NULL AND folder.project_id IN (SELECT value FROM json_each(?)) AND (COALESCE(folder.language_project_id,'')='' OR folder.language_project_id IN (SELECT value FROM json_each(?)))))");
     values.push(JSON.stringify(attachmentIds),JSON.stringify([...projectIds]),JSON.stringify(targets.map(target=>target.id)));
     for(const projectId of projectIds)statements.push(projectSummaryUpdateStatement(db,projectId));
-    await guardedMutation(db,conditions.join(" AND "),values,statements);
-    return {ok:true,count:targets.length};
+    try {
+      await guardedMutation(db,conditions.join(" AND "),values,statements);
+    } catch (error) {
+      if (!(error instanceof PublicError) || error.code !== "STALE_RECORD") throw error;
+      for (const target of targets) {
+        const current = await db.prepare("SELECT revision,project_id FROM language_projects WHERE id=?").bind(target.id).first<{revision:number;project_id:string}>();
+        if (current && Number(current.revision) !== target.revision && await canAccessProject(actor,current.project_id)) {
+          const entry = audit?.assignment?.targets.find(item => item.id === target.id);
+          if (entry) entry.currentRevision = Number(current.revision);
+          throw new PublicError("A selected task changed. Refresh and review before assigning.",409,"ASSIGNMENT_TASK_CHANGED");
+        }
+      }
+      throw error;
+    }
+    return {ok:true,count:targets.length,tasks:snapshots};
   }
   if (action === "project.handover.prepare") {
     if (actor.access !== "project")
@@ -11071,7 +11150,7 @@ export async function runWorkflowAction(
       throw new PublicError("Customer revision notes are required.");
     const target = await db
       .prepare(
-        `SELECT lp.id, lp.project_id, lp.status AS workflow_status, lp.language, p.name AS project_name, p.client_id, p.sales_email, p.project_owner_email, pf.id AS file_id, pf.status AS file_status FROM language_projects lp JOIN projects p ON p.id = lp.project_id JOIN project_files pf ON pf.id = ? AND pf.language_project_id = lp.id WHERE lp.id = ?`,
+        `SELECT lp.id, lp.project_id, lp.status AS workflow_status, lp.revision AS workflow_revision, lp.language, p.name AS project_name, p.client_id, p.sales_email, p.project_owner_email, pf.id AS file_id, pf.status AS file_status FROM language_projects lp JOIN projects p ON p.id = lp.project_id JOIN project_files pf ON pf.id = ? AND pf.language_project_id = lp.id WHERE lp.id = ?`,
       )
       .bind(payload.fileId, payload.languageProjectId)
       .first<Record<string, unknown>>();
@@ -11084,6 +11163,9 @@ export async function runWorkflowAction(
       throw new PublicError("This final is not awaiting customer feedback.");
     if (await db.prepare("SELECT id FROM deseret_project_links WHERE id=?").bind(target.project_id).first())
       throw new PublicError("Publisher review must be completed in Deseret Book.", 409, "DESERET_REVIEW_REQUIRED");
+    const salesAuthority = await authorityGuard("delivery.manage");
+    const targetGuard = salesFinalGuard(String(target.project_id), String(target.id), String(target.file_id),
+      "待客户预览", Number(target.workflow_revision), actor.email);
     const feedbackId = crypto.randomUUID();
     const confirmed = payload.decision === "confirmed";
     const nextStatus = confirmed ? "已交付" : "待最终确认";
@@ -11115,7 +11197,7 @@ export async function runWorkflowAction(
         ),
       db
         .prepare(
-          `UPDATE language_projects SET status = ?, updated_at = ? WHERE id = ?`,
+          `UPDATE language_projects SET status = ?, updated_at = ?, revision = revision + 1 WHERE id = ?`,
         )
         .bind(nextStatus, now, target.id),
       projectSummaryUpdateStatement(db, String(target.project_id)),
@@ -11151,7 +11233,7 @@ export async function runWorkflowAction(
           .bind(now, target.id, target.id),
         db
           .prepare(
-            `UPDATE share_links SET enabled = 0 WHERE file_id = ? AND kind = 'preview'`,
+            `UPDATE share_links SET enabled = 0 WHERE file_id = ? AND kind = 'preview' AND scope_type = 'file'`,
           )
           .bind(target.file_id),
       );
@@ -11223,7 +11305,8 @@ export async function runWorkflowAction(
           action
           ),
       );
-    await db.batch(statements);
+    await guardedMutation(db, `${salesAuthority.sql} AND ${targetGuard.sql}`,
+      [...salesAuthority.values, ...targetGuard.values], statements);
     return { ok: true, feedbackId, status: nextStatus, allDelivered };
   }
   if (action === "project.customer_feedback.resolve") {
@@ -11529,6 +11612,11 @@ export async function runWorkflowAction(
       .bind(file.language_project_id)
       .first<{ id: string }>();
     if (!finalFolder) throw new PublicError("The final delivery folder is missing.");
+    const salesAuthority = await authorityGuard("delivery.manage");
+    const targetGuard = salesFinalGuard(String(file.project_id), String(file.language_project_id), payload.fileId,
+      "待交付", Number(file.workflow_revision), actor.email);
+    const deliveryGuard = `${salesAuthority.sql} AND ${targetGuard.sql} AND EXISTS (SELECT 1 FROM aigc_folders dest WHERE dest.id=? AND dest.language_project_id=? AND dest.folder_code='05.final' AND ${liveFolderSql("dest.id")})`;
+    const deliveryValues = [...salesAuthority.values,...targetGuard.values,finalFolder.id,String(file.language_project_id)];
     const deliveryStatements: DatabaseStatement[] = [
       db
         .prepare(
@@ -11556,7 +11644,7 @@ export async function runWorkflowAction(
         ),
       db
         .prepare(
-          `UPDATE language_projects SET status = '已交付', updated_at = ? WHERE id = ?`,
+          `UPDATE language_projects SET status = '已交付', updated_at = ?, revision = revision + 1 WHERE id = ?`,
         )
         .bind(now, file.language_project_id),
       projectSummaryUpdateStatement(db, String(file.project_id)),
@@ -11610,14 +11698,13 @@ export async function runWorkflowAction(
       const state = readDeseretState(deliveryLink);
       state.revision += 1;
       state.deliveryLocked = allDelivered;
-      const authority = await authorityGuard("delivery.manage");
-      await guardedMutation(db, `${authority.sql} AND EXISTS(SELECT 1 FROM deseret_project_links WHERE id=? AND revision=? AND state_json=?) AND EXISTS(SELECT 1 FROM language_projects WHERE id=? AND status='待交付' AND revision=?) AND EXISTS(SELECT 1 FROM project_files WHERE id=? AND deleted_at IS NULL AND status IN ('qc_approved','final'))`,
-        [...authority.values, String(file.project_id), Number(deliveryLink.revision), String(deliveryLink.state_json), String(file.language_project_id), Number(file.workflow_revision), payload.fileId], [
+      await guardedMutation(db, `${deliveryGuard} AND EXISTS(SELECT 1 FROM deseret_project_links WHERE id=? AND revision=? AND state_json=?) AND EXISTS(SELECT 1 FROM language_projects WHERE id=? AND status='待交付' AND revision=?) AND EXISTS(SELECT 1 FROM project_files WHERE id=? AND deleted_at IS NULL AND status IN ('qc_approved','final'))`,
+        [...deliveryValues, String(file.project_id), Number(deliveryLink.revision), String(deliveryLink.state_json), String(file.language_project_id), Number(file.workflow_revision), payload.fileId], [
           ...deliveryStatements,
           db.prepare("UPDATE deseret_project_links SET state_json=?,revision=revision+1,updated_at=? WHERE id=?").bind(JSON.stringify(state), now, file.project_id),
           deseretOutboxStatement(db, String(file.project_id), String(deliveryLink.deseret_project_id), String(deliveryLink.source_revision), "project.delivered", { fileVersionId: payload.fileId, languageTaskId: file.language_project_id, languageTaskIds: [file.language_project_id], deliveredPackageIds: state.packages.filter(pack => pack.phase === "final" && !pack.withdrawn && pack.files.some(item => item.languageTaskId === file.language_project_id && item.fileVersionId === payload.fileId)).map(pack => pack.id), allDelivered, deliveryLocked: allDelivered }, now),
         ]);
-    } else await db.batch(deliveryStatements);
+    } else await guardedMutation(db,deliveryGuard,deliveryValues,deliveryStatements);
     return { ok: true, allDelivered };
   }
   if (["showcase.publish", "showcase.withdraw"].includes(action)) {

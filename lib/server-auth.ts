@@ -19,6 +19,8 @@ function isPublicApi(request: Request, pathname: string) {
   if (pathname === "/api/session-cache") return true;
   // Session-close authenticates its cookie + body proof itself, including beacons.
   if (pathname === "/api/session" || pathname === "/api/session-close" || pathname === "/api/public-file" || pathname === "/api/showcase" || pathname === "/api/shares/unlock") return true;
+  if (pathname === "/api/share-review/comments") return request.method === "GET" || request.method === "POST";
+  if (pathname === "/api/share-review/receipt") return request.method === "GET";
   return pathname === "/api/shares" && request.method === "GET";
 }
 

@@ -1,0 +1,128 @@
+{
+  "candidateCommit": null,
+  "base": "d9d62ec2ecffc4bb36bbc54b0425d9232d2262c6",
+  "sourceSnapshotSha256": "dedeffe2797d6b650ce59d8796945232839dd993cc7dd8d9cd6b038451b8f459",
+  "checks": {
+    "pnpm typecheck": {
+      "exit": 0,
+      "localLog": "%TEMP%/lw-int-lfixtype.log",
+      "logSha256": "02203c6ad3420e515b2010214f6c873560f525d8b5772ac6934260007081ae84"
+    },
+    "pnpm build": {
+      "exit": 0,
+      "localLog": "%TEMP%/lw-int-lfixbuild.log",
+      "logSha256": "6aa5d1b898903eb80e982a69a6a588dbc3333188a3e4eb98d2230b896d532111"
+    },
+    "pnpm lint": {
+      "exit": 0,
+      "localLog": "%TEMP%/lw-int-lfixlint.log",
+      "logSha256": "2e9da0991f391b4d97e1d4bada8c73ff11be3b5eb73d23edc939e90eaa9c8cf3"
+    },
+    "pnpm test": {
+      "exit": 0,
+      "localLog": "%TEMP%/lw-int-lfixunit.log",
+      "logSha256": "9cafd8b16451c50283027c0a05ad2a96b5646199e2700c865ce1fd00d10b6eec"
+    },
+    "pnpm test:review-deletion:mysql": {
+      "exit": 0,
+      "localLog": "%TEMP%/lw-int-lfixnative.log",
+      "logSha256": "bbace50cc71bd51a93657d06cf1550560f89d9ae89c454b8580e6c45ffe18a48"
+    },
+    "pnpm test:share-review-historical": {
+      "exit": 0,
+      "localLog": "%TEMP%/lw-int-lfixhistorical.log",
+      "logSha256": "fe48c5feecbe046d3a86da628fd4e0fc9c101d323b75b180cc0ce2fc28612a7f"
+    },
+    "pnpm test:assignment-browser": {
+      "exit": 0,
+      "localLog": "%TEMP%/lw-int-lfixassign.log",
+      "logSha256": "15b1c63f498404667280c823df82d49cf47096d22011aff83086089b8ce754d2"
+    },
+    "pnpm test:share-review-browser": {
+      "exit": 0,
+      "localLog": "%TEMP%/lw-int-lfixreview.log",
+      "logSha256": "17d2fff2c32173b5ef0035abb9f2fdf0b396ca8d568889adb215d26b12278629"
+    },
+    "pnpm test:isolated-share-review-restore": {
+      "exit": 0,
+      "localLog": "%TEMP%/lw-int-lfixrestore.log",
+      "logSha256": "a05a2a9dc7b14f484b566484124bb1397894c99e73609f1f3e0690efda82ad00"
+    },
+    "pnpm test:isolated-share-review": {
+      "exit": 0,
+      "localLog": "%TEMP%/lw-int-lfixwasabi.log",
+      "logSha256": "3a3ae4d982e4c9d1c42c533478b07d88f9ea4de97b926f0a9018bb27732d4f53"
+    }
+  },
+  "unit": {
+    "passed": 604,
+    "failed": 0,
+    "skipped": 0,
+    "suites": 71
+  },
+  "mysqlDeletion": {
+    "passed": 16,
+    "failed": 0,
+    "skipped": 0
+  },
+  "lintErrors": [],
+  "migrationSha256": {
+    "0001-business-schema.sql": "bb1765ccf704d31ddbb18d8dd731e89619bbfb230571ccd65dfdbda495be9183",
+    "0002-relationship-guards.sql": "acedf150165af3ef08026a266f869b15e4f24073a0f6c0f44385db80c351d0ef",
+    "0003-assignment-guards.sql": "e02703c689672f3662582b5d73a8be74fd07e38c7b30ac5be5cfaeda8e274ffb",
+    "0004-business-lifecycle.sql": "ff6869999a8091f7dc443e987684380e54589834e834dad341ef5306eed898a9",
+    "0005-audit-request-metadata.sql": "45850ef795c0f1f6fa51bd9b4df33db265824a7a089f4924161b670d6051641e",
+    "0006-admin-log-deletion.sql": "d2d4446acfccdeee34d2b90e4839fc6c02e40e06a36c0065cda424816e9dec51",
+    "0007-direct-uploads.sql": "f5ac619698425f9158b82c122941781ed6aaba57aef7b5a4582af010666d0286",
+    "0008-upload-completion-source.sql": "c22daadf6bfd929e5b9a7cafe99938e0e906c7a5ac050748cf20e69e55da8568",
+    "0009-deseret-integration.sql": "1f627f837208398af610efd0e028754d100e988e80c86a1dc8289cb00fd23698",
+    "0010-deseret-production-archives.sql": "3a2b8b1449840b940f0647522935dcf1e72199c764cf12021dabd240f9e44884",
+    "0011-deseret-publisher-review-task-status.sql": "5f720fb98e235b0f80a7a1cf051fde69df4b4daa50fc152c65643ea40ffebd8b",
+    "0012-deseret-video-provenance.sql": "e10913c08d8ef24dbfb1217c82c9203b0aed620a8e62efc4785275a657223755",
+    "0013-task-share-review.sql": "9b34a55fe093a0658dc88462c259509507199fea9a31fff01d62b1f2f59f1457"
+  },
+  "nativeRestore": {
+    "mysql": "8.4.13",
+    "pageBytes": 16384,
+    "migration": "0013",
+    "migrationDigest": "9b34a55fe093a0658dc88462c259509507199fea9a31fff01d62b1f2f59f1457",
+    "tables": 83,
+    "triggers": 76,
+    "dumpBytes": 236062,
+    "dumpSha256": "d5c691dad4878be9a71425320440223b97ee0d0b39487f8e98e06c3f2ec7f587",
+    "sourceTargetTableDigest": "bc157d3912dd7be6dce9119d425d66969cbf74feabcc107e3632a7864baa9cbc",
+    "triggerDefinitionsAndDefinersMatched": true,
+    "definerSchemaScopes": 2,
+    "fiveRoleFixtureGroups": 5,
+    "objectReferencesChecked": true,
+    "postRestoreGuardCases": 3,
+    "sourceUnchanged": true
+  },
+  "directStorage": {
+    "bucket": "local-aigc",
+    "run": "ee434c03-a7e3-4eca-b7ea-3b09ad1d29df",
+    "realChrome": {
+      "lockedTabs": 2,
+      "nativeSeek": true,
+      "playback": true,
+      "rangeResponses": 4,
+      "confirmedPosts": 1,
+      "verifiedDownloads": 1,
+      "unapprovedRequests": 0,
+      "pageErrors": 0
+    },
+    "remaining": {
+      "objects": 0,
+      "versions": 0,
+      "deleteMarkers": 0,
+      "multipartUploads": 0,
+      "containers": 0,
+      "runDirectories": 0
+    }
+  },
+  "mediaFilesVerified": 8,
+  "baselineLintErrors": [
+    "db/production-workspace.ts:241:110 unused _",
+    "tests/direct-upload-versioned-storage.test.ts:422:21 unused service"
+  ]
+}

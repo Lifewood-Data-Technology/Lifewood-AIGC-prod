@@ -1,0 +1,304 @@
+{
+  "date": "2026-12-04",
+  "base": "eca82fa5545b1ee3df0fcbf7e4e8c655c253d6ed",
+  "mysqlRestore": {
+    "mysql": "8.4.13",
+    "pageBytes": 16384,
+    "migration": "0009",
+    "migrationDigest": "9b34a55fe093a0658dc88462c259509507199fea9a31fff01d62b1f2f59f1457",
+    "tables": 74,
+    "triggers": 76,
+    "dumpBytes": 222657,
+    "dumpSha256": "670683f98c17ef02a42e1ac4efa946f78d8193500d7c86384911d3d33ddf0cf0",
+    "sourceTargetTableDigest": "36d8f4aa9963d01e5b5bf0af26c7754fff3b3a1579fddf84e1a7e7e9214941ce",
+    "triggerDefinitionsAndDefinersMatched": true,
+    "definerSchemaScopes": 2,
+    "fiveRoleFixtureGroups": 5,
+    "objectReferencesChecked": true,
+    "postRestoreGuardCases": 3,
+    "sourceUnchanged": true
+  },
+  "realBrowser": {
+    "lockedTabs": 2,
+    "nativeSeek": true,
+    "playback": true,
+    "rangeResponses": 4,
+    "confirmedPosts": 1,
+    "verifiedDownloads": 1,
+    "unapprovedRequests": 0,
+    "pageErrors": 0
+  },
+  "isolatedHTTPRun": "2bedebcb-a1a4-4bd0-af24-191145c0e40b",
+  "componentScreenshots": [
+    {
+      "file": "1366-en-dark.png",
+      "sha256": "c52f7c2a26fc4221c94556bac44cd66d8afd364e7a4d44a3bcf4473226d00368"
+    },
+    {
+      "file": "1366-en-light.png",
+      "sha256": "076adda76fb85e21d558c09ac75c79e3d7b1a8ecacf9faef287c285c9c8c6057"
+    },
+    {
+      "file": "1366-zh-dark.png",
+      "sha256": "302836bb77008aba8c1015db848a37408b8b7ba45e6bcd9bb9844bd8e419716d"
+    },
+    {
+      "file": "1366-zh-light.png",
+      "sha256": "b8c25d5cc18119ad8da7b2d4acaad761c6ddc0c1c0439502f59654f5bf6609fc"
+    },
+    {
+      "file": "1440-en-dark.png",
+      "sha256": "fdb27fb8d25323f2dbc90133e29dba0ac29e129117636dfd1cd3e9859e8a0650"
+    },
+    {
+      "file": "1440-en-light.png",
+      "sha256": "7229e22e2472f17b36317473317ff897f218b6d300fb70b2b71af2272c5db8bf"
+    },
+    {
+      "file": "1440-zh-dark.png",
+      "sha256": "ca964f5eb576fc2ff224dc2abc3be64167699fd2ea12f23c41ba0488cc072c91"
+    },
+    {
+      "file": "1440-zh-light.png",
+      "sha256": "8002469a6f898808229c90d2244374a63e9bc22d139b4eb542ae991fc0b83142"
+    },
+    {
+      "file": "390-en-dark.png",
+      "sha256": "de969cd040312d72922e35c0eaae2e8e5713b447d5e62e1fc96a0ecfe08ae9c5"
+    },
+    {
+      "file": "390-en-light.png",
+      "sha256": "558579cbcb5998e4444d63fd52f31131c65a53e9d475c7e7e7387d4aadeee592"
+    },
+    {
+      "file": "390-zh-dark.png",
+      "sha256": "a98987553eba07c3fee7ee03088a73f003e60d5e13665e527e3b210b637f2bba"
+    },
+    {
+      "file": "390-zh-light.png",
+      "sha256": "b5943f5f11cadbb1f1819c04a6dbf1b39ce66f96f828aa47fd9c567a295e867e"
+    },
+    {
+      "file": "820-en-dark.png",
+      "sha256": "e77079fbf5d03a5aae2e40cf5c166ecc6e900b338a8eda58d6b29975131f00c4"
+    },
+    {
+      "file": "820-en-light.png",
+      "sha256": "d231780dfb8f853c146e6fcf33f9c720364d05a004952d17d51fdfdfffedc22c"
+    },
+    {
+      "file": "820-zh-dark.png",
+      "sha256": "7477d5293facf6092b42310cea83e8baef78b10fd90b9f7147dfdc893000779d"
+    },
+    {
+      "file": "820-zh-light.png",
+      "sha256": "4e11c2a351c6de8fc56b9e5fa3e075e3b424b98d99dcd8442e7520ba658b98bf"
+    },
+    {
+      "file": "pm-embedded.png",
+      "sha256": "46bdbe0baada8ad3dc995afa8f68168c48cf7b78b120ce2153c4c6cbdf8aaa95"
+    }
+  ],
+  "fullRegression": {
+    "run": "788002e3-c98f-4eca-ab89-07ed095a30b5",
+    "exitCode": 0,
+    "groups": [
+      {
+        "label": "local:pm-intake-api.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:pm-prototype-api.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:project-date-sync-api.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:business-feedback-api.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:pm-intake-ui.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:local-api.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:share-review-historical-api.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:admin-logs-live-api.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:account-layout.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:admin-online-count.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:draft-navigation.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:security-api.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:backup-api.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:request-analysis-api.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:library-security-api.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:project-operations-api.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:task-files-progress-api.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:production-workspace-api.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:task-file-picker.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:production-workspace-ui.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:production-flow-ui.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:production-materials-api.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:production-flow-api.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:daily-reports-api.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:daily-reports-ui.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:browser-downloads.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:business-file-dialog-ui.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:form-feedback-ui.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:production-permission-races.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:bilingual-role-audit.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:business-content-api.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:business-content.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "local:mfa-attack-api.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "release:empty-schema-startup",
+        "status": "PASS"
+      },
+      {
+        "label": "release:security-release-audit.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "release:mfa-attack-api.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "release:session-release.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "release:account-access-api.test.mjs",
+        "status": "PASS"
+      },
+      {
+        "label": "release:deployment-smoke",
+        "status": "PASS"
+      },
+      {
+        "label": "release:cleanup-release.test.mjs:prepare",
+        "status": "PASS"
+      },
+      {
+        "label": "release:cleanup-release.test.mjs:verify",
+        "status": "PASS"
+      },
+      {
+        "label": "release:login-repair",
+        "status": "PASS"
+      },
+      {
+        "label": "release:login-repair:business",
+        "status": "PASS"
+      }
+    ],
+    "dmlBoundaryMessages": [
+      "MYSQL_REGRESSION_BLOCKED login-repair:empty-schema-startup: requires administrator RENAME TABLE; DML-only policy",
+      "MYSQL_REGRESSION_BLOCKED login-repair:empty-schema-startup: requires administrator RENAME TABLE; DML-only policy"
+    ],
+    "cleanup": {
+      "run": "788002e3-c98f-4eca-ab89-07ed095a30b5",
+      "mode": "cleanup",
+      "steps": [
+        "verified",
+        "app:none",
+        "storage:empty",
+        "container:removed",
+        "run-dir:removed"
+      ]
+    }
+  },
+  "unit": 1527,
+  "security": 320,
+  "login": 39,
+  "dependencySecurity": 5,
+  "populatedMigrationAndDeletion": 8,
+  "lint": {
+    "errors": 0,
+    "warnings": 9
+  }
+}

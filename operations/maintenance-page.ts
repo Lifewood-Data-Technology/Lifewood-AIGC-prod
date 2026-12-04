@@ -11,6 +11,7 @@ const labels: Record<string, string> = {
   clients: "客户", client_profiles: "客户档案", projects: "项目", project_requests: "项目需求单",
   project_videos: "视频", language_projects: "语言任务", aigc_files: "文件记录", aigc_file_versions: "文件版本记录",
   aigc_storage_objects: "存储对象记录", production_checkpoints: "检查点", notifications: "通知", audit_logs: "操作日志",
+  share_review_receipts: "审片提交回执", share_review_comments: "审片评论与回复", share_review_releases: "对客版本说明",
   share_access_sessions: "分享访问会话", share_links: "分享链接", asset_collection_files: "素材集合文件关联", asset_lineage: "素材来源关联", asset_collections: "素材集合",
   production_checkpoint_files: "检查点文件关联", checkpoint_environment_snapshots: "检查点环境快照", task_material_links: "任务素材关联", handover_records: "任务交接记录",
   production_checkpoint_drafts: "检查点草稿", upload_sessions: "上传会话", aigc_file_operations: "文件操作记录", aigc_file_previews: "文件预览记录",

@@ -1,4 +1,6 @@
 "use client";
+import { assignmentRoles, reconcileAssignments } from "../lib/assignment-review";
+import type { AssignmentRole } from "../lib/assignment-request";
 import {FileVideo, FileAudio, FileDocument, FileImage} from "./DirectFileMedia";
 import DeseretProductionPanel from "./DeseretProductionPanel";
 import { VideoAspect } from "./VideoAspect";
@@ -12,6 +14,7 @@ import UploadQueue from "./UploadQueue";
 import {uploadWithFeedback} from "../lib/upload-activity";
 import {ProjectProductionFlow} from "./ProductionFlow";
 import SelectControl from "./SelectControl";
+import TaskReviewPanel from "./TaskReviewPanel";
 import DataList, { DataListTable } from "./DataList";
 import RowMenu from "./RowMenu";
 import PermanentBusinessDeleteDialog from "./PermanentBusinessDeleteDialog";
@@ -176,8 +179,8 @@ export function ProjectFileActions({ file, locale }: { file: Row; locale: Locale
       <FileImage className="pm-media-preview" alt={name} src={url} onError={()=>setError(zh?"预览失败，请下载查看。":"Preview failed. Download the file.")}/>:kind==="video"?<FileVideo className="pm-media-preview" src={url} controls preload="metadata"><track kind="captions"/></FileVideo>:kind==="audio"?<FileAudio className="pm-media-preview" src={url} controls><track kind="captions"/></FileAudio>:kind==="pdf"?<FileDocument className="pm-document-preview" title={name} src={url} sandbox="allow-same-origin"/>:<p className="pm-empty">{zh?"此格式请下载后使用相应软件查看。":"Download this format and open it with the appropriate application."}</p>}</ProjectModal>}</div>;
 }
 
-export default function ProjectManagementWorkspace({ platform: data, locale, selectedProjectId = "", selectedLanguageId = "", initialClientId = "", search = "", onOpen, onBack, onProjectDeleted, mutate, toast, renderFile, projectWorkflow }: {
-  platform: Platform; locale: Locale; projectWorkflow?: ReactNode; selectedProjectId?: string; selectedLanguageId?: string; initialClientId?: string; search?: string;
+export default function ProjectManagementWorkspace({ platform: data, locale, selectedProjectId = "", selectedLanguageId = "", initialClientId = "", search = "", onOpen, onBack, onProjectDeleted, mutate, toast, renderFile, projectWorkflow, refreshPlatform }: {
+  platform: Platform; refreshPlatform: () => Promise<Platform>; locale: Locale; projectWorkflow?: ReactNode; selectedProjectId?: string; selectedLanguageId?: string; initialClientId?: string; search?: string;
   onOpen: (id: string) => void; onBack: () => void; onProjectDeleted?: () => void; mutate: Mutation; toast: (message: string) => void; renderFile: (file: Row) => ReactNode;
 }) {
   const zh = locale === "zh", t = (a: string, b: string) => zh ? a : b;
@@ -234,12 +237,12 @@ export default function ProjectManagementWorkspace({ platform: data, locale, sel
   const canManage = data.permissions["projects.manage"] === true;
   const availableTask = (id: string) => data.languages.find(row => str(row.id) === id && data.projects.some(parent => parent.id === row.project_id));
   const configAvailable = canManage && (!config?.project || data.projects.some(row => row.id === config.project?.id)) && (!config?.video || data.videos.some(row => row.id === config.video?.id && row.project_id === config.project?.id)) && (!config?.task || Boolean(availableTask(str(config.task.id))));
-  const canAssignTask = (target: Row | undefined) => {
+  const canAssignTask = (target: Row | undefined, allowClosed = false) => {
     const owner = target && data.projects.find(row => row.id === target.project_id);
-    if (!target || !owner || closed(target)) return false;
+    if (!target || !owner || (!allowClosed && closed(target))) return false;
     return owner.id === project?.id ? assignmentReady : owner.source_system !== "deseret_book" || owner.deseret_intake === "accepted";
   };
-  const assignmentAvailable = canManage && Boolean(assignment?.length) && (assignment ?? []).every(id => canAssignTask(availableTask(id)));
+  const assignmentAvailable = canManage && Boolean(assignment?.length) && (assignment ?? []).every(id => canAssignTask(availableTask(id),true));
   const lifecycleAvailable = canManage && Boolean(lifecycle && availableTask(str(lifecycle.id)));
   // Drop revoked targets, including the stored form state, so restoring access cannot reopen them.
   if (config && !configAvailable) setConfig(null);
@@ -373,7 +376,7 @@ export default function ProjectManagementWorkspace({ platform: data, locale, sel
     </>}
     {task&&<ProjectTaskDetails key={`${data.account.email}:${str(task.id)}`} mutate={mutate} task={task} data={data} locale={locale} tab={tab} setTab={setTab} renderFile={renderFile} onClose={()=>setTaskId("")} onEdit={()=>{setTaskId("");setConfig({type:"language",task,project:data.projects.find(p=>p.id===task.project_id),video:data.videos.find(v=>v.id===task.video_id)});}} onAssign={()=>{setTaskId("");setAssignment([str(task.id)]);}} onLifecycle={()=>{setTaskId("");setLifecycle(task);}} canManage={canManage} assignmentReady={canAssignTask(task)} currentProject={task.project_id===selectedProjectId} onOpenPublisher={()=>{setTaskId("");if(task.project_id===selectedProjectId)setDetailTab("publisher");else onOpen(str(task.project_id));}}/>}
     {config&&configAvailable&&<ProjectConfig key={`${config.type}:${str(config.project?.id)}:${str(config.video?.id)}:${str(config.task?.id)}`} config={config} data={data} locale={locale} mutate={mutate} onClose={()=>setConfig(null)} onDone={()=>{setConfig(null);setFeedback(t("配置已保存","Configuration saved"));}}/>}
-    {assignment&&assignmentAvailable&&<ProjectAssignment key={assignment.join(":")} ids={assignment} data={data} locale={locale} mutate={mutate} onClose={()=>setAssignment(null)} onDone={()=>{setAssignment(null);setTasksSelected([]);setFeedback(t("人员安排已保存","Assignment saved"));}}/>}
+    {assignment&&assignmentAvailable&&<ProjectAssignment refreshPlatform={refreshPlatform} key={assignment.join(":")} ids={assignment} data={data} locale={locale} mutate={mutate} onClose={()=>setAssignment(null)} onDone={()=>{setAssignment(null);setTasksSelected([]);setFeedback(t("人员安排已保存","Assignment saved"));}}/>}
     {lifecycle&&lifecycleAvailable&&<ProjectLifecycle key={str(lifecycle.id)} task={lifecycle} locale={locale} mutate={mutate} onClose={()=>setLifecycle(null)}/>}
     {deleteSubitem&&<PermanentBusinessDeleteDialog targets={[deleteSubitem]} locale={locale} accessReviewKey={deletionAccessReviewKey} accessRevoked={deletionAccessRevoked} close={()=>setDeleteSubitem(null)} onDeleted={()=>{setDeleteSubitem(null);setTasksSelected([]);onProjectDeleted?.();toast(deleteSubitem.kind==="video"?t("视频已永久删除，其独占内容已清理，项目保留。","Video permanently deleted. Its exclusive content was removed; the project remains."):t("语言版本已永久删除，其独占内容已清理，视频与项目保留。","Language version permanently deleted. Its exclusive content was removed; the video and project remain."));}}/>}
     {deleteProjectId&&<PermanentBusinessDeleteDialog targets={[{kind:"project",id:deleteProjectId}]} locale={locale} accessReviewKey={deletionAccessReviewKey} accessRevoked={deletionAccessRevoked} close={()=>setDeleteProjectId("")} onDeleted={handleProjectDeleted}/>}
@@ -442,8 +445,8 @@ function ProjectTaskDetails({task,data,locale,tab,setTab,onClose,onEdit,onAssign
   return <ProjectModal wide className="pm-task-dialog" title={`${str(task.video_name)} · ${languageLabel(task.language_code,task.language,locale)}`} onClose={onClose} footer={<>{canManage&&<><button onClick={onEdit}>{t("编辑版本信息","Edit version")}</button><button disabled={closed(task)} onClick={onLifecycle}>{task.status==="已暂停"?t("恢复制作","Resume"):t("暂停 / 终止","Pause / terminate")}</button></>}<span className="pm-grow"/>{canManage&&<button className="pm-primary" disabled={closed(task) || !assignmentReady} onClick={onAssign}>{task.editor_email?t("人员调度","Reassign"):t("分配人员","Assign")}</button>}<button onClick={onClose}>{t("关闭","Close")}</button></>}>
     <div className="pm-task-meta"><div><small>{t("业务状态","Status")}</small><Status value={publisherStatus(task) || str(task.status)} locale={locale}/></div><div><small>{t("制作进度","Progress")}</small><Progress value={task.production_progress} locale={locale}/></div><div><small>{t("剪辑师","Editor")}</small><b>{person(task.editor_email)}</b></div><div><small>{t("质检员","Reviewer")}</small><b>{person(task.reviewer_email)}</b></div><div><small>{t("截止日期","Deadline")}</small><b>{dueDate(task.due_date)||"—"}</b></div></div>
 
-    <div className="pm-tabs" role="tablist">{[["overview",t("概览","Overview")],["flow",t("制作流程","Production workflow")],["reports",t("工作日报","Daily reports")],["files",t("任务文件","Task files")],["history",t("人员与交接记录","Assignment & handovers")]].map(([id,label])=><button key={id} role="tab" aria-selected={tab===id} onClick={()=>setTab(id)}>{label}</button>)}</div>
-    <div role="tabpanel">{revisionFeedback&&<CustomerRevisionReview key={str(revisionFeedback.id)} feedback={revisionFeedback} task={task} locale={locale} mutate={mutate}/>} {tab==="flow" && (publisherProject
+    <div className="pm-tabs" role="tablist">{[["overview",t("概览","Overview")],...(data.account.access==="project"&&canManage?[["review",t("客户审片与讨论","Client review and discussion")]]:[]),["flow",t("制作流程","Production workflow")],["reports",t("工作日报","Daily reports")],["files",t("任务文件","Task files")],["history",t("人员与交接记录","Assignment & handovers")]].map(([id,label])=><button key={id} role="tab" aria-selected={tab===id} onClick={()=>setTab(id)}>{label}</button>)}</div>
+    <div role="tabpanel">{tab==="review"&&data.account.access==="project"&&canManage&&<TaskReviewPanel key={data.account.email+":"+str(task.id)} reviewRole="pm" taskId={str(task.id)} locale={locale}/>} {revisionFeedback&&<CustomerRevisionReview key={str(revisionFeedback.id)} feedback={revisionFeedback} task={task} locale={locale} mutate={mutate}/>} {tab==="flow" && (publisherProject
       ? <section className="pm-detail-card"><h3>{publisherStage ? t(...publisherStage) : t("出版社审核","Publisher review")}</h3><button className="pm-link" onClick={onOpenPublisher}>{currentProject ? t("查看出版社资料与审核","View publisher brief & review") : t("打开项目","Open project")}</button></section>
       : <ProjectProductionFlow key={str(task.id)} taskId={str(task.id)} locale={locale}/>)} {tab==="overview"&&<div className="pm-task-overview"><section className="pm-detail-card"><h3>{t("当前制作情况","Current production")}</h3><p>{str(task.requirements)}</p><div className="pm-info">{reports[0]?`${reports[0].date} · ${person(reports[0].latest.editor_email)}：${str(reports[0].latest.completed_work)}`:t("尚未提交工作日报。","No daily reports yet.")}</div></section><section className="pm-detail-card"><h3>{t("成片版本记录","Final versions")}</h3>{finals.length?finals.map(row=><div className="pm-record" key={str(row.id)}><b>v{str(row.version_number)} · {person(row.submitted_by)} · {str(row.submitted_at)}</b><p>{str(row.notes)}</p><FileList locale={locale} renderFile={renderFile} files={[{...row,current_version_id:row.final_version_id}]}/></div>):<p className="pm-muted">{t("尚未提交成片","No final version submitted")}</p>}<small>{t("制作进度来自剪辑师填报，业务状态由制作和质检事件更新。","Reported production progress and workflow status are tracked separately.")}</small></section></div>}
     {tab==="reports"&&<>{reports.length?reports.map(report=><article className="pm-record" key={report.date}><div className="pm-record-head"><b>{report.date} · {person(report.latest.editor_email)}</b><Progress value={report.latest.production_progress} locale={locale}/></div><p>{str(report.latest.completed_work)}</p><FileList files={attachments(report.latest.id)} locale={locale} renderFile={renderFile}/>{report.revisions.length>1&&<details><summary>{t(`查看 ${report.revisions.length-1} 次历史修订`,`View ${report.revisions.length-1} earlier revisions`)}</summary>{report.revisions.filter(row=>row.id!==report.latest.id).reverse().map(row=><div className="pm-record" key={str(row.id)}><b>{str(row.created_at)} · {person(row.editor_email)}</b><Progress value={row.production_progress} locale={locale}/><p>{str(row.completed_work)}</p><FileList files={attachments(row.id)} locale={locale} renderFile={renderFile}/></div>)}</details>}</article>):<p className="pm-empty">{t("暂无工作日报","No daily reports")}</p>}</>}
@@ -453,60 +456,122 @@ function ProjectTaskDetails({task,data,locale,tab,setTab,onClose,onEdit,onAssign
   </ProjectModal>;
 }
 
-function ProjectAssignment({ids,data,locale,mutate,onClose,onDone}:{ids:string[];data:Platform;locale:Locale;mutate:Mutation;onClose:()=>void;onDone:()=>void}) {
-  const active = useActiveMaintenanceDialog();
-  const zh=locale==="zh",t=(a:string,b:string)=>zh?a:b,formId=useId(),tasks=data.languages.filter(task=>ids.includes(str(task.id)));
-  const maxUploadLabel=uploadSizeLabel(useUploadLimit());
-  const [role,setRole]=useState(""),[assignee,setAssignee]=useState(""),[reason,setReason]=useState(""),[notes,setNotes]=useState("");
-  const [selectedFiles,setSelectedFiles]=useState<string[]>([]),[localFiles,setLocalFiles]=useState<File[]>([]),[uploadTask,setUploadTask]=useState(ids[0]||""),[uploaded,setUploaded]=useState<{file:File;id:string}[]>([]);
+type RoleDraft = {assignee:string; reason:string; notes:string; selectedFiles:string[]; localFiles:File[]; uploadTask:string; uploaded:{file:File;id:string}[]};
+const newRoleDraft = (task:string):RoleDraft => ({assignee:"",reason:"",notes:"",selectedFiles:[],localFiles:[],uploadTask:task,uploaded:[]});
+function ProjectAssignment({ids,data,locale,mutate,onClose,onDone,refreshPlatform}:{ids:string[];data:Platform;locale:Locale;mutate:Mutation;onClose:()=>void;onDone:()=>void;refreshPlatform:()=>Promise<Platform>}) {
+  const active = useActiveMaintenanceDialog(), lock = useRef(false);
+  const zh=locale==="zh",t=(a:string,b:string)=>zh?a:b,formId=useId();
+  const [tasks,setTasks]=useState(()=>data.languages.filter(task=>ids.includes(str(task.id))));
+  const [drafts,setDrafts]=useState(()=>({editor:newRoleDraft(ids[0]),reviewer:newRoleDraft(ids[0])}));
   const [confirm,setConfirm]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState(""),[dirty,setDirty]=useState(false);
-  const field=role==="editor"?"editor_email":"reviewer_email",reassign=tasks.some(task=>task[field]);
-  const replacements=role?tasks.filter(task=>task[field]).length:0;
-  const oversized=tasks.length>20;
-  const pending=tasks.some(task=>data.handovers.some(row=>row.language_project_id===task.id&&row.status==="pending"));
+  const [notice,setNotice]=useState("");
+  const [needsRead,setNeedsRead]=useState(false),[done,setDone]=useState(false);
+  const maxUploadLabel=uploadSizeLabel(useUploadLimit());
+  const update=(role:AssignmentRole,patch:Partial<RoleDraft>)=>{setDirty(true);setDrafts(old=>({...old,[role]:{...old[role],...patch}}));};
+  const selected=assignmentRoles.filter(role=>drafts[role].assignee);
   const person=(email:unknown)=>str(data.team.find(row=>row.email===email)?.name||email)||t("未分配","Unassigned");
-  const candidates=data.team.filter(person=>person.access_group===(role==="editor"?"production":"quality")&&tasks.every(task=>task[field]!==person.email));
+  const roleName=(role:AssignmentRole)=>role==="editor"?t("剪辑师","Editor"):t("质检员","Reviewer");
+  const pending=data.handovers.some(row=>ids.includes(str(row.language_project_id))&&row.status==="pending");
+  const locked=data.languages.some(task=>ids.includes(str(task.id))&&(closed(task)||closed(data.projects.find(row=>row.id===task.project_id)??{})));
+  const blocked=locked||pending||tasks.length>20||needsRead||busy;
   const attachments:Row[]=[...new Map([...data.fileRecords.filter(file=>ids.includes(str(file.language_project_id))),...data.checkpointFiles.filter(file=>ids.includes(str(file.language_project_id))).map(file=>({...file,current_version_id:file.file_version_id}) as Row)].filter(file=>file.current_version_id).map(file=>[str(file.current_version_id),file])).values()];
-  useDraftRisk(busy||dirty);
-  const close=()=>{if(!busy&&(!dirty||window.confirm(t("尚未确认，放弃本次人员安排？","Discard this unconfirmed assignment?"))))onClose();};
-  const save=async()=>{
-    if(!active.current||busy)return;setBusy(true);setError("");
+  useDraftRisk(!done&&(busy||dirty));
+  const close=()=>{if(!lock.current&&(done||!dirty||window.confirm(t("尚未确认，放弃本次人员安排？","Discard this unconfirmed assignment?"))))onClose();};
+  const review=async()=>{
+    setNeedsRead(true);
     try {
-      const saved=[...uploaded];
-      for(const file of localFiles.filter(file=>!saved.some(row=>row.file===file))){
-        if(!active.current)return;
-        const folder=data.folders.find(folder=>folder.language_project_id===uploadTask&&folder.folder_code==="03.local");
-        if(!folder)throw Error(t("找不到交接文件目录，请刷新后重试。","The handover folder is unavailable. Refresh and retry."));
-        const body=new FormData();body.set("file",file);body.set("languageProjectId",uploadTask);body.set("folderId",str(folder.id));
-        const response=await uploadWithFeedback("/api/files",{method:"POST",body},file),result=await response.json() as {id?:string;error?:string};
-        if(!active.current)return;
-        if(!response.ok||!result.id)throw Error(result.error||t("上传结果未确认，请先核对文件。","Upload unconfirmed. Check the files first."));
-        saved.push({file,id:result.id});setUploaded([...saved]);
+      const snapshot=await refreshPlatform();
+      if(!active.current)return;
+      const latest=snapshot.languages.filter(task=>ids.includes(str(task.id)));
+      if(latest.length!==tasks.length)throw Error();
+      const {completed,ownerChanged}=reconcileAssignments(tasks,latest,{editor:drafts.editor.assignee,reviewer:drafts.reviewer.assignee});
+      const resolved=completed.map(role=>roleName(role)+" → "+person(drafts[role].assignee)).join(" · ");
+      setTasks(latest);setNeedsRead(false);
+      for(const role of completed)update(role,{assignee:""});
+      if(completed.length===selected.length){setDone(true);setError("");setNotice(t("已生效：","Already assigned: ")+resolved);return;}
+      const pendingHandover=snapshot.handovers.some(row=>ids.includes(str(row.language_project_id))&&row.status==="pending");
+      if(ownerChanged||pendingHandover||latest.some(closed))setConfirm(false);
+      setError("");setNotice((resolved?t("已生效：","Already assigned: ")+resolved+" · ":"")+t("任务信息已更新，请核对最新安排后再次确认。","Task updated. Review the latest assignments before confirming again."));
+    } catch {if(active.current)setError(t("刷新失败。填写内容已保留，请手动刷新核对。","Refresh failed. Your input is retained. Refresh to verify."));}
+  };
+  const save=async()=>{
+    if(!active.current||lock.current||blocked||done)return;
+    lock.current=true;setBusy(true);setError("");setNotice("");
+    try {
+      const assignments=[];
+      const pendingIds = new Set<string>();
+      for(const role of selected){
+        const {assignee,reason,notes,selectedFiles,uploaded,localFiles,uploadTask}=drafts[role];
+        const remaining = tasks.filter(task => task[role+"_email"] !== assignee);
+        if (!remaining.length) continue;
+        const targetIds = remaining.map(task => str(task.id));
+        targetIds.forEach(id => pendingIds.add(id));
+        const change = {role,assigneeEmail:assignee,...(remaining.length === tasks.length ? {} : {targetIds})};
+        const reassign=remaining.some(task=>task[role+"_email"]);
+        const setUploaded=(uploaded:RoleDraft["uploaded"])=>update(role,{uploaded});
+        if(!reassign){assignments.push(change);continue;}
+        const saved=[...uploaded];
+        for(const file of localFiles.filter(file=>!saved.some(row=>row.file===file))){
+          if(!active.current)throw new Error("Dialog closed.");
+          const folder=data.folders.find(folder=>folder.language_project_id===uploadTask&&folder.folder_code==="03.local");
+          if(!folder)throw Error(t("找不到交接文件目录，请刷新后重试。","The handover folder is unavailable. Refresh and retry."));
+          const body=new FormData();body.set("file",file);body.set("languageProjectId",uploadTask);body.set("folderId",str(folder.id));
+          const response=await uploadWithFeedback("/api/files",{method:"POST",body},file),result=await response.json() as {id?:string;error?:string};
+          if(!active.current)throw new Error("Dialog closed.");
+          if(!response.ok||!result.id)throw Error(result.error||t("上传结果未确认，请先核对文件。","Upload unconfirmed. Check the files first."));
+          saved.push({file,id:result.id});setUploaded([...saved]);
+        }
+        assignments.push({...change,reason,notes,attachmentIds:[...new Set([...selectedFiles,...saved.filter(row=>localFiles.includes(row.file)).map(row=>row.id)])]});
       }
       if(!active.current)return;
-      const result=await mutate("project.schedule",{targets:JSON.stringify(tasks.map(task=>({id:task.id,revision:Number(task.revision)}))),role,assigneeEmail:assignee,reason:reassign?reason:"",notes:reassign?notes:"",attachmentIds:JSON.stringify([...new Set([...selectedFiles,...saved.map(file=>file.id)])])});
+      const result=await mutate("project.schedule",{targets:JSON.stringify(tasks.filter(task=>pendingIds.has(str(task.id))).map(task=>({id:task.id,revision:Number(task.revision)}))),assignments:JSON.stringify(assignments)});
       if(!active.current)return;
-      if(result)onDone();else setError(t("人员安排未完成，填写内容已保留。已上传附件保留在任务文件中，请核对后重试。","Assignment was not completed. Input and uploaded task files are retained; review before retrying."));
-    }catch(error){setError(error instanceof Error?error.message:t("保存失败","Save failed"));}finally{setBusy(false);}
+      if(result)onDone();else await review();
+    } catch(error){
+      if(!active.current)return;
+      if(["ASSIGNMENT_TASK_CHANGED","ASSIGNEE_ALREADY_ASSIGNED","REASSIGNMENT_REQUIRES_HANDOVER","HANDOVER_PENDING","TASK_CLOSED","STALE_RECORD","SUBMISSION_UNCONFIRMED","RESULT_UNKNOWN"].includes(str((error as {code?:string})?.code)))await review();
+      else setError(error instanceof Error?error.message:t("保存失败","Save failed"));
+    } finally {lock.current=false;if(active.current)setBusy(false);}
   };
-  return <ProjectModal wide={tasks.length>1} title={tasks.length>1?t("批量人员安排","Batch personnel assignment"):t("人员安排","Personnel assignment")} onClose={close} busy={busy} footer={confirm?<><button disabled={busy} onClick={()=>setConfirm(false)}>{t("返回修改","Back")}</button><button className="pm-primary" disabled={busy||pending||oversized} onClick={()=>void save()}>{busy?t("正在保存…","Saving…"):reassign?t("确认变更并生效","Confirm change"):t("确认分配并生效","Confirm assignment")}</button></>:<><button onClick={close}>{t("取消","Cancel")}</button><button className="pm-primary" type="submit" form={formId} disabled={!role||pending||oversized}>{reassign?t("下一步：确认交接","Next: confirm handover"):t("下一步：确认分配","Next: confirm assignment")}</button></>}>
-    <div className="pm-info">{t("以语言版本为分配单位。项目管理人员确认后立即生效，历史日报作者、成片和制作进度保持不变。","Assignments are per language version and apply immediately after the project manager confirms. Report authors, finals and progress are preserved.")}</div>
-    {role&&<div className="pm-targets">{tasks.map(task=><div key={str(task.id)}><b>{str(task.project_name)} / {str(task.video_name)} · {languageLabel(task.language_code,task.language,locale)}</b><span>{person(task[field])}{confirm?` → ${person(assignee)}`:""}</span><Progress value={task.production_progress} locale={locale}/></div>)}</div>}
-    {oversized&&<p className="pm-danger" role="alert">{t("每次最多安排 20 个语言版本，请分批选择。","Select up to 20 language tasks per batch.")}</p>}
-    {pending&&<p className="pm-danger" role="alert">{t("所选任务有历史待确认交接，请先处理已有交接。","A selected task has an existing pending handover. Resolve it first.")}</p>}
-    {!confirm&&<div className="pm-role-choices" aria-label={t("选择安排角色","Choose assignment role")}>{(["editor","reviewer"] as const).map(value=>{
-      const key=value==="editor"?"editor_email":"reviewer_email",count=tasks.filter(task=>task[key]).length,name=value==="editor"?t("剪辑师","Editor"):t("质检员","Reviewer");
-      return <button type="button" key={value} aria-pressed={role===value} onClick={()=>{if(role===value)return;if(dirty&&!window.confirm(t("切换角色将清空当前人员安排表单，继续吗？","Switch roles and clear the current assignment form?")))return;setRole(value);setAssignee("");setReason("");setNotes("");setSelectedFiles([]);setLocalFiles([]);setUploaded([]);setError("");setDirty(false);}}>
-        <strong>{name}</strong><span>{tasks.length===1?person(tasks[0][key]):t(`首次分配 ${tasks.length-count} 项 · 更换 ${count} 项`,`${tasks.length-count} initial · ${count} replacements`)}</span><b>{count===0?t(`分配${name}`,`Assign ${name.toLowerCase()}`):count===tasks.length?t(`更换${name}`,`Replace ${name.toLowerCase()}`):t("分配 / 更换","Assign / replace")}</b>
-      </button>;
-    })}</div>}
-    {!role&&<p className="pm-muted">{t("请选择需要安排的角色。首次分配无需填写变更原因；更换已有人员需填写原因和交接说明。","Choose a role. Initial assignment needs no change reason; replacement requires a reason and handover notes.")}</p>}
-    {role&&<p className="pm-muted">{t(`首次分配 ${tasks.length-replacements} 项，更换 ${replacements} 项。${reassign?"原因和交接说明仅用于更换人员的任务。":"首次分配无需填写变更原因。"}`,`${tasks.length-replacements} initial, ${replacements} replacements. ${reassign?"Reason and notes apply only to replacements.":"No change reason required."}`)}</p>}
-    {confirm?<div className="pm-record"><h3>{reassign?t("交接确认","Confirm handover"):t("分配确认","Confirm assignment")}</h3><p>{role==="editor"?t("剪辑师：","Editor: "):t("质检员：","Reviewer: ")}{person(assignee)}</p>{reassign&&<><p>{t("原因：","Reason: ")}{reason}</p><p>{t("交接说明：","Handover notes: ")}{notes}</p><p>{t(`关联附件 ${selectedFiles.length+localFiles.length} 份；原任务文件和历史记录全部保留。`,`${selectedFiles.length+localFiles.length} attachments; all existing files and history are retained.`)}</p><ul>{attachments.filter(file=>selectedFiles.includes(str(file.current_version_id))).map(file=><li key={str(file.current_version_id)}>{str(file.display_name||file.original_name)}</li>)}{localFiles.map((file,index)=><li key={index}>{file.name}</li>)}</ul></>}<p className="pm-muted">{t("操作人：","Confirmed by: ")}{data.account.name} · {t("立即生效","Effective immediately")}</p></div>:role&&<form id={formId} onChangeCapture={()=>setDirty(true)} onSubmit={event=>{event.preventDefault();setError("");if(!candidates.some(person=>person.email===assignee)){setError(t("请选择有效的负责人","Choose a valid assignee"));return;}setConfirm(true);}}>
-      <label>{reassign?t("新负责人","New assignee"):t("负责人","Assignee")}<SelectControl required locale={locale} value={assignee} onChange={e=>setAssignee(e.target.value)}><option value="">{t("请选择","Select")}</option>{candidates.map(person=><option key={str(person.email)} value={str(person.email)}>{str(person.name)} · {data.languages.filter(task=>(task.editor_email===person.email||task.reviewer_email===person.email)&&!closed(task)&&task.status!=="已暂停").length} {t("项在办","active")}</option>)}</SelectControl></label>
+  return <ProjectModal wide title={tasks.length>1?t("批量人员安排","Batch personnel assignment"):t("人员安排","Personnel assignment")} onClose={close} busy={busy} footer={done?<button onClick={onDone}>{t("完成","Done")}</button>:<>
+    <button disabled={busy} onClick={confirm?()=>setConfirm(false):close}>{confirm?t("返回修改","Back"):t("取消","Cancel")}</button>
+    {needsRead?<button disabled={busy} onClick={async()=>{if(lock.current)return;lock.current=true;setBusy(true);try{await review();}finally{lock.current=false;setBusy(false);}}}>{t("刷新核对","Refresh and verify")}</button>:confirm?<button className="pm-primary" disabled={blocked} onClick={()=>void save()}>{t("确认分配并生效","Confirm assignment")}</button>:<button className="pm-primary" type="submit" form={formId} disabled={blocked||!selected.length}>{t("下一步：确认安排","Next: confirm assignments")}</button>}
+  </>}>
+    <p className="pm-info">{t("按语言版本安排人员，确认后立即生效。原日报、成片和制作进度均保留。","Assignments take effect per language version on confirmation. Reports, finals and progress are retained.")}</p>
+    <div className="pm-targets">{tasks.map(task=><div key={str(task.id)}><b>{str(task.project_name)} / {str(task.video_name)} · {languageLabel(task.language_code,task.language,locale)}</b>{assignmentRoles.map(role=><span key={role}>{roleName(role)} · {person(task[role+"_email"])}{drafts[role].assignee?" → "+person(drafts[role].assignee):""}</span>)}<Progress value={task.production_progress} locale={locale}/></div>)}</div>
+    {locked&&<p role="alert">{t("任务已关闭，人员安排已锁定。","Closed tasks cannot be reassigned.")}</p>}
+    {pending&&<p role="alert">{t("请先处理已有的待确认交接。","Resolve the existing pending handover first.")}</p>}
+    {tasks.length>20&&<p role="alert">{t("每次最多选择20项。","Select up to 20 tasks.")}</p>}
+    {!done&&<form id={formId} className="pm-assignment-roles" onSubmit={event=>{
+      event.preventDefault();
+      if (blocked || !selected.length) return;
+      for (const role of selected) {
+        const draft = drafts[role];
+        if (tasks.some(task => task[role+"_email"] && task[role+"_email"] !== draft.assignee) && (!draft.reason.trim() || !draft.notes.trim())) {
+          setError(t("请填写变更原因和交接说明。","Enter a reason and handover notes."));return;
+        }
+      }
+      setConfirm(true);setError("");
+    }}>
+      {assignmentRoles.map(role=>{
+        const {assignee,reason,notes,selectedFiles,localFiles,uploaded,uploadTask}=drafts[role];
+        if(confirm&&!assignee)return null;
+        const field=role+"_email",reassign=tasks.some(task=>task[field]&&task[field]!==assignee);
+        const candidates=data.team.filter(person=>person.access_group===(role==="editor"?"production":"quality")&&(!person.status||person.status==="active")&&(person.email===assignee||tasks.every(task=>task[field]!==person.email)));
+        const setAssignee=(assignee:string)=>update(role,{assignee}),setReason=(reason:string)=>update(role,{reason}),setNotes=(notes:string)=>update(role,{notes});
+        const setSelectedFiles=(selectedFiles:string[])=>update(role,{selectedFiles}),setLocalFiles=(localFiles:File[])=>update(role,{localFiles}),setUploadTask=(uploadTask:string)=>update(role,{uploadTask});
+        const replacements = tasks.filter(task=>task[field] && task[field]!==assignee).length;
+        return <fieldset key={role} disabled={busy}><legend>{roleName(role)}</legend>
+          {tasks.length>1 && !confirm && <p className="pm-muted">{t(
+            `首次分配 ${tasks.filter(task=>!task[field]).length} 项 · 更换 ${replacements} 项`,
+            `${tasks.filter(task=>!task[field]).length} initial · ${replacements} replacements`)}
+            {replacements>0 && t("。原因和交接说明仅用于更换人员的任务。",". Reason and notes apply only to replacements.")}</p>}
+          {confirm?<div className="pm-record"><h3>{reassign?t("交接确认","Confirm handover"):t("分配确认","Confirm assignment")}</h3><p>{role==="editor"?t("剪辑师：","Editor: "):t("质检员：","Reviewer: ")}{person(assignee)}</p>{reassign&&<><p>{t("原因：","Reason: ")}{reason}</p><p>{t("交接说明：","Handover notes: ")}{notes}</p><p>{t(`关联附件 ${selectedFiles.length+localFiles.length} 份；原任务文件和历史记录全部保留。`,`${selectedFiles.length+localFiles.length} attachments; all existing files and history are retained.`)}</p><ul>{attachments.filter(file=>selectedFiles.includes(str(file.current_version_id))).map(file=><li key={str(file.current_version_id)}>{str(file.display_name||file.original_name)}</li>)}{localFiles.map((file,index)=><li key={index}>{file.name}</li>)}</ul></>}<p className="pm-muted">{t("操作人：","Confirmed by: ")}{data.account.name} · {t("立即生效","Effective immediately")}</p></div>:<>      <label>{reassign?t("新负责人","New assignee"):t("负责人","Assignee")}<SelectControl locale={locale} value={assignee} onChange={e=>setAssignee(e.target.value)}><option value="">{t("保持不变","Keep current")}</option>{candidates.map(person=><option key={str(person.email)} value={str(person.email)}>{str(person.name)} · {data.languages.filter(task=>(task.editor_email===person.email||task.reviewer_email===person.email)&&!closed(task)&&task.status!=="已暂停").length} {t("项在办","active")}</option>)}</SelectControl></label>
       {!candidates.length&&<p className="pm-danger">{t("没有可用成员，请调整所选任务或角色。","No available assignees. Adjust the tasks or role.")}</p>}
-      {reassign&&<><label>{t("变更原因","Reason")}<textarea required value={reason} maxLength={2000} placeholder={role==="editor"?t("例如：原剪辑师请假，由新剪辑师接续制作","The editor is on leave; another editor will continue production."):t("例如：原质检员请假，由新质检员继续审核","The reviewer is on leave; another reviewer will continue review.")} onChange={e=>setReason(e.target.value)}/></label><label>{t("交接说明","Handover notes")}<textarea required value={notes} maxLength={10000} placeholder={role==="editor"?t("已完成内容、剩余工作、工程文件位置、注意事项","Completed work, remaining work, project files and important notes"):t("已审核内容、待审核版本、未解决问题、审核注意事项","Reviewed work, pending versions, unresolved issues and review notes")} onChange={e=>setNotes(e.target.value)}/></label><fieldset><legend>{t("关联现有日报 / 任务附件","Link existing report / task files")}</legend><div className="pm-attachment-choices">{attachments.map(file=><label key={str(file.current_version_id)}><input type="checkbox" checked={selectedFiles.includes(str(file.current_version_id))} onChange={e=>setSelectedFiles(e.target.checked?[...selectedFiles,str(file.current_version_id)]:selectedFiles.filter(id=>id!==file.current_version_id))}/>{str(file.display_name||file.original_name)}</label>)}{!attachments.length&&<p className="pm-muted">{t("暂无可关联附件","No files to link")}</p>}</div></fieldset>{tasks.length>1&&<label>{t("补充文件所属任务","Task for supplemental files")}<SelectControl locale={locale} disabled={localFiles.length>0} value={uploadTask} onChange={e=>setUploadTask(e.target.value)}>{tasks.map(task=><option value={str(task.id)} key={str(task.id)}>{str(task.video_name)} · {languageLabel(task.language_code,task.language,locale)}</option>)}</SelectControl></label>}<UploadDropzone locale={locale} multiple disabled={busy} title={t("补充交接文件","Supplemental handover files")} hint={t(`可多选 · 单文件须为 1 B–${maxUploadLabel}`,`Multiple files · 1 B–${maxUploadLabel} per file`)} onFiles={files=>{const sizeError=files.map(file=>uploadSizeError(file,directTransferEnabled(),locale)).find(Boolean);if(sizeError){setError(sizeError);return;}setLocalFiles([...localFiles,...files]);}}/><small>{t("确认时才上传并保存到任务文件；若人员变更失败，已上传文件仍保留，可继续关联。","Files upload on confirmation. If assignment fails, uploaded files remain available in the task.")}</small>{!busy&&<UploadQueue locale={locale} items={localFiles.map((file,index)=>({id:String(index),name:file.name,size:file.size,progress:0,phase:uploaded.some(row=>row.file===file)?"completed":"queued"}))} describe={item=>item.phase==="completed"?t("已上传 · 待人员安排确认","Uploaded · assignment pending"):t("待上传","Ready to upload")} remove={id=>setLocalFiles(localFiles.filter((_,index)=>String(index)!==id))}/>}</>}
-    </form>}{error&&<InlineError message={error}/>}
+      {assignee&&reassign&&<><label>{t("变更原因","Reason")}<textarea required value={reason} maxLength={2000} placeholder={role==="editor"?t("例如：原剪辑师请假，由新剪辑师接续制作","The editor is on leave; another editor will continue production."):t("例如：原质检员请假，由新质检员继续审核","The reviewer is on leave; another reviewer will continue review.")} onChange={e=>setReason(e.target.value)}/></label><label>{t("交接说明","Handover notes")}<textarea required value={notes} maxLength={10000} placeholder={role==="editor"?t("已完成内容、剩余工作、工程文件位置、注意事项","Completed work, remaining work, project files and important notes"):t("已审核内容、待审核版本、未解决问题、审核注意事项","Reviewed work, pending versions, unresolved issues and review notes")} onChange={e=>setNotes(e.target.value)}/></label><fieldset><legend>{t("关联现有日报 / 任务附件","Link existing report / task files")}</legend><div className="pm-attachment-choices">{attachments.map(file=><label key={str(file.current_version_id)}><input type="checkbox" checked={selectedFiles.includes(str(file.current_version_id))} onChange={e=>setSelectedFiles(e.target.checked?[...selectedFiles,str(file.current_version_id)]:selectedFiles.filter(id=>id!==file.current_version_id))}/>{str(file.display_name||file.original_name)}</label>)}{!attachments.length&&<p className="pm-muted">{t("暂无可关联附件","No files to link")}</p>}</div></fieldset>{tasks.length>1&&<label>{t("补充文件所属任务","Task for supplemental files")}<SelectControl locale={locale} disabled={localFiles.length>0} value={uploadTask} onChange={e=>setUploadTask(e.target.value)}>{tasks.map(task=><option value={str(task.id)} key={str(task.id)}>{str(task.video_name)} · {languageLabel(task.language_code,task.language,locale)}</option>)}</SelectControl></label>}<UploadDropzone locale={locale} multiple disabled={busy} title={t("补充交接文件","Supplemental handover files")} hint={t(`可多选 · 单文件须为 1 B–${maxUploadLabel}`,`Multiple files · 1 B–${maxUploadLabel} per file`)} onFiles={files=>{const sizeError=files.map(file=>uploadSizeError(file,directTransferEnabled(),locale)).find(Boolean);if(sizeError){setError(sizeError);return;}setLocalFiles([...localFiles,...files]);}}/><small>{t("确认时才上传并保存到任务文件；若人员变更失败，已上传文件仍保留，可继续关联。","Files upload on confirmation. If assignment fails, uploaded files remain available in the task.")}</small>{!busy&&<UploadQueue locale={locale} items={localFiles.map((file,index)=>({id:String(index),name:file.name,size:file.size,progress:0,phase:uploaded.some(row=>row.file===file)?"completed":"queued"}))} describe={item=>item.phase==="completed"?t("已上传 · 待人员安排确认","Uploaded · assignment pending"):t("待上传","Ready to upload")} remove={id=>setLocalFiles(localFiles.filter((_,index)=>String(index)!==id))}/>}</>}
+</>}</fieldset>;
+      })}
+    </form>}{notice&&<p className="pm-info" role="status">{notice}</p>}{error&&<InlineError message={error}/>}
   </ProjectModal>;
 }
 

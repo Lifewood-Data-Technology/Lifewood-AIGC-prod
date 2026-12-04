@@ -9,10 +9,17 @@
     "build": "node scripts/mysql-local.mjs build",
     "typecheck": "tsc --noEmit",
     "lint": "eslint . --ignore-pattern dist --ignore-pattern .next",
-    "test": "node --experimental-transform-types --disable-warning=ExperimentalWarning --import ./tests/support/register.mjs --test \"tests/**/*.test.ts\"",
+    "test": "pnpm run test:unit",
     "db:mysql:migrate": "node --experimental-strip-types scripts/mysql-migrate.mjs",
     "db:mysql:init": "node --experimental-strip-types scripts/mysql-init.mjs",
-    "start:production": "node scripts/mysql-local.mjs start production"
+    "start:production": "node scripts/mysql-local.mjs start production",
+    "test:unit": "node --experimental-transform-types --disable-warning=ExperimentalWarning --import ./tests/support/register.mjs --test \"tests/**/*.test.ts\" tests/pm-prototype-ui.test.mjs tests/share-review-migration.test.mjs tests/share-review-policy.test.mjs tests/share-review-ui.test.mjs tests/business-visibility.test.mjs tests/sales-project-detail.test.mjs tests/upload-stability.test.mjs",
+    "test:share-review-browser": "node tests/share-review-browser.mjs",
+    "test:isolated-share-review": "node --test --test-concurrency=1 tests/isolated-share-review-acceptance.mjs",
+    "test:isolated-share-review-restore": "node tests/share-review-restore-isolated.mjs --owned-docker",
+    "test:assignment-browser": "node tests/assignment-browser.mjs",
+    "test:share-review-historical": "node --experimental-transform-types --import ./tests/support/register.mjs tests/isolated-review-history.mjs",
+    "test:review-deletion:mysql": "node --experimental-transform-types --import ./tests/support/register.mjs --test --test-concurrency=1 tests/business-deletion-mysql-isolated.mjs tests/mysql-project-deletion-rule-isolated.mjs"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "3.1121.0",

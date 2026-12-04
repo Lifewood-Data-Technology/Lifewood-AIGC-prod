@@ -37,6 +37,7 @@ import "./admin-users.css";
 import "./sidebar.css";
 import "./admin-logs.css";
 import "./deseret-production.css";
+import "./task-review.css";
 
 export const metadata: Metadata = {
   title: "Lifewood AIGC 管理平台",

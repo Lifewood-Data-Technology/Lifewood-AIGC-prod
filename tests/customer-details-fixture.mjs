@@ -1,0 +1,11 @@
+// Synthetic records only. No connection to MySQL, Wasabi or real accounts.
+export function customerDetailsFixture() {
+ const account={email:'sales.fixture@example.test',name:'演示销售',access:'client',initials:'FS'};
+ const arrays='directories workflowStatuses clients projects videos projectRequests projectRequestRevisions projectRequestDocuments projectRequestAnalyses languages standards files folders fileRecords fileVersions recycledFiles recycledFolders recycledCollections pendingQuality quality customerFeedback deliveryRecords shares publications notifications accounts team assignmentHistory checkpoints checkpointDrafts checkpointFiles taskMaterialLinks handovers checkpointEnvironments assetCollections assetCollectionFiles assetLineage audit nameTranslations'.split(' ');
+ const result=Object.fromEntries(arrays.map(key=>[key,[]]));
+ Object.assign(result,{account,permissions:{'customers.manage':true},metrics:{customers:2,activeProjects:12,unreadNotifications:0},storage:{mode:'test'},ai:{configured:false},editorWorkspace:null});
+ result.clients=[{id:'fixture-customer',name:'远山品牌工作室',legal_name:'远山品牌创意有限公司',client_code:'CLI-DEMO-001',owner_email:account.email,owner_name:account.name,region:'Singapore',industry:'Technology',contact_name:'演示联系人',contact_email:'contact@example.test',contact_phone:'+65 6000 0000',notes:'客户希望为新品发布制作多语言品牌视频，重点体现产品使用场景。\n素材与制作要求以各项目确认为准。\n'+('这是用于长备注展示验收的合成内容，不涉及真实客户。'.repeat(14)),status:'Active',revision:1,project_count:12,last_contact_at:'2026-10-10T08:30:00Z'},{id:'fixture-empty',name:'演示新客户',legal_name:'演示新客户',client_code:'CLI-DEMO-002',owner_email:account.email,status:'Pending',revision:1,project_count:0}];
+ result.projects=Array.from({length:12},(_,i)=>({id:`fixture-project-${i}`,client_id:'fixture-customer',name:`品牌宣传片项目 ${i+1}`,name_zh:`品牌宣传片项目 ${i+1}`,name_en:`Brand film project ${i+1}`,project_code:`PRJ-DEMO-${String(i+1).padStart(3,'0')}`,workflow_status:['制作中','待质检','待客户预览','已交付','待补充资料'][i%5],status:'active',updated_at:`2026-10-${String(i+1).padStart(2,'0')}`,due_date:'2026-11-15',project_owner_name:i===11?'演示项目负责人':'',video_count:2,language_count:3,client_name:'远山品牌工作室',owner_email:account.email}));
+ result.workflowStatuses=['待分配','制作中','待质检','待客户预览','待最终确认','已交付'];
+ return result;
+}

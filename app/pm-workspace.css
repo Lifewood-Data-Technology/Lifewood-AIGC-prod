@@ -200,3 +200,6 @@ dialog.pm-task-dialog [role=tabpanel] { flex:1; min-height:0; overflow:auto; pad
 .pm-workspace .pm-role-choices span { font-size:.875rem; color:var(--muted); overflow-wrap:anywhere; }
 .pm-workspace .pm-role-choices b { font-size:.875rem; color:var(--accent); }
 .pm-workspace .pm-unavailable { display:flex; flex-wrap:wrap; align-items:center; gap:.5rem 1rem; margin:0 0 1rem; padding:.85rem 1rem; border:1px solid color-mix(in srgb,var(--warn) 32%,var(--line)); border-radius:.875rem; background:var(--surface); color:var(--text); }
+
+.pm-modal .pm-assignment-roles { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr)); gap:1rem; align-items:start; }
+.pm-assignment-roles > fieldset { min-inline-size:0; }

@@ -102,7 +102,7 @@ function uploadAction(row: Row, viewer: string, target: DeletionTarget, now: num
   const availableAt = Math.max(updated + IDLE_UPLOAD_CANCEL_MS, Number.isFinite(lease) ? lease : 0);
   return { action: "ask_uploader", ...(Number.isFinite(availableAt) ? { availableAt: new Date(availableAt).toISOString() } : {}) };
 }
-const recordTables = new Set(["deseret_material_tasks", "deseret_inbox", "deseret_outbox", "deseret_handoff_history", "deseret_production_archives", "deseret_archive_files", "deseret_package_sources", "deseret_task_handovers", "deseret_project_links", "direct_upload_sessions", "upload_sessions", "share_access_sessions", "share_links", "reviews", "production_checkpoint_files", "checkpoint_environment_snapshots", "production_checkpoint_drafts", "production_checkpoints", "production_final_submission_files", "production_final_submissions", "production_flow_files", "production_flow_events", "production_staged_files", "production_submission_receipts", "task_material_links", "asset_lineage", "aigc_file_operations", "aigc_file_previews", "aigc_file_versions", "aigc_files", "project_files", "aigc_storage_objects", "aigc_folders", "quality_rounds", "deliveries", "feedback", "handover_records", "language_assignment_history", "material_standards", "publish_records", "versions", "notifications", "project_request_analyses", "project_request_documents", "project_request_revisions", "project_requests", "business_name_translations", "language_projects", "project_videos", "projects", "client_profiles", "clients"]);
+const recordTables = new Set(["share_review_receipts","share_review_comments","share_review_releases","deseret_material_tasks", "deseret_inbox", "deseret_outbox", "deseret_handoff_history", "deseret_production_archives", "deseret_archive_files", "deseret_package_sources", "deseret_task_handovers", "deseret_project_links", "direct_upload_sessions", "upload_sessions", "share_access_sessions", "share_links", "reviews", "production_checkpoint_files", "checkpoint_environment_snapshots", "production_checkpoint_drafts", "production_checkpoints", "production_final_submission_files", "production_final_submissions", "production_flow_files", "production_flow_events", "production_staged_files", "production_submission_receipts", "task_material_links", "asset_lineage", "aigc_file_operations", "aigc_file_previews", "aigc_file_versions", "aigc_files", "project_files", "aigc_storage_objects", "aigc_folders", "quality_rounds", "deliveries", "feedback", "handover_records", "language_assignment_history", "material_standards", "publish_records", "versions", "notifications", "project_request_analyses", "project_request_documents", "project_request_revisions", "project_requests", "business_name_translations", "language_projects", "project_videos", "projects", "client_profiles", "clients"]);
 
 /** Admission is persisted before external uploads begin. Crashed/unknown operations stay blocking. */
 export async function withBusinessOperation<T>(db: Database, scopes: string[], actorEmail: string, work: () => Promise<T>): Promise<T> {
@@ -250,7 +250,63 @@ export function createBusinessDeletionService(deps: {
     const checkpoints = await collectIds("production_checkpoints", "language_project_id", taskIds), checkpointIds = ids(checkpoints);
     const finals = await collectIds("production_final_submissions", "language_project_id", taskIds), finalIds = ids(finals);
     const events = await collectIds("production_flow_events", "language_project_id", taskIds);
-    const shares = await collect("share_links", sub ? inList("file_id") : `${inList("project_id")} OR ${inList("file_id")}`, sub ? [idList(projectFileIds)] : [idList(projectIds), idList(projectFileIds)]);
+    const shares = await collect("share_links", `${sub ? "" : inList("project_id")+" OR "}${inList("file_id")} OR ${inList("language_project_id")}`, [...(sub ? [] : [idList(projectIds)]),idList(projectFileIds),idList(taskIds)]);
+    const sharesById = new Map(shares.map(row => [row.id, row]));
+    const tasksById = new Map(languages.map(row => [row.id, row]));
+    const projectFilesById = new Map(projectFiles.map(row => [row.id, row]));
+    const versionsByScope = new Map(fileVersions.map(row => [row.id, row]));
+    const logicalByScope = new Map(logical.map(row => [row.id, row]));
+    const sameVersion = (row: Row, version: Row[string]) => {
+      const file = projectFilesById.get(version);
+      const versionRow = versionsByScope.get(version);
+      const logicalFile = versionRow && logicalByScope.get(versionRow.file_id);
+      return Boolean(file && logicalFile && logicalFile.language_project_id === row.language_project_id && file.project_id === row.project_id && file.language_project_id === row.language_project_id);
+    };
+    const reviewConflict = () => block("SHARED_FILE_RECORD", "Review records reference a different or missing business scope.", shared("file"));
+    for (const row of shares) if (row.scope_type === "language_task" && (tasksById.get(row.language_project_id)?.project_id !== row.project_id || !sameVersion(row, row.file_id))) reviewConflict();
+
+    const reviewScopes = `${sub ? "" : inList("project_id")+" OR"} ${inList("language_project_id")} OR ${inList("file_version_id")}`;
+    const reviewValues = [...(sub ? [] : [idList(projectIds)]), idList(taskIds), idList([...versionIds, ...projectFileIds])];
+    const shareScopes = reviewScopes + " OR " + inList("share_link_id");
+    const shareValues = [...reviewValues, idList(ids(shares))];
+    const releases = await collect("share_review_releases", reviewScopes, reviewValues);
+    const comments = await collect("share_review_comments", shareScopes, shareValues);
+    // Receipt result IDs are polymorphic. An internal share creation has no input link;
+    // a comment receipt points at its newly created post. Include reverse result references.
+    const receiptScope = `${shareScopes}
+      OR (action IN ('share.create','share.revoke') AND ${inList("result_id")})
+      OR (action='comment.create' AND ${inList("result_id")})
+      OR (action='notes.update' AND ${inList("result_id")})`;
+    const receipts = await collect("share_review_receipts", receiptScope, [...shareValues, idList(ids(shares)), idList(ids(comments)), idList(ids(releases,"file_version_id"))]);
+    for (const row of [...releases, ...comments, ...receipts]) {
+      if (tasksById.get(row.language_project_id)?.project_id !== row.project_id || (row.file_version_id != null && !sameVersion(row, row.file_version_id))) reviewConflict();
+      if (row.share_link_id != null) {
+        const link = sharesById.get(row.share_link_id);
+        if (!link || link.scope_type !== "language_task" || link.project_id !== row.project_id || link.language_project_id !== row.language_project_id) reviewConflict();
+      }
+    }
+    const commentsById = new Map(comments.map(row => [row.id, row]));
+    const releasesByVersion = new Map(releases.map(row => [row.file_version_id, row]));
+    for (const row of receipts) {
+      if (row.action === "share.create" || row.action === "share.revoke") {
+        const result = sharesById.get(row.result_id);
+        if (!result || result.scope_type !== "language_task" || result.project_id !== row.project_id || result.language_project_id !== row.language_project_id || result.file_id !== row.file_version_id || (row.action === "share.revoke" && row.share_link_id !== result.id)) reviewConflict();
+      } else if (row.action === "comment.create") {
+        const result = commentsById.get(row.result_id);
+        if (!result || result.project_id !== row.project_id || result.language_project_id !== row.language_project_id || result.file_version_id !== row.file_version_id || result.share_link_id !== row.share_link_id) reviewConflict();
+      } else if (row.action === "notes.update") {
+        const result = releasesByVersion.get(row.result_id);
+        if (!result || result.project_id !== row.project_id || result.language_project_id !== row.language_project_id || row.file_version_id !== row.result_id) reviewConflict();
+      }
+    }
+    for (const row of comments) if (row.parent_comment_id != null) {
+      const parent = commentsById.get(row.parent_comment_id);
+      if (!parent || parent.parent_comment_id != null || parent.project_id !== row.project_id || parent.language_project_id !== row.language_project_id || parent.file_version_id !== row.file_version_id || parent.visibility !== row.visibility) reviewConflict();
+    }
+    // Catch a foreign reply whose sole reference into this scope is its parent.
+    const reverseReplies = await selected("share_review_comments", "parent_comment_id", ids(comments));
+    if (reverseReplies.some(row => !commentsById.has(row.id))) reviewConflict();
+    comments.sort((a,b) => Number(b.parent_comment_id != null) - Number(a.parent_comment_id != null) || String(a.id).localeCompare(String(b.id)));
     await collectIds("share_access_sessions", "share_id", ids(shares));
 
     await collectIds("production_checkpoint_files", "checkpoint_id", checkpointIds);
@@ -365,7 +421,7 @@ export function createBusinessDeletionService(deps: {
     const objects = [...new Set([...candidates, ...integrationStorage.objects.map(item => item.key)])].filter(key => !retained.has(key)).sort();
     const records: RecordEntry[] = [];
     for (const table of recordTables) for (const row of data.get(table) ?? []) {
-      const selector: Row = table === "production_final_submission_files" ? { submission_id: row.submission_id, file_version_id: row.file_version_id, category: row.category } : table === "aigc_file_previews" ? { file_version_id: row.file_version_id } : table === "share_access_sessions" ? { token_hash: row.token_hash } : table === "client_profiles" ? { client_id: row.client_id } : { id: row.id };
+      const selector: Row = table === "production_final_submission_files" ? { submission_id: row.submission_id, file_version_id: row.file_version_id, category: row.category } : (table === "aigc_file_previews" || table === "share_review_releases") ? { file_version_id: row.file_version_id } : table === "share_access_sessions" ? { token_hash: row.token_hash } : table === "client_profiles" ? { client_id: row.client_id } : { id: row.id };
       records.push({ table, selector });
     }
     if (records.length > 100000 || objects.length > 20000) fail("The deletion exceeds the bounded online operation size.", "DELETION_TOO_LARGE");

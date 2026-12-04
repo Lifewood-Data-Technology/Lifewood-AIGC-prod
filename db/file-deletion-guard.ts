@@ -22,8 +22,8 @@ const versionSet = (target: Target) => target.versionId ? { sql: "v.id=?", value
 // subquery boundary so both SQLite json_each and the MySQL JSON_TABLE adapter can see the link.
 export function storyboardDraftReferenceSql(versionExpression: string) {
   return `EXISTS (SELECT 1 FROM project_files source JOIN deseret_project_links link ON link.id=source.project_id
-    WHERE source.id=${versionExpression} AND EXISTS (SELECT 1 FROM json_each(json_extract(link.state_json,'$.storyboardDrafts')) draft
-      WHERE json_extract(draft.value,'$.fileVersionId')=source.id))`;
+    WHERE source.id=${versionExpression} AND (NOT json_valid(link.state_json) OR EXISTS (SELECT 1 FROM json_each(COALESCE(json_extract(CASE WHEN json_valid(link.state_json) THEN link.state_json ELSE '{}' END,'$.storyboardDrafts'),'[]')) draft
+      WHERE json_extract(CASE WHEN json_valid(draft.value) THEN draft.value ELSE '{}' END,'$.fileVersionId')=source.id)))`;
 }
 
 /** The exact versions bound to formal records stay; the first one found is named in a readable reason. */

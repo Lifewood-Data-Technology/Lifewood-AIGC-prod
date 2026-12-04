@@ -74,7 +74,7 @@ for (const locale of ["zh","en"] as const) {
   const zh = locale === "zh", blank = zh ? "未指定" : "Not specified";
   test(locale+" PM cards and actual edit requests preserve source, arbitrary text and optional durations", async () => {
     const saved: {action:string; payload:Record<string,string>}[] = [];
-    const {host,close} = await mount(React.createElement(Workspace,{platform,locale,selectedProjectId:"P",
+    const {host,close} = await mount(React.createElement(Workspace,{platform,refreshPlatform:async()=>platform,locale,selectedProjectId:"P",
       onOpen:()=>{},onBack:()=>{},toast:()=>{},renderFile:()=>null,
       mutate:async(action,payload) => { saved.push({action,payload}); return {ok:true}; }}));
     try {
@@ -126,7 +126,7 @@ for (const locale of ["zh","en"] as const) {
 
   test(locale+" an older ratio of only spaces reads as not specified in the closed select", async () => {
     const video = {id:"W",name:"W",project_id:"P",revision:5,aspect_source:"pending",aspect_ratio:" \n ",duration_seconds:null};
-    const {host,close} = await mount(React.createElement(Workspace,{platform:{...platform,videos:[video]},locale,selectedProjectId:"P",
+    const {host,close} = await mount(React.createElement(Workspace,{refreshPlatform:async()=>platform,platform:{...platform,videos:[video]},locale,selectedProjectId:"P",
       onOpen:()=>{},onBack:()=>{},toast:()=>{},renderFile:()=>null,mutate:async()=>({ok:true})}));
     try {
       await click(buttonIn(host.querySelector(".pm-video")!, zh?"编辑视频":"Edit video"));

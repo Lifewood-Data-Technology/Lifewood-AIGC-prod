@@ -9,7 +9,9 @@ import { useBufferedVideo } from "./useBufferedVideo";
 const eligible=(src?:string)=>Boolean(src&&/^\/api\/(?:files|request-documents|production-workspace|public-file)\?/.test(src));
 type SignedFileAccess={source:string;url:string;expiresAt:number};
 export function useDirectFile(src?:string){
-  const active=directTransferEnabled()&&eligible(src);
+  // Review endpoints always return signed storage URLs, including in shells without the transfer-mode meta tag.
+  const reviewMedia = !!src && (/^\/api\/tasks\/[^/?]+\/review\/media\?/.test(src) || (src.startsWith("/api/public-file?") && new URLSearchParams(src.split("?")[1]).has("versionId")));
+  const active=reviewMedia || (directTransferEnabled()&&eligible(src));
   const [access,setAccess]=useState<SignedFileAccess|null>(null),[error,setError]=useState(false);
   const sequence=useRef(0),restoration=useRef<{time:number;playing:boolean}|null>(null),renewing=useRef(false);
   const pending=useRef<{source:string;request:Promise<SignedFileAccess|null>}|null>(null);
