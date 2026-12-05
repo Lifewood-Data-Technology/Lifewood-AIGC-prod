@@ -1,12 +1,36 @@
 import { randomUUID } from "node:crypto";
 import type { PoolConnection,RowDataPacket } from "mysql2/promise";
 import { hubspotSql as sql } from "../db/hubspot-sql.ts";
-import { hsConnection,hsNow,hsRows,hsWrite,ingestHubSpotTicket,one,ownedConnection,dateInstant,ticketIds,validHubSpotId,type HubSpotConfig,type HubSpotTicket } from "../db/hubspot-integration.ts";
+import { hsConnection,hsNow,hsRows,hsWrite,hsAudit,ingestHubSpotTicket,one,ownedConnection,requestSnapshot,updateHubSpotLink,dateInstant,ticketIds,validHubSpotId,type HubSpotConfig,type HubSpotTicket } from "../db/hubspot-integration.ts";
 import { dispatchHubSpotHead,reconcileLink,retryAt,type HubSpotWorkerOptions } from "./hubspot-jobs.ts";
 export {HubSpotRejectedWrite,type HubSpotTransport,type HubSpotWorkerOptions} from "./hubspot-jobs.ts";
 export type {HubSpotConfig,HubSpotTicket} from "../db/hubspot-integration.ts";
+import type { HubSpotDatabase } from "../db/hubspot-integration.ts";
 type Cursor={watermark:number;windowStart:number;upper:number;after:string|null;boundAfter:string;phase:"search"|"bound"|"idle"};
 const leaseMs=60000;
+function isNotFoundError(error:unknown) {
+  return typeof error==="object" && error!==null && (error as {status?:unknown}).status===404;
+}
+async function markMissingRemoteLink(db:HubSpotDatabase,config:HubSpotConfig,owner:string,linkId:string,externalId:string) {
+  await db.transaction(async c=>{
+    const {conn,now}=await ownedConnection(c,config,owner),[l]=await hsRows(c,sql.L02,linkId);
+    if(!l || l.connection_id!==conn.id || String(l.external_object_id||"")!==externalId) return;
+    const flags:string[]=JSON.parse(l.intake_flags_json);
+    const nextFlags=flags.includes("remote_ticket_missing") ? flags : [...flags,"remote_ticket_missing"];
+    const prev=l.conflict_snapshot_json ? JSON.parse(l.conflict_snapshot_json) : null;
+    const raw=JSON.parse(l.raw_snapshot_json);
+    const [local]=l.request_id ? await hsRows(c,sql.B01,l.request_id) : [];
+    const keepState=["history_only","staging","paused_recycled","paused_scope_mismatch"].includes(String(l.sync_state));
+    const nextState=keepState ? String(l.sync_state) : "pending_review";
+    if(nextFlags.length===flags.length && String(l.sync_state)===nextState && prev?.missingRemoteId===externalId) return;
+    await updateHubSpotLink(c,l,{
+      sync_state:nextState,
+      intake_flags_json:JSON.stringify(nextFlags),
+      conflict_snapshot_json:JSON.stringify({...prev,base:prev?.base??raw,local:requestSnapshot(local),remote:prev?.remote??raw,missingRemoteId:externalId})
+    });
+    await hsAudit(c,"hubspot.remote_missing",l.id,JSON.stringify({externalObjectId:externalId}),new Date(now).toISOString());
+  });
+}
 export function parseHubSpotCursor(raw:string,now:number):Cursor {
   const v=JSON.parse(raw);
   const watermark=v.watermark??0;
@@ -76,7 +100,7 @@ async function pollRun(state:State,owner:string) {
     for(const e of initial.events) {
       check();
       let result:string="received";
-      try {result=(await read(e.external_object_id)).result} catch {if(Number(e.attempts)>=7) result="failed"}
+      try {result=(await read(e.external_object_id)).result} catch(err) {if(isNotFoundError(err) || Number(e.attempts)>=7) result="failed"}
       await db.transaction(async c=>{
         const {now}=await ownedConnection(c,config,owner);
         await hsWrite(c,sql.E04,result,retryAt(now,Number(e.attempts)+1),e.id);
@@ -93,16 +117,26 @@ async function pollRun(state:State,owner:string) {
         if(page.ids.length>100 || page.after!==null && (page.after===cursor.after || offsets.has(page.after) || page.after.length>255)) throw Error("HubSpot page boundary is ambiguous");
         if(page.after!==null) offsets.add(page.after);
         const times=new Set<number>();
-        for(const id of page.ids) times.add((await read(id)).modified);
+        let readable=0;
+        for(const id of page.ids) {
+          try { times.add((await read(id)).modified); readable++; }
+          catch(err) { if(!isNotFoundError(err)) throw err; }
+        }
         // The provider search sorts on mtime only. A saturated millisecond needs ID slicing before this watermark can move.
-        if(page.after!==null && page.ids.length>=50 && times.size===1) throw Error("HubSpot timestamp page requires ID slicing");
+        if(page.after!==null && readable>=50 && times.size===1) throw Error("HubSpot timestamp page requires ID slicing");
         next={...cursor,after:page.after,phase:page.after===null?"bound":"search"};
       } else {
         const links=await db.transaction(async c=>{const {conn}=await ownedConnection(c,config,owner);return hsRows(c,sql.L03,conn.id,cursor.boundAfter)});
         for(const link of links) {
           check();
-          if(link.head_sequence_no!=null) await reconcileLink(state.opts,link.id,async c=>{await ownedConnection(c,config,owner)});
-          if(link.external_object_id) await read(link.external_object_id);
+          try {
+            const flags:string[]=JSON.parse(String(link.intake_flags_json||"[]"));
+            if(link.head_sequence_no!=null || flags.includes("verify_completion_receipt")) await reconcileLink(state.opts,link.id,async c=>{await ownedConnection(c,config,owner)});
+            if(link.external_object_id) await read(link.external_object_id);
+          } catch(err) {
+            if(!isNotFoundError(err)) throw err;
+            await markMissingRemoteLink(db,config,owner,link.id,String(link.external_object_id||""));
+          }
         }
         next=links.length===50 ? {...cursor,boundAfter:links[links.length-1].id} : {...cursor,watermark:cursor.upper,phase:"idle",after:null,boundAfter:""};
       }

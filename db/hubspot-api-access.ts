@@ -35,7 +35,7 @@ export async function recheck(c:PoolConnection, actor:Actor) {
 }
 export function canResolveTicketDiff(state:string, data:{base?:unknown;remote?:unknown;changeRequest?:unknown}|null, flags:string[]) {
   return state === "pending_review" && Boolean(data?.base && data?.remote) && !data?.changeRequest &&
-    !flags.some(flag => ["ownership_changed","merged_collision","verify_completion_receipt","unknown_stage"].includes(flag));
+    !flags.some(flag => ["ownership_changed","merged_collision","verify_completion_receipt","unknown_stage","remote_ticket_missing"].includes(flag));
 }
 export async function connectionFor(c:PoolConnection, portalId:string, pipelineId:string) {
   const [[row]]=await c.execute<RowDataPacket[]>(sql.C01);

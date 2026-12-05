@@ -46,7 +46,7 @@ function fixture(mode="readonly_poll") {
     if(query===sql.L01) return [state.aliases.filter(a=>a.external_object_id===args[2])];
     if(query===sql.L02) return [state.links.filter(l=>l.id===args[0])];
     if(query===sql.L07) return [state.links.filter(l=>l.client_id===args[0])];
-    if(query===sql.J10) return [state.pending?[{sequence_no:1}]:[]];
+    if(query===sql.J10 || query===sql.J14) return [state.pending?[{sequence_no:1}]:[]];
     if(query===sql.L04) return [state.links.filter(l=>l.project_id===args[0])];
     if(query===sql.A03) return [state.aliases.filter(a=>a.link_id===args[0])];
     if(query===sql.A01) {state.aliases.push({external_object_id:String(args[2]),link_id:String(args[3]),alias_kind:String(args[4])});return [{affectedRows:1}];}
@@ -276,4 +276,29 @@ test("binding lookup rejects archived/terminated projects and terminated languag
   fx.project.status="制作中";
   fx.state.taskStatus="已终止";
   await assert.rejects(fx.lookup(req("77","en")),{status:409});
+});
+test("platform summary omits archived projects without failing healthy links, avoids FOR UPDATE locks, and advertises reconcile for verify_completion_receipt",async()=>{
+  const executed:string[]=[];
+  const fx=fixture("controlled_bidirectional");
+  fx.state.links.push(
+    {id:"archived-link",client_id:"client",project_id:"archived-proj",connection_id:"conn",language_project_id:null,
+      external_object_id:"71",sync_state:"synced",head_sequence_no:null,conflict_snapshot_json:null,
+      raw_snapshot_json:'{"properties":{"hs_pipeline_stage":"4243065535"}}',intake_flags_json:"[]",revision:1},
+    {id:"verify-link",client_id:"client",project_id:"p",connection_id:"conn",language_project_id:null,
+      external_object_id:"72",sync_state:"pending_review",head_sequence_no:null,
+      conflict_snapshot_json:'{"base":{"properties":{}},"remote":{"properties":{"hs_pipeline_stage":"4243065539"}}}',
+      raw_snapshot_json:'{"properties":{"hs_pipeline_stage":"4243065539"}}',intake_flags_json:'["verify_completion_receipt"]',revision:1}
+  );
+  const rawDb={async transaction<T>(fn:(c:PoolConnection)=>Promise<T>){
+    return fx.service.db.transaction(c=>fn({execute:async(q:string,args:unknown[]=[])=>{
+      executed.push(q);
+      if(q===sql.B07 && args[0]==="archived-proj") return [[{id:"archived-proj",project_owner_email:actor.email,client_id:"client",revision:1,sales_email:"sales@example.test",status:"已归档"}]];
+      return c.execute(q,args as never);
+    }} as unknown as PoolConnection));
+  }};
+  const view=await hubSpotPlatformSummary(rawDb,actor,["client"],true);
+  assert.equal(view.links.length,1);
+  assert.equal(view.links[0].id,"verify-link");
+  assert.deepEqual(view.links[0].actions,["diff","reconcile"]);
+  assert.equal(executed.includes(sql.J10),false);
 });

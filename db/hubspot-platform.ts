@@ -31,7 +31,7 @@ export async function hubSpotPlatformSummary(db:HubSpotDatabase,actor:Actor,clie
       for(const ref of refs){
         let row:RowDataPacket;
         try { row=(await visibleLink(c,actor,ref.id)).link; }
-        catch(err){if(err instanceof PublicError && err.status===404) continue;throw err;}
+        catch(err){if(err instanceof PublicError && (err.status===404 || err.status===409)) continue;throw err;}
         if(row.connection_id!==conn.id || row.client_id!==id) continue;
         const props=JSON.parse(row.raw_snapshot_json).properties ?? {};
         const flags:string[]=JSON.parse(row.intake_flags_json);
@@ -40,9 +40,12 @@ export async function hubSpotPlatformSummary(db:HubSpotDatabase,actor:Actor,clie
           actions.push("diff");
           if(actor.role==="project" && canResolveTicketDiff(row.sync_state,JSON.parse(row.conflict_snapshot_json),flags)) actions.push("resolve");
         }
-        if(actor.role==="project" && canBind && row.head_sequence_no!=null){
-          const [jobs]=await c.execute<RowDataPacket[]>(sql.J10,[row.id]);
-          if(jobs.length) actions.push("reconcile");
+        if(actor.role==="project" && canBind){
+          if(flags.includes("verify_completion_receipt")) actions.push("reconcile");
+          else if(row.head_sequence_no!=null){
+            const [jobs]=await c.execute<RowDataPacket[]>(sql.J14,[row.id]);
+            if(jobs.length) actions.push("reconcile");
+          }
         }
         links.push({id:row.id,ticketId:row.external_object_id,requestId:row.request_id,projectId:row.project_id,
           bindingMode:row.binding_mode,clientId:row.client_id,

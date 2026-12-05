@@ -69,10 +69,13 @@ async function exercise(db, c, state) {
   await run('J08',now+1,'ticket',seq,'new',now);
   await run('J09','link');
   assert.equal((await run('J10','link'))[0].sequence_no,seq);
+  assert.equal((await run('J14','link'))[0].sequence_no,seq);
   assert.equal((await run('J03','conn',now,now)).length,0);
   assert.equal((await run('J11','applied','ticket','HISTORY_MATCH',seq,'link',now+1,'RECONCILE_DISPATCH')).affectedRows,1);
   assert.equal((await run('J12','link',seq))[0].sequence_no,tail);
-  await run('L11',tail,'outbox_pending','link',seq);
+  await run('L11',tail,'pending_review','link',seq);
+  assert.equal((await run('J03','conn',now,now)).length,0);
+  await run('L11',tail,'outbox_pending','link',tail);
   await run('J04','tail-lease',until,tail,now,now);
   assert.equal((await run('J05','blocked','SCOPE',null,now,tail,'tail-lease',now)).affectedRows,1);
   assert.equal((await run('J03','conn',now,now)).length,0);

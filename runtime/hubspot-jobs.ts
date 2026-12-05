@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { hubspotSql as sql } from "../db/hubspot-sql.ts";
 import { readHubSpotDeliveryProof } from "../db/hubspot-delivery.ts";
-import { canCloseHubSpotStage, hashHubSpotProperties, hubspotLanguageForCode, hubspotPropertyNames } from "../lib/hubspot-contract.ts";
-import { advanceHubSpotHead,completionProperties,dateInstant,hsAudit,hsConnection,hsNow,hsRows,hsWrite,lockTicketAliases,one,operationAllowed,ownedConnection,persistTicketAliases,requestSnapshot,safeTicket,ticketIds,updateHubSpotLink,validHubSpotId,type HubSpotCompletion,type HubSpotConfig,type HubSpotDatabase,type HubSpotTicket } from "../db/hubspot-integration.ts";
+import { canCloseHubSpotStage, hashHubSpotProperties, hubspotLanguageForCode, hubspotPropertyNames, hubspotStageName } from "../lib/hubspot-contract.ts";
+import { advanceHubSpotHead,calendarDay,changedInputs,completionProperties,dateInstant,hsAudit,hsConnection,hsNow,hsRows,hsWrite,lockTicketAliases,one,operationAllowed,ownedConnection,persistTicketAliases,requestSnapshot,resumeQueuedJobsAfterReview,safeTicket,ticketIds,updateHubSpotLink,validHubSpotId,type HubSpotCompletion,type HubSpotConfig,type HubSpotDatabase,type HubSpotTicket } from "../db/hubspot-integration.ts";
 
 export interface HubSpotTransport {
   page(input:{windowStart:number;upper:number;after:string|null},signal:AbortSignal):Promise<{ids:string[];after:string|null}>;
@@ -233,20 +233,55 @@ export async function reconcileLink(options:HubSpotWorkerOptions,linkId:string,a
     if(!link || link.connection_id!==conn.id) throw Object.assign(Error("HubSpot link unavailable"),{status:404});
     await authorize(c,link);
     const jobs=await hsRows(c,sql.J10,link.id);
-    return {link,job:jobs.find(j=>String(j.sequence_no)===String(link.head_sequence_no))};
+    const job=jobs.find(j=>String(j.sequence_no)===String(link.head_sequence_no));
+    const flags:string[]=JSON.parse(link.intake_flags_json);
+    const verifyReceipt=!job && flags.includes("verify_completion_receipt") && link.sync_state==="pending_review" && Boolean(link.project_id) && Boolean(link.external_object_id);
+    return {link,job,verifyReceipt};
   });
-  if(!work.job) return {reconciled:0};
-  const {link,job}=work,payload=JSON.parse(job.payload_json);
+  if(!work.job && !work.verifyReceipt) return {reconciled:0};
+  const {link,job,verifyReceipt}=work;
+  if(verifyReceipt) {
+    const observed=await transport.read(link.external_object_id,deadline());
+    if(hubspotStageName(observed.properties.hs_pipeline_stage??"")!=="Completed") return {reconciled:0};
+    const rawAcceptanceDate=observed.properties.acceptance_date;
+    const acceptanceDate=rawAcceptanceDate ? calendarDay(rawAcceptanceDate,config.timeZone) : undefined;
+    if(rawAcceptanceDate && !acceptanceDate) return {reconciled:0};
+    return db.transaction(async c=>{
+      const conn=await hsConnection(c,config),[l]=await hsRows(c,sql.L02,linkId);
+      if(!l || l.connection_id!==conn.id || l.revision!==link.revision) throw Object.assign(Error("HubSpot link changed"),{status:409});
+      await authorize(c,l);
+      const currentFlags:string[]=JSON.parse(l.intake_flags_json);
+      if(l.sync_state!=="pending_review" || !l.project_id || !currentFlags.includes("verify_completion_receipt")) return {reconciled:0};
+      if(!(await assertRemoteIdentity(c,conn,l,observed,config,false))) return {reconciled:0};
+      const proof=await readHubSpotDeliveryProof(c,l.project_id,l.language_project_id,acceptanceDate ?? undefined);
+      if(!proof || !completedMatches(observed,proof)) return {reconciled:0};
+      await recordEcho(c,l,observed);
+      const [fresh]=await hsRows(c,sql.L02,l.id);
+      const cleared=currentFlags.filter(f=>f!=="verify_completion_receipt");
+      const dispute=fresh.conflict_snapshot_json ? JSON.parse(fresh.conflict_snapshot_json):null;
+      const keepReview=cleared.some(f=>f===f.toUpperCase() || ["merged_collision","external_hold","external_rework","unknown_stage","ownership_changed","remote_ticket_missing","missing_company","missing_owner","missing_due_date","missing_language","unmapped_language","missing_quantity","invalid_quantity"].includes(f)) ||
+        Boolean(dispute?.writeResult) || Boolean(dispute?.writeOnly) || Boolean(dispute?.changeRequest) || Boolean(dispute?.base && changedInputs(dispute.base,observed).length>0);
+      await updateHubSpotLink(c,fresh,{
+        sync_state:keepReview?"pending_review":(fresh.head_sequence_no==null?"synced":"outbox_pending"),
+        intake_flags_json:JSON.stringify(cleared),
+        conflict_snapshot_json:keepReview?JSON.stringify({...dispute,base:dispute?.base??safeTicket(observed),remote:safeTicket(observed)}):null
+      });
+      if(!keepReview && fresh.head_sequence_no!=null) await resumeQueuedJobsAfterReview(c,fresh.id,Number(fresh.revision)+1,observed);
+      await hsAudit(c,"hubspot.receipt_verified",l.id,JSON.stringify({ticketId:observed.id,actualCompletionDate:proof.actualCompletionDate}),new Date(await hsNow(c)).toISOString());
+      return {reconciled:1};
+    });
+  }
+  const payload=JSON.parse(job!.payload_json);
   let observed:HubSpotTicket|undefined,remoteId:string|null=null;
-  if(job.operation==="patch") {
+  if(job!.operation==="patch") {
     observed=await transport.read(link.external_object_id,deadline());
-    if(!provesCompletion(payload.before,observed,payload.proof,config,Number(job.dispatched_ms))) return {reconciled:0};
+    if(!provesCompletion(payload.before,observed,payload.proof,config,Number(job!.dispatched_ms))) return {reconciled:0};
     remoteId=observed.id;
-  } else if(job.operation==="create" && transport.findByRequestId) {
+  } else if(job!.operation==="create" && transport.findByRequestId) {
     const matches=await transport.findByRequestId(payload.requestId,deadline());
     if(matches.length!==1 || matches[0].properties.aigc_request_id!==payload.requestId) return {reconciled:0};
     observed=matches[0];remoteId=observed.id;
-  } else if(job.operation==="note" && transport.findNoteReceipt) {
+  } else if(job!.operation==="note" && transport.findNoteReceipt) {
     const matches=await transport.findNoteReceipt(link.external_object_id,payload.receiptId,deadline());
     if(matches.length!==1) return {reconciled:0};
     remoteId=matches[0];
@@ -256,8 +291,8 @@ export async function reconcileLink(options:HubSpotWorkerOptions,linkId:string,a
     const conn=await hsConnection(c,config),[l]=await hsRows(c,sql.L02,linkId);
     if(!l || l.connection_id!==conn.id || l.revision!==link.revision) throw Object.assign(Error("HubSpot link changed"),{status:409});
     await authorize(c,l);
-    if(observed && !(await assertRemoteIdentity(c,conn,l,observed,config,job.operation==="create"))) return {reconciled:0};
-    const changed=await hsWrite(c,sql.J11,"applied",remoteId,"APPLIED_RECONCILED",job.sequence_no,l.id,job.dispatched_ms,job.result_code);
+    if(observed && !(await assertRemoteIdentity(c,conn,l,observed,config,job!.operation==="create"))) return {reconciled:0};
+    const changed=await hsWrite(c,sql.J11,"applied",remoteId,"APPLIED_RECONCILED",job!.sequence_no,l.id,job!.dispatched_ms,job!.result_code);
     if(!changed.affectedRows) return {reconciled:0};
     if(observed) await recordEcho(c,l,observed);
     const [fresh]=await hsRows(c,sql.L02,l.id);
@@ -265,10 +300,12 @@ export async function reconcileLink(options:HubSpotWorkerOptions,linkId:string,a
     const cleared=flags.filter(f=>!["REMOTE_OUTCOME_UNKNOWN","PATCH_READBACK"].includes(f));
     const dispute=fresh.conflict_snapshot_json ? JSON.parse(fresh.conflict_snapshot_json):null;
     const solelyThisWrite=!dispute || (dispute.writeOnly && ["REMOTE_OUTCOME_UNKNOWN","PATCH_READBACK"].includes(dispute.writeResult) && !dispute.changeRequest);
-    const canClear=(cleared.length!==flags.length || dispute?.writeOnly) && solelyThisWrite && !cleared.some(f=>["merged_collision","external_hold","external_rework","unknown_stage","ownership_changed"].includes(f));
+    const canClear=(cleared.length!==flags.length || dispute?.writeOnly) && solelyThisWrite && !cleared.some(f=>["merged_collision","external_hold","external_rework","unknown_stage","ownership_changed","verify_completion_receipt","remote_ticket_missing"].includes(f));
     if(cleared.length!==flags.length || canClear) await updateHubSpotLink(c,fresh,{intake_flags_json:JSON.stringify(cleared),conflict_snapshot_json:canClear?null:fresh.conflict_snapshot_json});
     await advanceHubSpotHead(c,l,canClear?"synced":l.sync_state);
-    await hsAudit(c,"hubspot.reconciled",String(job.sequence_no),JSON.stringify({operation:job.operation,dispatchedMs:job.dispatched_ms,result:"applied"}),new Date(await hsNow(c)).toISOString());
+    const [latest]=await hsRows(c,sql.L02,l.id);
+    if(canClear && latest && latest.head_sequence_no!=null) await resumeQueuedJobsAfterReview(c,latest.id,Number(latest.revision),observed);
+    await hsAudit(c,"hubspot.reconciled",String(job!.sequence_no),JSON.stringify({operation:job!.operation,dispatchedMs:job!.dispatched_ms,result:"applied"}),new Date(await hsNow(c)).toISOString());
     return {reconciled:1};
   });
 }

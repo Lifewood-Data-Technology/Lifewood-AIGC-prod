@@ -4,9 +4,9 @@ import type {PoolConnection,RowDataPacket} from "mysql2/promise";
 import {hubspotSql as sql} from "../db/hubspot-sql.ts";
 import {applyHubSpotLifecycle} from "../db/hubspot-integration.ts";
 import {calendarDay,completionProperties,carryHubSpotDocuments,ingestHubSpotTicket,intakeFields,operationAllowed,safeTicket,type HubSpotConfig,type HubSpotHistoryEntry,type HubSpotTicket} from "../db/hubspot-integration.ts";
-import {dispatchHubSpotHead,HubSpotRejectedWrite,provesCompletion,type HubSpotWorkerOptions} from "../runtime/hubspot-jobs.ts";
+import {dispatchHubSpotHead,HubSpotRejectedWrite,provesCompletion,reconcileLink,type HubSpotWorkerOptions} from "../runtime/hubspot-jobs.ts";
 import {parseHubSpotCursor,startHubSpotSync,requestHubSpotSync} from "../runtime/hubspot-sync.ts";
-import {hubspotStageIds} from "../lib/hubspot-contract.ts";
+import {hashHubSpotProperties,hubspotStageIds} from "../lib/hubspot-contract.ts";
 
 const config:HubSpotConfig={portalId:"700",pipelineId:"31",timeZone:"Asia/Singapore",companyClients:{"22":"client"},ownerEmails:{"91":"sales"},integrationSourceId:"source"};
 const modified="2026-01-01T00:00:00.000Z",now=Date.parse(modified)+3600000;
@@ -285,5 +285,149 @@ test("native create binds a verified primary company, owner, and optional single
     else if(scenario==="foreignCreated"){assert.equal(creates,1);assert.equal(job.state,"uncertain");assert.equal(link.external_object_id,null)}
     else {assert.equal(marker,false);assert.equal(creates,0);assert.equal(link.external_object_id,null)}
   }
+});
+
+test("reconcileLink clears manual Completed verify_completion_receipt only when local delivery proof matches",async()=>{
+  const completed=ticket();
+  completed.properties.hs_pipeline_stage=hubspotStageIds.Completed;
+  completed.properties.actual_completion_date="2026-01-01T00:00:00.000Z";
+  completed.properties.acceptance_status="Accepted";
+  completed.properties.hs_lastmodifieddate="2026-01-01T01:00:00.000Z";
+  for(const scenario of ["noProof","matched","withOtherDiff","withWriteError"] as const){
+    const flags=scenario==="withWriteError"?["verify_completion_receipt","HTTP_403"]:["verify_completion_receipt"];
+    const baseSnapshot=scenario==="withOtherDiff"?{...ticket(),properties:{...ticket().properties,target_completion_date:"2025-12-30T00:00:00.000Z"}}:completed;
+    const conflictSnapshot=scenario==="withWriteError"?{base:completed,remote:completed,writeResult:"HTTP_403",writeOnly:true}:{base:baseSnapshot,remote:completed};
+    const link:Record<string,unknown>={id:"link-verify",connection_id:"conn",external_object_id:completed.id,client_id:"client",
+      project_id:"proj-1",language_project_id:"lang-1",request_id:null,binding_mode:"manual_bind",sync_state:"pending_review",
+      head_sequence_no:null,revision:1,intake_flags_json:JSON.stringify(flags),
+      conflict_snapshot_json:JSON.stringify(conflictSnapshot),
+      raw_snapshot_json:JSON.stringify(completed),hs_merged_object_ids:"[]"};
+    const native={async execute(stmt:string,args:unknown[]){
+      if(stmt===sql.C01)return [[{id:"conn",portal_id:"700",pipeline_id:"31",mode:"controlled_bidirectional",outbound_milestones:1}]];
+      if(stmt===sql.K01)return [[{now_ms:now}]];
+      if(stmt===sql.L02)return [[{...link}]];
+      if(stmt===sql.J10)return [[]];
+      if(stmt===sql.B06)return [[{id:"client"}]];
+      if(stmt===sql.B07)return [[{id:"proj-1",client_id:"client"}]];
+      if(stmt===sql.B08)return [[{id:"lang-1",project_id:"proj-1"}]];
+      if(stmt.includes("FROM projects p JOIN clients cl"))return [scenario==="noProof"?[]:[{id:"lang-1",status:"已交付",locked:0,signed_at:"2026-01-01T00:00:00.000Z"}]];
+      if(stmt===sql.L01)return [[{link_id:"link-verify",alias_kind:"primary"}]];
+      if(stmt===sql.A03)return [[{external_object_id:completed.id,alias_kind:"primary"}]];
+      if(stmt===sql.L06){Object.assign(link,{sync_state:args[6],conflict_snapshot_json:args[9],intake_flags_json:args[10],last_outbound_hash:args[12],revision:Number(link.revision)+1});return [{affectedRows:1}]}
+      if(stmt.startsWith("SELECT"))return [[]];
+      return [{affectedRows:1}];
+    }} as unknown as PoolConnection;
+    const db={transaction:<T>(fn:(c:PoolConnection)=>Promise<T>)=>fn(native)};
+    const transport:HubSpotWorkerOptions["transport"]={async page(){throw Error("unused")},async complete(){throw Error("unused")},async read(){return completed}};
+    const res=await reconcileLink({db,config,transport},"link-verify",async()=>{});
+    if(scenario==="noProof"){
+      assert.deepEqual(res,{reconciled:0});
+      assert.equal(link.sync_state,"pending_review");
+      assert.deepEqual(JSON.parse(String(link.intake_flags_json)),["verify_completion_receipt"]);
+    } else if(scenario==="matched"){
+      assert.deepEqual(res,{reconciled:1});
+      assert.equal(link.sync_state,"synced");
+      assert.deepEqual(JSON.parse(String(link.intake_flags_json)),[]);
+      assert.equal(link.conflict_snapshot_json,null);
+    } else {
+      assert.deepEqual(res,{reconciled:1});
+      assert.equal(link.sync_state,"pending_review");
+      assert.deepEqual(JSON.parse(String(link.intake_flags_json)),scenario==="withWriteError"?["HTTP_403"]:[]);
+      assert.notEqual(link.conflict_snapshot_json,null);
+    }
+  }
+});
+
+test("J03 skips pending_review links and bound 404 quarantines only the missing link without starving other outboxes",async()=>{
+  assert.match(sql.J03,/sync_state NOT IN \([^)]*'pending_review'[^)]*\)/);
+  const conn={id:"conn",portal_id:"700",pipeline_id:"31",mode:"controlled_bidirectional",outbound_milestones:1,
+    cursor_json:JSON.stringify({watermark:0,windowStart:0,upper:now,after:null,boundAfter:"",phase:"bound"}),
+    lease_owner:null as string|null,lease_until_ms:null as number|null};
+  const missingT=ticket();missingT.id="40401";
+  const goodT=ticket();goodT.id="20002";goodT.properties.hs_pipeline_stage=hubspotStageIds["In Progress"];
+  goodT.properties.target_completion_date="2026-12-30T00:00:00.000Z";goodT.properties.planned_video_quantity="2";
+  const linkMissing:Record<string,unknown>={id:"link-a",connection_id:"conn",external_object_id:"40401",client_id:"client",request_id:null,project_id:"p1",language_project_id:null,
+    sync_state:"synced",head_sequence_no:null,revision:1,intake_flags_json:"[]",conflict_snapshot_json:null,raw_snapshot_json:JSON.stringify(missingT),hs_merged_object_ids:"[]"};
+  const linkGood:Record<string,unknown>={id:"link-b",connection_id:"conn",external_object_id:"20002",client_id:"client",request_id:null,project_id:"p2",language_project_id:null,
+    sync_state:"outbox_pending",head_sequence_no:10,revision:1,intake_flags_json:JSON.stringify(["default_region_assumed"]),conflict_snapshot_json:null,
+    external_due_date:goodT.properties.target_completion_date,inbound_sync_hash:Buffer.from(await hashHubSpotProperties(goodT.properties),"hex"),
+    remote_modified_ms:Date.parse(modified),base_request_revision:null,base_plan_version:null,
+    raw_snapshot_json:JSON.stringify(safeTicket(goodT)),hs_merged_object_ids:"[]"};
+  const jobB:Record<string,unknown>={sequence_no:10,link_id:"link-b",idempotency_key:"note:11111111-1111-4111-8111-111111111111",operation:"note",
+    expected_revision:1,payload_json:JSON.stringify({receiptId:"11111111-1111-4111-8111-111111111111",before:goodT}),state:"pending",dispatched_ms:null,lease_owner:null,lease_until_ms:null,attempts:0};
+  let notesSent=0,onRelease=()=>{};
+  const native={async execute(stmt:string,args:unknown[]){
+    if(stmt===sql.C01)return [[{...conn}]];
+    if(stmt===sql.K01)return [[{now_ms:now}]];
+    if(stmt===sql.C04){conn.lease_owner=String(args[0]);conn.lease_until_ms=Number(args[1])}
+    if(stmt===sql.C06)conn.cursor_json=String(args[0]);
+    if(stmt===sql.C07){conn.lease_owner=null;conn.lease_until_ms=null;onRelease()}
+    if(stmt===sql.L03)return [[{...linkMissing},{...linkGood}]];
+    if(stmt===sql.L02){const row=args[0]==="link-a"?linkMissing:linkGood;return [[{...row}]]}
+    if(stmt===sql.L06){const row=args.at(-2)==="link-a"?linkMissing:linkGood;Object.assign(row,{sync_state:args[6],conflict_snapshot_json:args[9],intake_flags_json:args[10],revision:Number(row.revision)+1});return [{affectedRows:1}]}
+    if(stmt===sql.J03)return [jobB.state==="pending"?[{...jobB}]:[]];
+    if(stmt===sql.J02)return [[{...jobB}]];
+    if(stmt===sql.J04){Object.assign(jobB,{state:"running",lease_owner:args[0],lease_until_ms:args[1],attempts:1});return [{affectedRows:1}]}
+    if(stmt===sql.J08){jobB.dispatched_ms=args[0];return [{affectedRows:1}]}
+    if(stmt===sql.J05){jobB.state=args[0];return [{affectedRows:1}]}
+    if(stmt===sql.L11){linkGood.head_sequence_no=args[0];linkGood.sync_state=args[1];return [{affectedRows:1}]}
+    if(stmt===sql.B06)return [[{id:"client",owner_email:"sales"}]];
+    if(stmt===sql.B07)return [[{id:"p2",client_id:"client"}]];
+    if(stmt.startsWith("SELECT email FROM accounts"))return [[{email:"sales"}]];
+    if(stmt===sql.L01)return [[{link_id:args[2]==="40401"?"link-a":"link-b",alias_kind:"primary"}]];
+    if(stmt===sql.A03)return [[{external_object_id:args[0]==="link-a"?"40401":"20002",alias_kind:"primary"}]];
+    if(stmt.startsWith("SELECT"))return [[]];
+    return [{affectedRows:1}];
+  }} as unknown as PoolConnection;
+  const db={transaction:<T>(fn:(c:PoolConnection)=>Promise<T>)=>fn(native)};
+  const transport:HubSpotWorkerOptions["transport"]={
+    async page(){throw Error("unused")},async complete(){throw Error("unused")},
+    async read(id){if(id==="40401")throw Object.assign(Error("Missing"),{status:404});return goodT},
+    async note(){notesSent++;return {id:"9001"}}
+  };
+  const stop=startHubSpotSync({db,config:{...config,noteEnabled:true,workbenchOrigin:"https://app.example.test"},transport});
+  try{
+    const release=new Promise<void>(resolve=>{onRelease=resolve});
+    await requestHubSpotSync();await release;
+    assert.equal(linkMissing.sync_state,"pending_review");
+    assert.deepEqual(JSON.parse(String(linkMissing.intake_flags_json)),["remote_ticket_missing"]);
+    assert.equal(JSON.parse(conn.cursor_json).phase,"idle");
+    assert.equal(notesSent,1);
+    assert.equal(jobB.state,"applied");
+  }finally{await stop()}
+});
+
+test("search 404 skips missing hits without triggering saturated-millisecond error on fewer than 50 readable results",async()=>{
+  const conn={id:"conn",portal_id:"700",pipeline_id:"31",mode:"readonly_poll",
+    cursor_json:JSON.stringify({watermark:0,windowStart:0,upper:now,after:null,boundAfter:"",phase:"search"}),
+    lease_owner:null as string|null,lease_until_ms:null as number|null};
+  const pageIds=Array.from({length:50},(_,i)=>String(50000+i));
+  let onRelease=()=>{},pageCount=0;
+  const native={async execute(stmt:string,args:unknown[]){
+    if(stmt===sql.C01)return [[{...conn}]];
+    if(stmt===sql.K01)return [[{now_ms:now}]];
+    if(stmt===sql.C04){conn.lease_owner=String(args[0]);conn.lease_until_ms=Number(args[1])}
+    if(stmt===sql.C06)conn.cursor_json=String(args[0]);
+    if(stmt===sql.C07){conn.lease_owner=null;conn.lease_until_ms=null;onRelease()}
+    if(stmt===sql.J03)return [[]];
+    if(stmt.startsWith("SELECT"))return [[]];
+    return [{affectedRows:1}];
+  }} as unknown as PoolConnection;
+  const db={transaction:<T>(fn:(c:PoolConnection)=>Promise<T>)=>fn(native)};
+  const transport:HubSpotWorkerOptions["transport"]={
+    async page(){pageCount++;return {ids:pageIds,after:pageCount===1?"next":null}},
+    async complete(){throw Error("unused")},
+    async read(id){
+      if(id!=="50000")throw Object.assign(Error("Missing"),{status:404});
+      const t=ticket();t.id=id;t.properties.hs_pipeline_stage=hubspotStageIds.Draft;return t;
+    }
+  };
+  const stop=startHubSpotSync({db,config,transport});
+  try{
+    const release=new Promise<void>(resolve=>{onRelease=resolve});
+    await requestHubSpotSync();await release;
+    assert.equal(pageCount,2);
+    assert.equal(JSON.parse(conn.cursor_json).phase,"idle");
+  }finally{await stop()}
 });
 

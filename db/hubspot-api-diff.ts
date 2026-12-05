@@ -3,7 +3,7 @@ import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { env } from "../runtime/node-environment";
 import { getHubSpotConfig, readHubSpotTicket } from "../runtime/hubspot-sync";
 import { hashHubSpotProperties, hubspotPropertyNames } from "../lib/hubspot-contract";
-import { dateInstant, hsConnection, requestSnapshot, reviseFromHubSpot, ticketIds, updateHubSpotLink, type HubSpotConfig, type HubSpotDatabase, type HubSpotTicket } from "./hubspot-integration";
+import { dateInstant, hsConnection, hsRows, requestSnapshot, resumeQueuedJobsAfterReview, reviseFromHubSpot, safeTicket, ticketIds, updateHubSpotLink, type HubSpotConfig, type HubSpotDatabase, type HubSpotTicket } from "./hubspot-integration";
 import { hubspotSql as sql } from "./hubspot-sql";
 import { audit, canResolveTicketDiff, connectionFor, conflict, invalidField, priorReceipt, recheck, recordReceipt, visibleLink, type Actor } from "./hubspot-api-access";
 
@@ -68,10 +68,13 @@ export async function resolveTicket(actor:Actor,id:string,input:Record<string,un
       const [[clock]]=await c.execute<RowDataPacket[]>(sql.K01);
       ({revision,planVersion}=await reviseFromHubSpot(c,request,fresh,config,Number(clock.now_ms),base));
     }
-    const needsReview=Boolean(changeRequest || link.head_sequence_no!=null || flags.some(f=>["external_rework","external_hold","missing_company","missing_owner","missing_due_date","unmapped_language"].includes(f)));
+    const hasUncertain=link.head_sequence_no!=null && (await hsRows(c,sql.J10,link.id)).length>0;
+    const needsReview=Boolean(changeRequest || hasUncertain || data?.writeResult || data?.writeOnly ||
+      flags.some(f=>f===f.toUpperCase() || ["external_rework","external_hold","missing_company","missing_owner","missing_due_date","unmapped_language","missing_quantity","invalid_quantity","remote_ticket_missing","verify_completion_receipt"].includes(f)));
     const state=needsReview?"pending_review":"synced";
-    await updateHubSpotLink(c,link,{sync_state:state,conflict_snapshot_json:needsReview ? JSON.stringify({...data,...(changeRequest?{changeRequest}:{}),decisionReceipt:receiptId}):null,
+    await updateHubSpotLink(c,link,{sync_state:state,raw_snapshot_json:JSON.stringify(safeTicket(fresh)),conflict_snapshot_json:needsReview ? JSON.stringify({...data,...(changeRequest?{changeRequest}:{}),decisionReceipt:receiptId}):null,
       base_request_revision:request?revision:null,base_plan_version:request?planVersion:null});
+    if(!needsReview && link.head_sequence_no!=null) await resumeQueuedJobsAfterReview(c,link.id,view.linkRevision+1,fresh);
     const result={receiptId,decision,revision,planVersion,linkRevision:view.linkRevision+1,syncState:state,...(changeRequest?{changeRequestId:receiptId}:{})};
     const receipt={id,fingerprint,result};
     await recordReceipt(c,actor,"hubspot.diff.resolve",receiptId,receipt);

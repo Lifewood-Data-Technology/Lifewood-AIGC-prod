@@ -99,6 +99,19 @@ export async function updateHubSpotLink(c:PoolConnection,link:RowDataPacket,patc
   const n={...link,...patch};
   one(await hsWrite(c,sql.L06,n.external_object_id,n.hs_merged_object_ids,n.client_id,n.request_id,n.project_id,n.language_project_id,currentState(n.sync_state,link.head_sequence_no),n.external_due_date,n.raw_snapshot_json,n.conflict_snapshot_json,n.intake_flags_json,n.inbound_sync_hash,n.last_outbound_hash,n.remote_modified_ms,n.base_request_revision,n.base_plan_version,link.id,link.revision));
 }
+export async function resumeQueuedJobsAfterReview(c:PoolConnection,linkId:string,expectedRevision:number,reviewedTicket?:HubSpotTicket) {
+  const jobs=await hsRows(c,"SELECT sequence_no,operation,payload_json FROM hubspot_sync_jobs WHERE link_id=? AND dispatched_ms IS NULL AND state IN ('pending','retry') ORDER BY sequence_no FOR UPDATE",linkId);
+  const snapshot=reviewedTicket ? safeTicket(reviewedTicket) : undefined;
+  for(const job of jobs) {
+    let payloadJson=String(job.payload_json);
+    if(snapshot && job.operation!=="create") {
+      const payload=JSON.parse(payloadJson) as Record<string,unknown>;
+      payload.before=snapshot;
+      payloadJson=JSON.stringify(payload);
+    }
+    one(await hsWrite(c,"UPDATE hubspot_sync_jobs SET expected_revision=?,payload_json=? WHERE sequence_no=? AND link_id=? AND dispatched_ms IS NULL AND state IN ('pending','retry')",expectedRevision,payloadJson,job.sequence_no,linkId));
+  }
+}
 export async function lockTicketAliases(c:PoolConnection,connectionId:string,ids:string[]) {
   const owners=new Set<string>();
   let tombstone=false;
@@ -174,7 +187,7 @@ export async function verifiedIntake(c:PoolConnection,ticket:HubSpotTicket,confi
   return f;
 }
 const inputKeys=["subject","content","aigc_language","aigc_video_duration","aigc_video_style","planned_video_quantity","target_completion_date","aigc_start_date","hs_ticket_priority","hubspot_owner_id"] as const;
-function changedInputs(a:HubSpotTicket|undefined,b:HubSpotTicket) {
+export function changedInputs(a:HubSpotTicket|undefined,b:HubSpotTicket) {
   return inputKeys.filter(k=>!a || Object.hasOwn(a.properties,k)!==Object.hasOwn(b.properties,k) || a.properties[k]!==b.properties[k]);
 }
 export async function reviseFromHubSpot(c:PoolConnection,request:RowDataPacket,ticket:HubSpotTicket,config:HubSpotConfig,nowMs:number,priorTicket?:HubSpotTicket) {
@@ -309,7 +322,7 @@ export function completionProperties(proof:HubSpotCompletion) {
 export function operationAllowed(config:HubSpotConfig,conn:RowDataPacket,link:RowDataPacket,op:string) {
   if(conn.mode!=="controlled_bidirectional" || !["synced","outbox_pending"].includes(link.sync_state)) return false;
   const flags:string[]=JSON.parse(link.intake_flags_json);
-  if(["merged_collision","external_hold","external_rework","ownership_changed","unknown_stage"].some(f=>flags.includes(f))) return false;
+  if(["merged_collision","external_hold","external_rework","ownership_changed","unknown_stage","remote_ticket_missing"].some(f=>flags.includes(f))) return false;
   if(op==="create") return config.createEnabled===true && config.uniqueRequestPropertyVerified===true && link.binding_mode==="aigc_origin" && !link.external_object_id;
   const p=JSON.parse(link.raw_snapshot_json).properties;
   if(!p || p.service_type!=="video_generation" || p.hs_pipeline!==config.pipelineId || !link.external_object_id) return false;

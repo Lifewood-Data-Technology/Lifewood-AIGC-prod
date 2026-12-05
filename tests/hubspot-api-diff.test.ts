@@ -3,7 +3,9 @@ import test from "node:test";
 import { randomUUID } from "node:crypto";
 import type { PoolConnection } from "mysql2/promise";
 import { diffTicket, resolveTicket } from "../db/hubspot-api-diff";
+import { dispatchHubSpotHead, type HubSpotWorkerOptions } from "../runtime/hubspot-jobs";
 import type { Actor } from "../db/hubspot-api-access";
+import { hubspotStageIds } from "../lib/hubspot-contract";
 import type { HubSpotTicket } from "../db/hubspot-integration";
 import { hubspotSql as sql } from "../db/hubspot-sql";
 
@@ -20,12 +22,13 @@ function scenario(established=false) {
     sync_state:"pending_review",head_sequence_no:null,hs_merged_object_ids:"[]",remote_modified_ms:now,raw_snapshot_json:JSON.stringify(latest),
     conflict_snapshot_json:JSON.stringify({base,remote:latest}),revision:6,intake_flags_json:"[]"};
   const logs=new Map<string,string>(),calls:string[]=[];
-  const state={readCount:0,changed:false,documentWrites:0};
+  const state={readCount:0,changed:false,documentWrites:0,uncertain:false};
   const c={async execute(q:string,args:unknown[]=[]) {
     calls.push(q);
     if(q===sql.C01) return [[{id:link.connection_id,portal_id:"10",pipeline_id:"22",mode:"readonly_poll"}]];
     if(q===sql.K01) return [[{now_ms:now}]];
     if(q===sql.L02 || q===sql.L10) return [[link]];
+    if(q===sql.J10) return [state.uncertain?[{sequence_no:7}]:[]];
     if(q===sql.B01) return [[request]];
     if(q===sql.B06) return [[{id:"c",owner_email:request.sales_email}]];
     if(q===sql.B07) return [[{id:projectId,project_owner_email:actor.email,client_id:"c"}]];
@@ -74,4 +77,70 @@ test("an established project's remote decision records a frozen change request a
   assert.ok(receipt.changeRequestId);assert.equal(link.sync_state,"pending_review");assert.equal(request.revision,4);assert.ok(!calls.includes(sql.B03));
   const proposed=JSON.parse(link.conflict_snapshot_json).changeRequest;
   assert.equal(proposed.proposed.content,"Updated");assert.equal(proposed.local.title,"Local");
+});
+test("keep_local clears pending_review and allows dispatchHubSpotHead to dispatch the resumed queued job",async()=>{
+  const now=Date.now(),actor:Actor={email:"pm@example.test",role:"project",guards:[]};
+  const baseTicket:HubSpotTicket={id:"77",portalId:"10",archived:false,primaryCompanyId:"19",properties:{subject:"Remote title",content:"Original",
+    service_type:"video_generation",hs_pipeline:"22",hs_pipeline_stage:hubspotStageIds["In Progress"],hs_lastmodifieddate:new Date(now-5000).toISOString(),
+    aigc_language:"Japanese",target_completion_date:"2026-12-05",hubspot_owner_id:"55",hs_merged_object_ids:""}};
+  const latest:HubSpotTicket={...baseTicket,properties:{...baseTicket.properties,content:"Updated remotely",hs_lastmodifieddate:new Date(now).toISOString()}};
+  const receiptId=randomUUID();
+  for(const uncertain of [false,true]){
+    const conn={id:"connection",portal_id:"10",pipeline_id:"22",mode:"controlled_bidirectional",outbound_milestones:1,lease_owner:"worker",lease_until_ms:now+60000};
+    const request={id:"r",pm_email:actor.email,sales_email:"sales@example.test",client_id:"c",project_id:null,revision:4,plan_version:2,
+      status:"submitted",planning_json:"{}",recycle_revision:0,title:"Local",requirements:"Local body",due_date:"2026-12-04",language_codes:'["ja-JP"]',videos_json:"[]"};
+    const link:Record<string,unknown>={id:"link",connection_id:"connection",client_id:"c",project_id:null,language_project_id:null,request_id:"r",external_object_id:"77",
+      sync_state:"pending_review",head_sequence_no:7,hs_merged_object_ids:"[]",remote_modified_ms:now,raw_snapshot_json:JSON.stringify(latest),
+      conflict_snapshot_json:JSON.stringify({base:baseTicket,remote:latest}),revision:6,intake_flags_json:"[]"};
+    const job:Record<string,unknown>={sequence_no:7,link_id:"link",idempotency_key:"note:"+receiptId,operation:"note",expected_revision:6,
+      payload_json:JSON.stringify({receiptId,before:baseTicket}),state:"pending",dispatched_ms:null,lease_owner:null,lease_until_ms:null,attempts:0,result_code:null};
+    let notesSent=0;
+    const c={async execute(q:string,args:unknown[]=[]){
+      if(q===sql.C01)return [[conn]];
+      if(q===sql.K01)return [[{now_ms:now}]];
+      if(q===sql.L02 || q===sql.L10)return [[{...link}]];
+      if(q===sql.L01)return [[{link_id:"link",alias_kind:"primary"}]];
+      if(q===sql.A03)return [[{external_object_id:"77",alias_kind:"primary"}]];
+      if(q===sql.B01)return [[request]];
+      if(q===sql.B06)return [[{id:"c",owner_email:request.sales_email}]];
+      if(q===sql.J10)return [uncertain?[{...job,state:"uncertain"}]:[]];
+      if(q.startsWith("SELECT sequence_no,operation,payload_json FROM hubspot_sync_jobs"))return [[{...job}]];
+      if(q.startsWith("UPDATE hubspot_sync_jobs SET expected_revision=?")){
+        job.expected_revision=args[0];job.payload_json=args[1];return [{affectedRows:1}];
+      }
+      if(q===sql.L06){
+        link.sync_state=String(args[6]);link.raw_snapshot_json=String(args[8]);link.conflict_snapshot_json=args[9] as string|null;link.revision=Number(link.revision)+1;
+        return [{affectedRows:1}];
+      }
+      if(q===sql.J03)return [link.sync_state!=="pending_review" && job.state==="pending"?[{...job}]:[]];
+      if(q===sql.J02)return [[{...job}]];
+      if(q===sql.J04){Object.assign(job,{state:"running",lease_owner:args[0],lease_until_ms:args[1],attempts:1});return [{affectedRows:1}];}
+      if(q===sql.J08){job.dispatched_ms=args[0];return [{affectedRows:1}];}
+      if(q===sql.J05){job.state=args[0];job.result_code=args[1];return [{affectedRows:1}];}
+      if(q===sql.J12)return [[]];
+      if(q===sql.L11){link.head_sequence_no=args[0];link.sync_state=args[1];return [{affectedRows:1}];}
+      if(q===sql.R02)return [[]];
+      if(q.startsWith("SELECT") || q.startsWith("INSERT") || q===sql.R01)return q.startsWith("SELECT")?[[]]:[{affectedRows:1}];
+      throw Error("Unexpected SQL: "+q);
+    }} as unknown as PoolConnection;
+    const db={transaction:<T>(fn:(conn:PoolConnection)=>Promise<T>)=>fn(c)};
+    const config={portalId:"10",pipelineId:"22",timeZone:"UTC",companyClients:{"19":"c"},ownerEmails:{"55":request.sales_email},noteEnabled:true,workbenchOrigin:"https://app.example.test"};
+    const transport:HubSpotWorkerOptions["transport"]={async page(){throw Error("unused")},async complete(){throw Error("unused")},
+      async read(){return latest},async note(){notesSent++;return {id:"9009"}}};
+    const view=await diffTicket(actor,"link",{db,config,read:async()=>latest});
+    await resolveTicket(actor,"link",{...view,decision:"keep_local",receiptId:randomUUID()},{db,config,read:async()=>latest});
+    if(uncertain){
+      assert.equal(link.sync_state,"pending_review");
+      assert.equal(await dispatchHubSpotHead({db,config,transport},"worker"),false);
+      assert.equal(notesSent,0);
+    } else {
+      assert.equal(link.sync_state,"outbox_pending");
+      assert.equal(link.revision,7);
+      assert.equal(job.expected_revision,7);
+      assert.equal(await dispatchHubSpotHead({db,config,transport},"worker"),true);
+      assert.equal(notesSent,1);
+      assert.equal(job.state,"applied");
+      assert.equal(link.sync_state,"synced");
+    }
+  }
 });
