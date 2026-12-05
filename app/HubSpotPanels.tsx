@@ -55,6 +55,8 @@ const FLAGS: Record<string, [string, string]> = {
   ownership_changed: ["归属已变更", "Ownership changed"],
   unknown_stage: ["未知阶段", "Unknown stage"],
   remote_ticket_missing: ["HubSpot 工单不存在或无权访问", "HubSpot ticket missing or inaccessible"],
+  verify_completion_receipt: ["需核对外部结单回执", "Verify completion receipt"],
+  historical_completion: ["历史已完成工单", "Historical completed ticket"],
   partial_acceptance: ["部分验收", "Partially accepted"],
 };
 const SERVICES: Record<string, [string, string]> = {
@@ -104,6 +106,8 @@ export function hubspotPolicyText(summary: HubSpotPlatformSummary, locale: HubSp
 }
 export const hubspotActive = (summary: HubSpotPlatformSummary | null | undefined): summary is HubSpotPlatformSummary =>
   Boolean(summary && summary.mode !== "off");
+export const hubspotRequestsNavEnabled = (access: string, summary: HubSpotPlatformSummary | null | undefined) =>
+  hubspotActive(summary) && (access === "project" || access === "client");
 export const hubspotLinkForRequest = (summary: HubSpotPlatformSummary | null | undefined, requestId: unknown) =>
   hubspotActive(summary) ? summary.links.find(link => link.requestId != null && link.requestId === s(requestId)) ?? null : null;
 
@@ -818,7 +822,7 @@ export function HubSpotBindDialog({ summary, project, languages, locale, localiz
   const target = scope === "project" ? pick(locale, "整项目占位", "Whole-project placeholder") : [s(chosenTask?.video_name), s(chosenTask?.language)].filter(Boolean).join(" · ");
   return <Dialog locale={locale} size="mid" busy={Boolean(busy)} onClose={onClose} title={pick(locale, "补绑历史 HubSpot 工单", "Link historical HubSpot ticket")}
     sub={<>{pick(locale, "本地项目", "Local project")} <strong>{s(project.name)}</strong>{s(project.client_name) ? ` · ${s(project.client_name)}` : ""}</>}
-    footer={<><small className="hs-foot-note">{pick(locale, "需 projects.manage 与专项补绑授权", "Requires projects.manage and linking access")}{lookup ? ` · ${modeNote}` : ""}</small>
+    footer={<><small className="hs-foot-note">{pick(locale, "需要项目管理与专项补绑授权", "Requires project management and linking access")}{lookup ? ` · ${modeNote}` : ""}</small>
       <button type="button" className="secondary-button" disabled={Boolean(busy)} onClick={onClose}>{pick(locale, "取消", "Cancel")}</button>
       <button type="button" className="primary-button" aria-busy={busy === "confirm" || undefined} disabled={!lookup || !ack || expired || Boolean(busy)} onClick={() => void confirm()}>
         {busy === "confirm" ? pick(locale, "正在绑定…", "Linking…") : pick(locale, "确认绑定", "Confirm link")}</button></>}>

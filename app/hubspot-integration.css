@@ -35,8 +35,9 @@
 .hs-stage.muted { color: var(--muted); }
 .hs-stage-en { font-weight: 500; color: var(--muted); }
 .hs-stage.warn .hs-stage-en { color: inherit; }
-.hs-chips, .hs-link-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.hs-chips, .hs-link-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; max-width: 100%; }
 .hs-link-actions { margin-top: 4px; }
+td > .hs-link-actions { display: flex; margin-top: 6px; }
 .hs-code { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 5px; background: var(--surface-2); color: var(--muted); font-size: 12px; font-weight: 600; }
 td .hs-link-actions .row-action, .hs-link-actions .row-action { min-height: 30px; padding: 3px 10px; font-size: 13px; }
 

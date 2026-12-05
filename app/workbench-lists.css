@@ -1,5 +1,5 @@
 /* Opted-in record lists only; forms and specialised workspaces keep their layouts. */
-.app-shell .unified-list-layout{min-width:0;display:grid;gap:16px}
+.app-shell .unified-list-layout{min-width:0;display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
 .app-shell .unified-list-layout>.list-status-tabs{display:flex;flex-wrap:wrap;align-items:center;gap:8px 22px;margin:0;padding:0;border:0;border-bottom:1px solid var(--line);border-radius:0;background:transparent;box-shadow:none}
 .app-shell .unified-list-layout>.list-status-tabs button{display:inline-flex;align-items:center;gap:8px;min-height:44px;padding:8px 2px;border:0;border-bottom:2px solid transparent;border-radius:0;background:transparent;color:var(--muted);font-size:14px;white-space:nowrap;box-shadow:none}
 .app-shell .unified-list-layout>.list-status-tabs button.active{border-bottom-color:var(--accent);background:transparent;color:var(--accent)}

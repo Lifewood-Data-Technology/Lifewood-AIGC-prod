@@ -101,6 +101,18 @@ const eventNames: Record<string, [string, string]> = {
   version_uploaded: ["新版本已上传", "Version uploaded"], uploaded: ["已上传", "Uploaded"],
   password_reset: ["密码已重置", "Password reset"], password_changed: ["密码已修改", "Password changed"],
   permissions_updated: ["权限已更新", "Permissions updated"], published: ["已发布", "Published"],
+  "hubspot.request_submitted": ["HubSpot 同步立项", "HubSpot intake request"],
+  "hubspot.request_revised": ["HubSpot 更新立项内容", "HubSpot intake updated"],
+  "hubspot.request.revise_submitted": ["修订 HubSpot 立项需求", "HubSpot request revised"],
+  "hubspot.bind.lookup": ["HubSpot 补绑查询", "HubSpot link lookup"],
+  "hubspot.bind.confirm": ["HubSpot 补绑确认", "HubSpot link confirmed"],
+  "hubspot.diff.resolve": ["HubSpot 差异裁决", "HubSpot diff resolved"],
+  "hubspot.connection.changed": ["HubSpot 集成模式变更", "HubSpot mode updated"],
+  "hubspot.nonapplication.certified": ["HubSpot 在途写回已核定未应用", "HubSpot non-application certified"],
+  "hubspot.write_rejected": ["HubSpot 写回被拒绝", "HubSpot write rejected"],
+  "hubspot.receipt_verified": ["HubSpot 结单回执已核对", "HubSpot completion receipt verified"],
+  "hubspot.reconciled": ["HubSpot 在途写入已对账", "HubSpot write reconciled"],
+  "hubspot.remote_missing": ["HubSpot 工单缺失已标记", "HubSpot remote ticket missing"],
 };
 export function eventLabel(value: unknown, locale: BusinessLocale) {
   const key = str(value);

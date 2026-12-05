@@ -60,7 +60,7 @@ import ProductionWorkspace, { openProductionWorkspace } from "./ProductionWorksp
 import OperationDialog from "./OperationDialog";
 import ProjectFormDialog from "./ProjectFormDialog";
 import type { HubSpotPlatformSummary } from "../lib/hubspot-contract";
-import { HubSpotAcceptanceScope, HubSpotBriefNotice, HubSpotIntakePanel, HubSpotLinkActions, HubSpotProjectLinks, HubSpotReviseDialog, canReviseSubmitted, hubspotAcceptance, hubspotAcceptancePayload, hubspotActive, hubspotLinkForRequest, hubspotSanitizeText, useHubSpotDelivery, type HubSpotAcceptanceValue } from "./HubSpotPanels";
+import { HubSpotAcceptanceScope, HubSpotBriefNotice, HubSpotIntakePanel, HubSpotLinkActions, HubSpotProjectLinks, HubSpotReviseDialog, canReviseSubmitted, hubspotAcceptance, hubspotAcceptancePayload, hubspotActive, hubspotLinkForRequest, hubspotRequestsNavEnabled, hubspotSanitizeText, useHubSpotDelivery, type HubSpotAcceptanceValue } from "./HubSpotPanels";
 import { type ProgressTask } from "./UploadProgressDialog";
 import { uploadErrorForStaff } from "../lib/production-workspace-errors";
 import UploadFeedback from "./UploadFeedback";
@@ -1762,6 +1762,7 @@ function MultiDragFilePicker({
 const baseNav = [
   "dashboard",
   "customers",
+  "requests",
   "projects",
   "team",
   "standards",
@@ -22718,6 +22719,7 @@ function Workspace({
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [account.email, logout, refreshPlatform]);
+  const requestsNavAvailable = hubspotRequestsNavEnabled(account.access, platform?.hubspot);
   useEffect(() => {
     const handle = () => {
       const rawProjectId =
@@ -22744,8 +22746,8 @@ function Workspace({
         window.history.replaceState(window.history.state, "", `/?${params.toString()}`);
         if (resolved.retired) setToastMessage(locale === "zh" ? "岗位管理已下线，已返回工作台。" : "Position management has been retired. Returned to the workspace.");
       }
-      const requestedView = resolved.view === "requests" && account.access === "project" ? "projects" : resolved.view;
-      const safeView = allowedNav[account.access].includes(requestedView)
+      const requestedView = resolved.view === "requests" && account.access === "project" && !requestsNavAvailable ? "projects" : resolved.view;
+      const safeView = allowedNav[account.access].includes(requestedView) || (requestedView === "requests" && requestsNavAvailable)
         ? requestedView
         : "dashboard";
       setSelectedProjectId(projectId);
@@ -22773,10 +22775,10 @@ function Workspace({
     };
     window.addEventListener("popstate", back);
     return () => window.removeEventListener("popstate", back);
-  }, [account.access, account.email, locale]);
+  }, [account.access, account.email, locale, requestsNavAvailable]);
   const nav = useMemo(
-    () => baseNav.filter((id) => allowedNav[account.access].includes(id)),
-    [account.access],
+    () => baseNav.filter((id) => allowedNav[account.access].includes(id) || (id === "requests" && requestsNavAvailable)),
+    [account.access, requestsNavAvailable],
   );
   const navigate = (
     requestedId: string,
@@ -23048,6 +23050,7 @@ function Workspace({
     )
       return openProject(targetId);
     if (targetType === "request") {
+      if (nav.includes("requests")) return navigate("requests");
       if (account.access === "project") return navigate("projects");
       if (account.access === "client" && nav.includes("customers"))
         return navigate("customers");

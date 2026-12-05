@@ -612,4 +612,25 @@ describe("Gate 4 UI review fixes", () => {
     assert.equal(calls.some(call => call.url.endsWith("/uncertain") && call.method === "POST"), true);
     assertHygiene("verify-receipt-reconcile");
   });
+
+  it("exposes requests navigation only to PM and Sales when HubSpot is active", async () => {
+    for (const access of ["project", "client", "production", "quality", "system"]) {
+      assert.equal(P.hubspotRequestsNavEnabled(access, undefined), false);
+      assert.equal(P.hubspotRequestsNavEnabled(access, summary({ mode: "off" })), false);
+      const expected = access === "project" || access === "client";
+      assert.equal(P.hubspotRequestsNavEnabled(access, summary({ mode: "readonly_poll" })), expected);
+      assert.equal(P.hubspotRequestsNavEnabled(access, summary({ mode: "controlled_bidirectional" })), expected);
+    }
+    const source = (await import("node:fs")).readFileSync(new URL("../app/WorkbenchClient.tsx", import.meta.url), "utf8");
+    assert.match(source, /const requestsNavAvailable = hubspotRequestsNavEnabled\(account\.access, platform\?\.hubspot\)/);
+    assert.match(source, /"requests"/);
+  });
+
+  it("maps HubSpot flags and audit events without generic fallback labels", async () => {
+    const { eventLabel } = await import("../lib/business-locale.ts");
+    assert.equal(P.hubspotFlagLabel("verify_completion_receipt", "zh"), "需核对外部结单回执");
+    assert.equal(P.hubspotFlagLabel("historical_completion", "en"), "Historical completed ticket");
+    assert.equal(eventLabel("hubspot.request.revise_submitted", "zh"), "修订 HubSpot 立项需求");
+    assert.equal(eventLabel("hubspot.bind.confirm", "en"), "HubSpot link confirmed");
+  });
 });
