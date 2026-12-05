@@ -16,7 +16,7 @@ async function seedDiscussion(f) {
 
 test('0013 preserves legacy projections and adds eight separately verifiable review guards',async()=>{
   const migrations=await readMigrations(),change=migrations.find(m=>m.version==='0013');
-  assert.equal(currentSchemaVersion,'0013');
+  assert.ok(currentSchemaVersion >= '0013');
   for(const m of migrations.filter(m=>m.version<'0013')){
     const {tables}=schemaForVersion(m.version);
     for(const name of reviewTables)assert.equal(tables[name],undefined);

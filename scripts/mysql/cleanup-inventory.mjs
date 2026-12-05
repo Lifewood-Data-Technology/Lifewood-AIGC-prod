@@ -22,6 +22,16 @@ export async function reviewedMysqlInventoryWithConnection(c,location=validateEn
   if(history.some((row,index)=>row.sha256!==migrations[index].digest))throw Error('SCHEMA_SCOPE_CHANGED');
   const statements=migrations.flatMap(migration=>migration.statements);
   await verifyTriggers(c,statements);
+  // The legacy demo cleaner has no lifecycle/tombstone authority. Keep these six verified
+  // tables visible in the inventory and reject any integration history before scanning data.
+  const protectedTables = [
+    'hubspot_connections', 'hubspot_object_links', 'hubspot_object_aliases',
+    'hubspot_sync_jobs', 'hubspot_webhook_events', 'hubspot_deleted_tombstones',
+  ];
+  for (const table of protectedTables) {
+    const [present] = await c.query('SELECT 1 FROM '+table+' LIMIT 1');
+    if (present.length) throw Error('ACTIVE_WORK_REMAINS');
+  }
   const names=statements.map(s=>lex(s)).filter(ts=>ts.some(t=>word(t,'TRIGGER'))).map(ts=>identifier(ts[ts.findIndex(t=>word(t,'TRIGGER'))+1]));
   const [triggers]=await c.query('SELECT TRIGGER_NAME name,ACTION_STATEMENT `sql` FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() ORDER BY TRIGGER_NAME');
   if(triggers.length!==names.length||triggers.some(t=>!names.includes(t.name)))throw Error('SCHEMA_SCOPE_CHANGED');

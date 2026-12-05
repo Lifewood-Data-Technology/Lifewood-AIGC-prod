@@ -1,0 +1,263 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import type { PoolConnection } from "mysql2/promise";
+import type { PublicAccount } from "../db/backend";
+import { PublicError } from "../lib/security-controls";
+import { bindTicket } from "../db/hubspot-api-bind";
+import { hubSpotPlatformSummary } from "../db/hubspot-platform";
+import { actorFor, visibleLink, type Actor } from "../db/hubspot-api-access";
+import { hubspotSql as sql } from "../db/hubspot-sql";
+import type { HubSpotConfig, HubSpotTicket } from "../db/hubspot-integration";
+
+const actor:Actor={role:"project",email:"pm@example.test",guards:[{sql:"business_grant",values:[]},{sql:"binding_grant",values:[]}]};
+const config:HubSpotConfig={portalId:"1",pipelineId:"22",timeZone:"UTC",companyClients:{"10":"client"},ownerEmails:{}};
+const req=(ticketId:string,languageProjectId:string|null)=>({ticketId,languageProjectId,projectId:"p"});
+type Row=Record<string,string|number|null>;
+function fixture(mode="readonly_poll") {
+  const project={id:"p",project_owner_email:actor.email,client_id:"client",revision:1,sales_email:"sales@example.test"};
+  const client={id:"client",owner_email:"sales@example.test",revision:1};
+  const state={links:[] as Row[],aliases:[] as Row[],logs:[] as Row[],readCount:0,granted:true,locked:false,disabled:false,subject:"Title",tombstones:new Map<string,string>(),history:[] as string[],pending:false,failT03:"",merged:"99",stage:"4243065539",language:"",due:"",owner:""};
+  const access=async (query:string,args:unknown[]=[])=>{
+    if(query.startsWith("SELECT 1 AS ok WHERE")) return [state.granted?[{ok:1}]:[]];
+    if(query===sql.C01) return [[{id:"conn",portal_id:"1",pipeline_id:"22",revision:1,mode,lease_owner:null}]];
+    if(query.startsWith("SELECT c.id FROM clients c WHERE c.id=?"))return [args[0]===client.id && !state.disabled?[{id:client.id}]:[]];
+    if(query===sql.K01) return [[{now_ms:Date.now()}]];
+    if(query===sql.B07) return [args[0]===project.id?[project]:[]];
+    if(query.startsWith("SELECT email FROM accounts")) return [args[0]===project.sales_email?[{email:project.sales_email}]:[]];
+    if(query===sql.B06) return [args[0]===client.id && !state.disabled?[client]:[]];
+    if(query.startsWith("SELECT id,revision,video_id FROM language_projects")) return [["en","zh"].includes(String(args[0])) && args[1]==="p"?[{id:args[0],revision:1,video_id:"v"}]:[]];
+    if(query.startsWith("SELECT scope_id FROM business_deletion_locks")) return [state.locked?[{scope_id:"project:p"}]:[]];
+    if(query===sql.T01) {const value=state.tombstones.get(String(args[0]));return [value?[{deleted_at:value}]:[]];}
+    if(query===sql.T03) {
+      const [externalId,stamp]=args.map(String);
+      if(externalId===state.failT03 || state.tombstones.get(externalId)!==stamp) return [{affectedRows:0}];
+      state.tombstones.delete(externalId);return [{affectedRows:1}];
+    }
+    if(query===sql.J12) return [state.pending?[{sequence_no:1}]:[]];
+    if(query===sql.J07) {const n=state.history.length;state.history=[];return [{affectedRows:n}];}
+    if(query===sql.A04) {
+      const prior=state.aliases.length;state.aliases=state.aliases.filter(a=>a.link_id!==args[0]);
+      return [{affectedRows:prior-state.aliases.length}];
+    }
+    if(query===sql.L08) {
+      const prior=state.links.length;state.links=state.links.filter(l=>l.id!==args[0] || l.revision!==args[1]);
+      return [{affectedRows:prior-state.links.length}];
+    }
+    if(query===sql.L01) return [state.aliases.filter(a=>a.external_object_id===args[2])];
+    if(query===sql.L02) return [state.links.filter(l=>l.id===args[0])];
+    if(query===sql.L07) return [state.links.filter(l=>l.client_id===args[0])];
+    if(query===sql.J10) return [state.pending?[{sequence_no:1}]:[]];
+    if(query===sql.L04) return [state.links.filter(l=>l.project_id===args[0])];
+    if(query===sql.A03) return [state.aliases.filter(a=>a.link_id===args[0])];
+    if(query===sql.A01) {state.aliases.push({external_object_id:String(args[2]),link_id:String(args[3]),alias_kind:String(args[4])});return [{affectedRows:1}];}
+    if(query===sql.L05) {state.links.push({id:String(args[0]),connection_id:"conn",external_object_id:String(args[2]),client_id:String(args[3]),
+      project_id:String(args[5]),language_project_id:args[6] as string|null,sync_state:String(args[8]),revision:1});return [{affectedRows:1}];}
+    if(query===sql.L06) {const row=state.links.find(l=>l.id===args.at(-2));assert.ok(row);row.revision=Number(row.revision)+1;return [{affectedRows:1}];}
+    if(query.startsWith("SELECT details FROM audit_logs")) return [state.logs.filter(r=>r.action===args[0] && r.actor===args[1] && r.subject===args[2])];
+    if(query.startsWith("INSERT INTO audit_logs")) {state.logs.push({action:String(args[0]),actor:String(args[1]),subject:String(args[2]),details:String(args[3])});return [{affectedRows:1}];}
+    throw Error("Unexpected SQL in binding scope test");
+  };
+  const c={execute:access} as unknown as PoolConnection;
+  const service={config:{...config,ownerEmails:{"matched":"sales@example.test"}},key:"synthetic-only-key-of-at-least-32-bytes",db:{async transaction<T>(fn:(c:PoolConnection)=>Promise<T>) {
+    const original=structuredClone(state);
+    try {return await fn(c);} catch(err){Object.assign(state,original);throw err;}
+  }},async read(id:string):Promise<HubSpotTicket>{
+    state.readCount++;
+    return {id,portalId:"1",archived:false,primaryCompanyId:"10",properties:{subject:state.subject,hs_pipeline:"22",hs_pipeline_stage:state.stage,aigc_language:state.language,target_completion_date:state.due,hubspot_owner_id:state.owner,
+      service_type:"video_generation",hs_lastmodifieddate:"2026-12-05T01:00:00.000Z",hs_merged_object_ids:id==="77"?state.merged:null}};
+  }};
+  const lookup=async(body:ReturnType<typeof req>)=>(await bindTicket(actor,body,false,service)).confirmationTicket as string;
+  const confirm=(body:ReturnType<typeof req>,token:string)=>bindTicket(actor,{...body,confirmationTicket:token},true,service);
+  return {state,project,c,lookup,confirm,service};
+}
+test("platform summary advertises scoped reconciliation without exposing snapshots or jobs",async()=>{
+  const {state,service,project}=fixture();
+  state.pending=true;
+  state.links.push({id:"link",client_id:"client",project_id:"p",connection_id:"conn",language_project_id:null,
+    sync_state:"pending_review",head_sequence_no:1,conflict_snapshot_json:'{"changeRequest":"partial_acceptance"}',
+    raw_snapshot_json:'{"properties":{"hs_pipeline_stage":"4243065539","unlisted":"private"}}',intake_flags_json:"[]",revision:2});
+  const summary=()=>hubSpotPlatformSummary(service.db,actor,["client"],true);
+  const view=await summary();
+  assert.deepEqual(view.links[0].actions,["diff","reconcile"]);
+  assert.doesNotMatch(JSON.stringify(view),/private|raw_snapshot|sequence_no/);
+  assert.deepEqual((await hubSpotPlatformSummary(service.db,actor,["client"],false)).links[0].actions,["diff"]);
+  project.project_owner_email="other@example.test";
+  assert.deepEqual((await summary()).links,[]);
+});
+test("Ticket creation requires both runtime flags and controlled bidirectional mode",async()=>{
+  for(const mode of ["off","readonly_poll","controlled_bidirectional"]){
+    const {service}=fixture(mode);
+    for(const createEnabled of [false,true])for(const uniqueRequestPropertyVerified of [false,true]){
+      const view=await hubSpotPlatformSummary(service.db,actor,[],false,{createEnabled,uniqueRequestPropertyVerified});
+      assert.equal(view.createEnabled,mode==="controlled_bidirectional" && createEnabled && uniqueRequestPropertyVerified);
+    }
+    assert.equal((await hubSpotPlatformSummary(service.db,actor,[],false)).createEnabled,false);
+  }
+});
+test("PM staging summary exposes only approved Ticket fields even with an original description",async()=>{
+  const {state,service}=fixture();
+  const props={content:"Submitted brief",subject:"Ticket title",service_type:"video_generation",aigc_language:"Turkish",
+    aigc_video_duration:"30 seconds",aigc_video_style:"Animation",planned_video_quantity:"4",aigc_start_date:"2026-11-01",
+    target_completion_date:"2026-12-01",hold_reason:"Review",rework_reason:"Content Error;Other",rework_status:"Pending",
+    rework_notes:"Revise captions",acceptance_status:"Accepted",acceptance_date:"2026-12-05",actual_completion_date:"2026-12-04",
+    contact_email:"private@example.test",hubspot_owner_id:"private-owner",unlisted:"private-value"};
+  const row:Row={id:"link",external_object_id:"70",client_id:"client",project_id:null,language_project_id:null,request_id:null,
+    connection_id:"conn",binding_mode:"auto_intake",sync_state:"staging",intake_flags_json:'["unmapped_language"]',revision:2,
+    remote_modified_ms:"1796428800000",external_due_date:null,raw_snapshot_json:JSON.stringify({properties:props,contacts:["private-contact"]})};
+  state.links.push(row);
+  const view=()=>hubSpotPlatformSummary(service.db,actor,["client"],false);
+  assert.deepEqual((await view()).links,[{id:"link",ticketId:"70",clientId:"client",bindingMode:"auto_intake",requestId:null,
+    projectId:null,languageProjectId:null,stage:null,syncState:"staging",flags:["unmapped_language"],revision:2,actions:[],
+    description:{original:"Submitted brief",text:"Submitted brief",source:"original_content"},subject:"Ticket title",serviceType:"video_generation",
+    sourceLanguage:"Turkish",duration:"30 seconds",style:"Animation",plannedQuantity:4,startDate:"2026-11-01",externalDueDate:"2026-12-01",
+    holdReason:"Review",reworkReason:"Content Error;Other",reworkStatus:"Pending",reworkNotes:"Revise captions",acceptanceStatus:"Accepted",
+    acceptanceDate:"2026-12-05",actualCompletionDate:"2026-12-04",remoteModifiedMs:1796428800000}]);
+  row.external_due_date="2026-11-30";
+  row.remote_modified_ms=null;
+  for(const [quantity,expected] of [["0",0],["",null],["bad",null],[null,null]] as const){
+    row.raw_snapshot_json=JSON.stringify({properties:{planned_video_quantity:quantity}});
+    const [item]=(await view()).links;
+    assert.equal(item.plannedQuantity,expected);
+    assert.equal(item.externalDueDate,"2026-11-30");
+    assert.equal(item.remoteModifiedMs,null);
+    assert.equal(item.subject,null);
+    assert.equal(item.description.source,"structured_fallback");
+  }
+  state.disabled=true;
+  assert.deepEqual((await view()).links,[]);
+});
+test("manual historical binding supports disjoint languages, rejects overlap and preserves confirmation idempotency",async()=>{
+  const {state,lookup,confirm}=fixture(), a=req("77","en");
+  const token=await lookup(a), receipt=await confirm(a,token);
+  assert.equal(receipt.syncState,"history_only");assert.equal(state.readCount,2);
+  assert.equal(state.links.length,1);assert.deepEqual(state.aliases.map(row=>row.alias_kind),["primary","merged"]);
+  assert.deepEqual(await confirm(a,token),receipt);assert.equal(state.readCount,2);
+  assert.deepEqual(state.logs.map(log=>log.action),["hubspot.bind.lookup","hubspot.bind.confirm"]);
+  for(const scope of [req("78","en"),req("78",null),req("99","zh")]) await assert.rejects(lookup(scope),{status:409});
+  await assert.rejects(lookup(req("78","foreign_language_task")),{status:404});
+  const b=req("78","zh");await confirm(b,await lookup(b));assert.equal(state.links.length,2);
+  const whole=fixture(), w=req("1",null);await whole.confirm(w,await whole.lookup(w));
+  await assert.rejects(whole.lookup(req("2",null)),{status:409});
+  await assert.rejects(whole.lookup(req("2","en")),{status:409});
+});
+test("binding confirmation rechecks role grant, project owner, customer state, recycle lock, versions and freshly read CRM data",async()=>{
+  for(const why of ["grant","owner","disabled","recycle","version","remote"] as const) {
+    const {state,project,lookup,confirm}=fixture(),scope=req("77","en");
+    const token=await lookup(scope);
+    if(why==="grant") state.granted=false;
+    if(why==="owner") project.project_owner_email="next@example.test";
+    if(why==="disabled") state.disabled=true;
+    if(why==="recycle") state.locked=true;
+    if(why==="version") project.revision++;
+    if(why==="remote") state.subject="changed remotely";
+    await assert.rejects(confirm(scope,token),{status:why==="grant"?403:why==="version" || why==="remote"?409:404});
+    assert.equal(state.readCount,why==="remote"?2:1);assert.equal(state.links.length,0);
+  }
+});
+test("history-only Ticket visibility follows current project and customer scope",async()=>{
+  const {state,project,c,lookup,confirm}=fixture(),scope=req("77","en");const {linkId}=await confirm(scope,await lookup(scope));
+  assert.equal((await visibleLink(c,actor,linkId)).link.external_object_id,"77");
+  project.project_owner_email="next@example.test";await assert.rejects(visibleLink(c,actor,linkId),{status:404});
+  project.project_owner_email=actor.email;state.disabled=true;await assert.rejects(visibleLink(c,actor,linkId),{status:404});
+});
+
+test("five roles, disabled accounts and individual grants control integration access",async()=>{
+  async function check(role:PublicAccount["access"],action:"read"|"manage"|"bind",grants:string[],active=true) {
+    const checked:string[]=[];
+    const result=await actorFor("fixture@example.test",action,async()=>({
+      async getAccount(email){return active?{email,name:"synthetic",initials:"S",access:role,mustChangePassword:false}:null;},
+      async guard(_,permission){
+        checked.push(permission);
+        if(!grants.includes(permission)) throw new PublicError("Missing permission",403);
+        return {sql:"fixture_guard",values:[]};
+      },
+    }));
+    return {result,checked};
+  }
+  const all=["projects.manage","requests.create","integrations.hubspot.bind"];
+  for(const role of ["production","quality","system"] as const) for(const action of ["read","manage","bind"] as const)
+    await assert.rejects(check(role,action,all),{status:403});
+  assert.deepEqual((await check("client","read",all)).checked,["requests.create"]);
+  for(const action of ["manage","bind"] as const) await assert.rejects(check("client",action,all),{status:403});
+  for(const granted of [[],["projects.manage"],["integrations.hubspot.bind"]]) await assert.rejects(check("project","bind",granted),{status:403});
+  assert.deepEqual((await check("project","bind",all)).checked,["projects.manage","integrations.hubspot.bind"]);
+  await assert.rejects(check("project","read",all,false),{status:401});
+});
+
+test("staging without a verified customer is hidden from sales and project managers",async()=>{
+  const c={async execute(q:string) {assert.equal(q,sql.L02);return [[{id:"link",sync_state:"staging",client_id:null,project_id:null,request_id:null}]];}} as unknown as PoolConnection;
+  for(const role of ["client","project"] as const) await assert.rejects(visibleLink(c,{...actor,role},"link"),{status:404});
+});
+
+test("explicit tombstone override binds all primary/merged deletion times, target and reason in two scoped audits",async()=>{
+  const {state,lookup,confirm,service}=fixture();
+  const normal=req("77","en"), override={...normal,tombstoneOverrideReason:"Restore approved synthetic ticket"};
+  state.tombstones.set("77","2026-12-01T07:00:00.000Z");
+  state.tombstones.set("99","2026-12-02T03:00:00.000Z");
+  await assert.rejects(lookup(normal),{status:409});
+  await assert.rejects(bindTicket({...actor,role:"client"},override,false,service),{status:403});
+  const result=await bindTicket(actor,override,false,service);
+  const aliases=[{externalId:"77",deletedAt:state.tombstones.get("77")},{externalId:"99",deletedAt:state.tombstones.get("99")}];
+  assert.deepEqual(result.overrideReview,{reason:override.tombstoneOverrideReason,aliases});
+  assert.equal(state.tombstones.size,2);assert.equal(state.links.length,0);
+  const token=String(result.confirmationTicket);
+  await assert.rejects(confirm({...normal,languageProjectId:"zh"},token),{status:409});
+  await assert.rejects(confirm(normal,token),{status:409});
+  await assert.rejects(bindTicket(actor,{...override,tombstoneOverrideReason:"Replacement reason",confirmationTicket:token},true,service),{status:409});
+  const receipt=await confirm(override,token);
+  assert.equal(receipt.syncState,"history_only");assert.equal(state.tombstones.size,0);
+  assert.deepEqual(await confirm(override,token),receipt);assert.equal(state.logs.length,2);
+  for(const audit of state.logs) {
+    assert.equal(audit.actor,actor.email);
+    const d=JSON.parse(String(audit.details));
+    assert.equal(d.projectId,"p");assert.equal(d.languageProjectId,"en");assert.deepEqual(d.overrideReview,result.overrideReview);
+  }
+});
+test("tombstone CAS, updated deletion times, and changed alias sets invalidate the restore and preserve the group",async()=>{
+  for(const field of ["cas","timestamp","aliases"] as const) {
+    const {state,lookup,confirm}=fixture();
+    const body={...req("77","en"),tombstoneOverrideReason:"Verified recovery"};
+    state.tombstones.set("77","timeA");state.tombstones.set("99","timeB");
+    const token=await lookup(body);
+    if(field==="cas") state.failT03="99";
+    if(field==="timestamp") state.tombstones.set("99","later");
+    if(field==="aliases") state.merged="99;123";
+    const before=[...state.tombstones];
+    await assert.rejects(confirm(body,token),{status:409});assert.deepEqual([...state.tombstones],before);
+    assert.equal(state.links.length,0);assert.equal(state.logs.length,1);
+  }
+});
+test("staging replacement keeps prior aliases, assigns a fresh link ID and preserves existing job evidence",async()=>{
+  for(const evidence of ["none","pending","terminal"] as const) {
+    const {state,lookup,confirm}=fixture();
+    state.links.push({id:"staged",connection_id:"conn",external_object_id:"77",client_id:"client",binding_mode:"auto_intake",
+      project_id:null,request_id:null,head_sequence_no:null,sync_state:"staging",revision:3,intake_flags_json:"[]"});
+    state.aliases.push(...["77","55"].map((external_object_id,i)=>({external_object_id,link_id:"staged",alias_kind:i?"merged":"primary"})));
+    state.tombstones.set("55","prior-delete");
+    const body={...req("77","en"),tombstoneOverrideReason:"Restore the prior merged alias"};
+    if(evidence==="pending") {state.pending=true;await assert.rejects(lookup(body),{status:409});continue;}
+    const token=await lookup(body);
+    if(evidence==="terminal") {
+      state.history.push("applied");
+      await assert.rejects(confirm(body,token),{status:409});assert.deepEqual(state.history,["applied"]);
+      assert.equal(state.links[0].id,"staged");assert.equal(state.tombstones.get("55"),"prior-delete");continue;
+    }
+    const receipt=await confirm(body,token);
+    assert.notEqual(receipt.linkId,"staged");assert.equal(state.links.length,1);assert.equal(state.tombstones.size,0);
+    assert.deepEqual(state.aliases.map(a=>a.external_object_id).sort(),["55","77","99"]);
+    assert.ok(state.aliases.every(a=>a.link_id===receipt.linkId));
+  }
+});
+
+test("restoring an active Ticket rechecks intake admission before clearing any tombstones",async()=>{
+  const {state,lookup,confirm}=fixture();
+  state.stage="4243065534";state.tombstones.set("77","previous-delete");
+  const body={...req("77","en"),tombstoneOverrideReason:"Resume the verified active project"};
+  await assert.rejects(lookup(body),{status:409});
+  state.due="2026-12-05";state.language="Japanese";state.owner="matched";
+  const token=await lookup(body);
+  state.owner="";
+  await assert.rejects(confirm(body,token),{status:409});assert.equal(state.tombstones.size,1);
+  state.owner="matched";
+  const result=await confirm(body,token);assert.equal(result.syncState,"synced");assert.equal(state.tombstones.size,0);
+});

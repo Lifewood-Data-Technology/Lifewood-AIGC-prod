@@ -1,0 +1,97 @@
+import type { PoolConnection } from "mysql2/promise";
+import { hubspotSql as sql } from "./hubspot-sql";
+import { carryHubSpotDocuments,hsRows,hsWrite,one,updateHubSpotLink,enqueueHubSpotCompletion,enqueueHubSpotNote,type HubSpotConfig,type HubSpotDatabase } from "./hubspot-integration";
+import { recheck, type Actor } from "./hubspot-api-access";
+import { validCalendarDate } from "../lib/employee-workflow";
+import { hubspotStageName,canCloseHubSpotStage,mapHubSpotLanguage } from "../lib/hubspot-contract";
+import { readHubSpotDeliveryProof } from "./hubspot-delivery";
+import { PublicError } from "../lib/security-controls";
+
+export async function reviseSubmittedHubSpot(db:HubSpotDatabase,email:string,guard:Actor["guards"][number],input:Record<string,string>) {
+  const versions=[input.expectedRevision,input.expectedPlanVersion,input.expectedRecycleRevision];
+  if(versions.some(v=>!/^\d+$/.test(v)||!Number.isSafeInteger(Number(v)))) throw new PublicError("Current request versions are required.",422);
+  return db.transaction(async c=>{
+    await recheck(c,{email,role:"client",guards:[guard]});
+    const [ref]=await hsRows(c,sql.L07,null,input.requestId,null);
+    const [link]=ref?await hsRows(c,sql.L09,ref.id,email,email):[];
+    if(!link)throw new PublicError("Ticket request is unavailable.",404);
+    const [req]=await hsRows(c,sql.B01,input.requestId);
+    if(!req || req.status!=="submitted" || req.project_id || req.creation_mode==="pm_direct" || link.sync_state!=="synced" ||
+      link.head_sequence_no!=null || [req.revision,req.plan_version,req.recycle_revision].some((v,i)=>Number(v)!==Number(versions[i])))
+      throw new PublicError("Review the latest request before saving.",409);
+    const title=input.name?.trim(),body=input.requirements?.trim(),due=input.dueDate;
+    if(!title || !body || !validCalendarDate(due) || (input.languages && input.languages!==req.language_codes))
+      throw new PublicError("Provide a title, brief and valid date. Ticket language requires a separate scope review.",422);
+    const plan=JSON.parse(req.planning_json||"{}");
+    const oldPlan=JSON.stringify(plan);
+    if(title!==req.title || body!==req.requirements || due!==req.due_date){
+      delete plan.analysisToken;delete plan.decisions;
+      if(due!==req.due_date && plan.projectDueDate===req.due_date)delete plan.projectDueDate;
+    }
+    const revision=Number(req.revision)+1,now=new Date().toISOString();
+    if(Object.hasOwn(plan,"requestRevision"))plan.requestRevision=revision;
+    const newPlan=JSON.stringify(plan),changed=Number(oldPlan!==newPlan);
+    const fields=[title,input.nameZh?.trim() || title,input.nameEn?.trim() || title,req.language_codes,req.videos_json,body,due];
+    one(await hsWrite(c,sql.B03,...fields,newPlan,changed,now,req.id,req.revision,req.plan_version,req.recycle_revision));
+    await c.execute("INSERT INTO project_request_revisions(id,request_id,revision_number,title,title_zh,title_en,language_codes,videos_json,requirements,due_date,submitted_by,change_notes,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+      [crypto.randomUUID(),req.id,revision,...fields,email,input.changeNotes?.trim()||"Sales revision",now]);
+    await carryHubSpotDocuments(c,req.id,Number(req.revision),revision,now);
+    await c.execute("INSERT INTO audit_logs(action,actor_email,subject,details,created_at) VALUES(?,?,?,?,?)",
+      ["hubspot.request.revise_submitted",email,req.id,JSON.stringify({revision}),now]);
+    return {ok:true,requestId:req.id,revision,planVersion:Number(req.plan_version)+changed};
+  });
+}
+
+export async function acceptedHubSpotScope(c:PoolConnection,requestId:string,projectId:string,mode:unknown,choice:string|undefined,explicitTask:string|undefined,confirmedQuantity:number) {
+  const [ref]=await hsRows(c,sql.L07,null,requestId,null);
+  if(!ref && mode!=="hubspot_intake")return;
+  const [link]=ref?await hsRows(c,sql.L02,ref.id):[];
+  if(!link || !["synced","outbox_pending"].includes(link.sync_state))throw new PublicError("Resolve Ticket intake before accepting.",409);
+  const props=JSON.parse(link.raw_snapshot_json).properties;
+  if(!props && link.binding_mode==="aigc_origin" && !link.external_object_id){
+    await updateHubSpotLink(c,link,{project_id:projectId});
+    return;
+  }
+  const code=mapHubSpotLanguage(props?.aigc_language).code;
+  if(!code || !Number.isSafeInteger(confirmedQuantity) || confirmedQuantity < 1 || ["Draft","Rework","On Hold","Completed"].includes(hubspotStageName(props?.hs_pipeline_stage)??"Draft"))
+    throw new PublicError("Confirm production language, quantity and Ticket stage.",409);
+  const tasks=await hsRows(c,"SELECT id,language_code FROM language_projects WHERE project_id=? ORDER BY id FOR UPDATE",projectId);
+  const eligible=tasks.filter(t=>t.language_code===code);
+  let languageProjectId:string|null;
+  if(choice==="project" && tasks.length && eligible.length===tasks.length) languageProjectId=null;
+  else if(explicitTask && eligible.some(t=>t.id===explicitTask)) languageProjectId=explicitTask;
+  else if(eligible.length===1) languageProjectId=eligible[0].id;
+  else throw new PublicError("Select the language task or confirm the whole-project scope.",409);
+  const scopes=await hsRows(c,sql.L04,projectId);
+  if(scopes.some(s=>s.id!==link.id && (!languageProjectId || !s.language_project_id || s.language_project_id===languageProjectId)))
+    throw new PublicError("Ticket scope overlaps an existing binding.",409);
+  await updateHubSpotLink(c,link,{project_id:projectId,language_project_id:languageProjectId});
+}
+
+export async function recordHubSpotDelivery(c:PoolConnection,config:HubSpotConfig,projectId:string,taskId:string,receiptId:string,status:string|undefined,acceptanceDate:string|undefined) {
+  const [conn]=await hsRows(c,sql.C01);
+  if(!conn || conn.mode!=="controlled_bidirectional" || conn.portal_id!==config.portalId || conn.pipeline_id!==config.pipelineId || !(conn.outbound_milestones&1))return;
+  for(const scope of await hsRows(c,sql.L04,projectId)){
+    if(scope.language_project_id && scope.language_project_id!==taskId)continue;
+    const [link]=await hsRows(c,sql.L02,scope.id);
+    if(!["synced","outbox_pending"].includes(link.sync_state))continue;
+    const proof=await readHubSpotDeliveryProof(c,projectId,scope.language_project_id);
+    if(!proof)continue;
+    if(status==="Partially Accepted"){
+      const remote=JSON.parse(link.raw_snapshot_json);
+      await updateHubSpotLink(c,link,{sync_state:"pending_review",conflict_snapshot_json:JSON.stringify({
+        base:remote,remote,local:{receiptId,acceptance_status:status},changeRequest:"partial_acceptance"})});
+      continue;
+    }
+    if(status && status!=="Accepted" || acceptanceDate && (!validCalendarDate(acceptanceDate) || acceptanceDate<proof.actualCompletionDate))throw new PublicError("Confirm acceptance and use a date on or after delivery.",422);
+    // The original sign-off guard already requires customer acceptance and current-version delivery.
+    const snapshot=JSON.parse(link.raw_snapshot_json),stage=hubspotStageName(snapshot.properties?.hs_pipeline_stage);
+    if(!canCloseHubSpotStage(snapshot.properties?.hs_pipeline_stage) && stage!=="Completed"){
+      const base=link.conflict_snapshot_json || JSON.stringify({base:snapshot,local:{receiptId,...proof},remote:snapshot});
+      await updateHubSpotLink(c,link,{sync_state:"pending_review",conflict_snapshot_json:base});
+      continue;
+    }
+    await enqueueHubSpotCompletion(c,config,link.id,receiptId,{...proof,...(acceptanceDate?{acceptanceDate}:{})});
+    if(config.noteEnabled)await enqueueHubSpotNote(c,config,link.id,receiptId);
+  }
+}

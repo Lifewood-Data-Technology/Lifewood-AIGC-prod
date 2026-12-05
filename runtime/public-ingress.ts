@@ -29,7 +29,7 @@ const forbiddenProxyHeader = (key: string) => key === 'forwarded' || key.startsW
 /** Check transport before constructing the public Request. No caller-controlled host or proxy chain is trusted. */
 export function publicRequestContext(request: Incoming, config: PublicIngress): Result {
   if (!loopback(request.socket.localAddress) || !loopback(request.socket.remoteAddress)) return { status: 403, message: 'Proxy transport required' };
-  const critical = new Set(['host', proxyTokenHeader, 'x-forwarded-for', 'x-forwarded-proto']);
+  const critical = new Set(['host', proxyTokenHeader, 'x-forwarded-for', 'x-forwarded-proto','x-hubspot-signature','x-hubspot-signature-version','x-hubspot-signature-v3','x-hubspot-request-timestamp']);
   const seen = new Set<string>();
   for (let i=0; i<(request.rawHeaders?.length || 0); i+=2) {
     const name = request.rawHeaders![i].toLowerCase();

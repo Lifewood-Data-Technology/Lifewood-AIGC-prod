@@ -1,0 +1,65 @@
+import { apiError, authenticatedEmail } from "../../_auth";
+import { consumeRateLimit, PublicError, readBoundedJson } from "../../../../lib/security-controls";
+import { bindTicket } from "../../../../db/hubspot-api-bind";
+import { diffTicket, resolveTicket, uncertainJobs } from "../../../../db/hubspot-api-diff";
+import { actorFor, invalidField, localId, recheck, syncScope, visibleLink } from "../../../../db/hubspot-api-access";
+import { env } from "../../../../runtime/node-environment";
+import { adjudicateHubSpotNonApplication, readHubSpotApproverKeys } from "../../../../db/hubspot-policy";
+import { getHubSpotConfig, reconcileHubSpotLink, requestHubSpotSync } from "../../../../runtime/hubspot-sync";
+
+type Operation="sync"|"diff"|"resolve"|"lookup"|"confirm"|"uncertain"|"reconcile"|"adjudicate";
+const validFields:Record<Operation,readonly string[]>={
+  sync:[],diff:[],uncertain:[],reconcile:[],adjudicate:["proposal","approvals"],
+  lookup:["projectId","languageProjectId","ticketId","tombstoneOverrideReason"],confirm:["projectId","languageProjectId","ticketId","confirmationTicket","tombstoneOverrideReason"],
+  resolve:["decision","receiptId","baseHash","remoteHash","expectedRevision","expectedPlanVersion","linkRevision"],
+};
+export async function hubspotEndpoint(request:Request,op:Operation,linkId?:string) {
+  try {
+    const email=authenticatedEmail(request);
+    const reads=op==="diff" || op==="uncertain";
+    if(!reads && request.headers.get("origin")!==new URL(request.url).origin) throw new PublicError("Same-origin request required.",403);
+    const actor=await actorFor(email,op==="sync" || op==="diff"?"read":op==="resolve"?"manage":"bind");
+    let input:Record<string,unknown>={};
+    if(!reads) {
+      if(request.headers.get("content-type")?.split(";")[0].trim().toLowerCase()!=="application/json") throw new PublicError("JSON metadata required.",415);
+      const decoded=await readBoundedJson(request);
+      if(!decoded || typeof decoded!=="object" || Array.isArray(decoded) || Object.keys(decoded).some(k=>!validFields[op].includes(k))) throw invalidField();
+      input=decoded as Record<string,unknown>;
+      await consumeRateLimit(env.DB,"hubspot."+op,email,op==="sync"?4:30,60_000);
+    }
+    let result:unknown;
+    switch(op) {
+      case "sync":
+        await env.DB.transaction(async c=>{await recheck(c,actor);await syncScope(c,actor);});
+        result=await requestHubSpotSync();
+        break;
+      case "diff": result=await diffTicket(actor,localId(linkId));break;
+      case "resolve": result=await resolveTicket(actor,localId(linkId),input);break;
+      case "uncertain": result=await uncertainJobs(actor,localId(linkId));break;
+      case "adjudicate": {
+        const id=localId(linkId);
+        if(!input.proposal || typeof input.proposal!=="object" || !("linkId" in input.proposal) || input.proposal.linkId!==id) throw invalidField();
+        result=await adjudicateHubSpotNonApplication(env.DB,getHubSpotConfig(),email,input,readHubSpotApproverKeys(),async(c,link)=>{
+          if(link.id!==id) throw invalidField();
+          await recheck(c,actor);
+          await visibleLink(c,actor,id);
+        });
+        break;
+      }
+      case "reconcile":
+        result=await reconcileHubSpotLink(localId(linkId),async(c,link)=>{
+          await recheck(c,actor);
+          await visibleLink(c,actor,link.id);
+        });
+        break;
+      case "lookup":
+      case "confirm": result=await bindTicket(actor,input,op==="confirm");break;
+    }
+    return Response.json(result,{status:op==="sync"?202:200,headers:{"cache-control":"private, no-store"}});
+  } catch(error) {
+    const status=(error as {status?:number})?.status;
+    if(!(error instanceof PublicError) && (status===503 || status===409 || status===404 || (error as {code?:string})?.code==="ER_DUP_ENTRY"))
+      return apiError(new PublicError(status===503?"Ticket integration is unavailable.":status===404?"Ticket not found.":"The Ticket changed. Reload and review.",status ?? 409),"Ticket action failed.");
+    return apiError(error,"Ticket action failed.");
+  }
+}

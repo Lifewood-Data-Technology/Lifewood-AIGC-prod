@@ -5,6 +5,7 @@ export const capabilityActions = {
  'customers.manage':['customers.write'],
  'requests.create':['projects.brief'],
  'projects.manage':['projects.write','projects.assign'],
+ 'integrations.hubspot.bind':['projects.write','projects.assign'],
  'standards.manage':['standards.manage'],
  'files.upload':['files.write'],
  'assets.manage':['assets.manage'],
@@ -22,5 +23,5 @@ export function resolveRoleCapabilities(directory:DirectorySnapshot,email:string
  const membership=directory.memberships.find(member=>member.email===email);
  if(!membership)return {...legacy};
  const role=directory.roles.find(candidate=>candidate.id===membership.roleId);
- return Object.fromEntries(Object.entries(capabilityActions).map(([key,required])=>[key,Boolean(role?.enabled&&required.every(action=>role.permissions.includes(action))&&!denied.has(key as LegacyCapability))])) as CapabilitySet;
+ return Object.fromEntries(Object.entries(capabilityActions).map(([key,required])=>[key,Boolean((key!=="integrations.hubspot.bind" || legacy["integrations.hubspot.bind"]===true) && role?.enabled&&required.every(action=>role.permissions.includes(action))&&!denied.has(key as LegacyCapability))])) as CapabilitySet;
 }

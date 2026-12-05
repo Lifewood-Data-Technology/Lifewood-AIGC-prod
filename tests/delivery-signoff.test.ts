@@ -37,6 +37,26 @@ function fixture(t: TestContext, operation: typeof operations[number]) {
 }
 
 const denied = (error: unknown) => error instanceof PublicError && error.status === 403;
+test("Policy B keeps customer revision and project pause local for a bound Ticket", async t => {
+  const {db,submit}=fixture(t,operations[1]);
+  const config={HUBSPOT_ENABLED:"1",HUBSPOT_PORTAL_ID:"71",HUBSPOT_PIPELINE_ID:"72"};
+  for(const [key,value] of Object.entries(config)){
+    const old=process.env[key];
+    t.after(()=>{if(old===undefined) delete process.env[key]; else process.env[key]=old;});
+    process.env[key]=value;
+  }
+  db.sqlite.prepare("INSERT INTO hubspot_connections(id,portal_id,pipeline_id,mode,cursor_json) VALUES(?,?,?,'controlled_bidirectional','{}')").run("conn","71","72");
+  db.sqlite.prepare("INSERT INTO hubspot_object_links(id,connection_id,external_object_id,client_id,project_id,language_project_id,binding_mode,sync_state,raw_snapshot_json,intake_flags_json) VALUES('link','conn','73','C','P','T','manual_bind','synced','{}','[]')").run();
+  assert.equal(db.count("hubspot_connections","outbound_milestones=1"),1);
+  await submit("sales");
+  assert.equal(db.count("feedback"),1);
+  assert.equal(db.count("hubspot_sync_jobs"),0);
+  db.sqlite.prepare("UPDATE language_projects SET status='制作中' WHERE id='T'").run();
+  await runWorkflowAction("pm","project.pause",{languageProjectId:"T"});
+  assert.equal(db.count("language_projects","status='已暂停'"),1);
+  assert.equal(db.count("hubspot_sync_jobs"),0);
+});
+
 for (const operation of operations) {
   const label = operation.action + " " + operation.decision;
   test(label + " records the assigned signer's role and advances exactly one task revision", async t => {

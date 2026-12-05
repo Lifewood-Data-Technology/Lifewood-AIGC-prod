@@ -1,0 +1,142 @@
+import { createHash, randomUUID } from "node:crypto";
+import type { PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
+import { env } from "../runtime/node-environment";
+import { getHubSpotConfig, readHubSpotTicket } from "../runtime/hubspot-sync";
+import { dateInstant, lockTicketAliases, one, persistTicketAliases, safeTicket, ticketIds, verifiedIntake, type HubSpotConfig, type HubSpotDatabase, type HubSpotTicket } from "./hubspot-integration";
+import { hubspotSql as sql } from "./hubspot-sql";
+import { hashHubSpotProperties, hubspotStageName } from "../lib/hubspot-contract";
+import { issueBindingTicket, verifyBindingTicket, type BindScope, type BindingClaims } from "../lib/hubspot-bind-ticket";
+import { activeProject, audit, conflict, connectionFor, forbidden, hidden, invalidField, localId, priorReceipt, recheck, type Actor } from "./hubspot-api-access";
+
+interface BindingService {
+  db:HubSpotDatabase;
+  read:(id:string)=>Promise<HubSpotTicket>;
+  config:HubSpotConfig;
+  key:string;
+}
+export function parseBindScope(input:Record<string,unknown>):BindScope {
+  if(typeof input.ticketId!=="string" || !/^[1-9]\d{0,38}$/.test(input.ticketId) || !Object.hasOwn(input,"languageProjectId")) throw invalidField();
+  return {ticketId:input.ticketId,projectId:localId(input.projectId),languageProjectId:input.languageProjectId===null?null:localId(input.languageProjectId)};
+}
+function remoteInfo(ticket:HubSpotTicket,scope:BindScope,config:HubSpotConfig) {
+  const p=ticket.properties, stage=hubspotStageName(p.hs_pipeline_stage);
+  if(ticket.id!==scope.ticketId || ticket.archived || ticket.portalId!==config.portalId || p.hs_pipeline!==config.pipelineId || p.service_type!=="video_generation" ||
+     !stage || stage==="Draft" || !ticket.primaryCompanyId || !Object.hasOwn(config.companyClients,ticket.primaryCompanyId)) throw hidden();
+  const modifiedAt=dateInstant(p.hs_lastmodifieddate);
+  if(!Number.isSafeInteger(modifiedAt)) throw conflict();
+  return {config,stage,modifiedAt,clientId:config.companyClients[ticket.primaryCompanyId],aliases:ticketIds(ticket)};
+}
+async function bindState(c:PoolConnection,actor:Actor,scope:BindScope,ticket:HubSpotTicket,config:HubSpotConfig,overrideReason?:string) {
+  const remote=remoteInfo(ticket,scope,config);
+  const connection=await connectionFor(c,remote.config.portalId,remote.config.pipelineId);
+  await recheck(c,actor);
+  const {project,client,language}=await activeProject(c,actor,scope.projectId,scope.languageProjectId);
+  if(remote.clientId!==client.id) throw hidden();
+  const {links}=await lockTicketAliases(c,connection.id,remote.aliases);
+  const [existing]=links;
+  if(links.length>1 || existing && existing.external_object_id!==ticket.id) throw conflict();
+  let previousAliases:RowDataPacket[]=[];
+  if(existing) {
+    if(existing.binding_mode!=="auto_intake" || existing.sync_state!=="staging" || existing.client_id && existing.client_id!==client.id ||
+       existing.project_id || existing.language_project_id || existing.head_sequence_no!=null || existing.request_id || existing.last_outbound_hash ||
+       existing.base_request_revision!=null || existing.base_plan_version!=null || existing.conflict_snapshot_json) throw conflict();
+    const flags:unknown=JSON.parse(existing.intake_flags_json);
+    if(!Array.isArray(flags) || flags.some(f=>f==="merged_collision" || f==="ownership_changed")) throw conflict();
+    const [openJobs]=await c.execute<RowDataPacket[]>(sql.J12,[existing.id,0]);
+    if(openJobs.length) throw conflict();
+    [previousAliases]=await c.execute<RowDataPacket[]>(sql.A03,[existing.id]);
+    if(previousAliases.filter(a=>a.alias_kind==="primary").length!==1 ||
+      !previousAliases.some(a=>a.external_object_id===ticket.id && a.alias_kind==="primary")) throw conflict();
+  }
+  // Previously learned merged IDs are still local aliases if a subsequent GET omits them.
+  const ids=[ticket.id,...[...new Set([...remote.aliases,...previousAliases.map(a=>String(a.external_object_id))])].filter(id=>id!==ticket.id).sort()];
+  if(ids.length>256) throw conflict();
+  const aliases:{externalId:string;deletedAt:string|null}[]=[];
+  for(const externalId of ids) {
+    const [[row]]=await c.execute<RowDataPacket[]>(sql.T01,[externalId]);
+    aliases.push({externalId,deletedAt:row ? String(row.deleted_at):null});
+  }
+  const tombstoned=aliases.some(a=>a.deletedAt!==null);
+  if(tombstoned!==Boolean(overrideReason)) throw conflict();
+  const overrideReview=overrideReason ? {reason:overrideReason,aliases}:null;
+  const [occupied]=await c.execute<RowDataPacket[]>(sql.L04,[project.id]);
+  if(occupied.some(row=>scope.languageProjectId===null || row.language_project_id===null || row.language_project_id===scope.languageProjectId)) throw conflict();
+  const claims:BindingClaims={...scope,actor:actor.email,portalId:connection.portal_id,connectionRevision:Number(connection.revision),
+    projectRevision:Number(project.revision),clientRevision:Number(client.revision),languageRevision:language?Number(language.revision):null,
+    identityHash:createHash("sha256").update(JSON.stringify([ticket.primaryCompanyId,[...remote.aliases].sort(),existing?.id ?? null,previousAliases.map(a=>[a.external_object_id,a.alias_kind]),aliases])).digest("hex"),...(overrideReason?{tombstoneOverrideReason:overrideReason}:{}),remoteHash:await hashHubSpotProperties(ticket.properties),modifiedAt:remote.modifiedAt,linkRevision:existing?Number(existing.revision):null};
+  return {connection,existing,claims,remote,ids,overrideReview,previousAliases};
+}
+async function verifiedPrior(c:PoolConnection,actor:Actor,scope:BindScope,proof:ReturnType<typeof verifyBindingTicket>|null) {
+  await recheck(c,actor);
+  const {project,client,language}=await activeProject(c,actor,scope.projectId,scope.languageProjectId);
+  if(!proof) return null;
+  if(Number(project.revision)!==proof.projectRevision || Number(client.revision)!==proof.clientRevision ||
+    (language?Number(language.revision):null)!==proof.languageRevision) throw conflict();
+  const prior=await priorReceipt(c,actor,"hubspot.bind.confirm",proof.nonce);
+  if(prior) {
+    const [[link]]=await c.execute<RowDataPacket[]>(sql.L02,[prior.result.linkId]);
+    if(!link || link.project_id!==scope.projectId || link.language_project_id!==scope.languageProjectId ||
+      link.external_object_id!==scope.ticketId || link.client_id!==client.id || Number(link.revision)!==prior.result.linkRevision) throw conflict();
+  }
+  return prior;
+}
+export async function bindTicket(actor:Actor,input:Record<string,unknown>,confirm:boolean,service:BindingService={
+  db:env.DB,read:readHubSpotTicket,config:getHubSpotConfig(),key:process.env.HUBSPOT_BIND_HMAC_KEY || "",
+}) {
+  if(actor.role!=="project") throw forbidden();
+  const scope=parseBindScope(input), key=service.key;
+  const overrideReason=input.tombstoneOverrideReason;
+  if(overrideReason!==undefined && (typeof overrideReason!=="string" || !overrideReason.trim() || overrideReason.length>240 ||
+    overrideReason!==overrideReason.trim() || Array.from(overrideReason).some(ch=>ch.charCodeAt(0)<32 || ch.charCodeAt(0)===127))) throw invalidField();
+  const proof=confirm?verifyBindingTicket(input.confirmationTicket,key,actor.email,scope,Date.now()):null;
+  if(proof && proof.tombstoneOverrideReason!==overrideReason) throw conflict();
+  const replay=await service.db.transaction(c=>verifiedPrior(c,actor,scope,proof));
+  if(replay) return replay.result;
+  const ticket=await service.read(scope.ticketId);
+  return service.db.transaction(async c=>{
+    // A concurrent success can become visible while the read-only CRM GET is running.
+    const prior=await verifiedPrior(c,actor,scope,proof);
+    if(prior) return prior.result;
+    const {connection,existing,claims,remote,ids,overrideReview,previousAliases}=await bindState(c,actor,scope,ticket,service.config,overrideReason);
+    const [[clock]]=await c.execute<RowDataPacket[]>(sql.K01);
+    if(overrideReview && remote.stage!=="Completed") {
+      const intake=await verifiedIntake(c,ticket,service.config,Number(clock.now_ms));
+      if(!intake.client || !intake.owner || !intake.language || !intake.due || intake.client!==remote.clientId) throw conflict();
+    }
+    if(!proof) {
+      const issued=issueBindingTicket(claims,key,Number(clock.now_ms));
+      await audit(c,actor,"hubspot.bind.lookup",issued.ticket.nonce,{...scope,remoteHash:claims.remoteHash,expiresAt:issued.ticket.expiresAt,...(overrideReview?{overrideReview,result:"looked_up"}:{})});
+      return {confirmationTicket:issued.confirmationTicket,expiresAt:issued.ticket.expiresAt,...(overrideReview?{overrideReview}:{}),ticket:{id:ticket.id,stage:remote.stage,
+        subject:ticket.properties.subject ?? null,language:ticket.properties.aigc_language ?? null,modifiedAt:remote.modifiedAt}};
+    }
+    verifyBindingTicket(input.confirmationTicket,key,actor.email,scope,Number(clock.now_ms));
+    if(connection.lease_owner && Number(connection.lease_until_ms)>Number(clock.now_ms)) throw conflict();
+    for(const field of Object.keys(claims) as (keyof BindingClaims)[]) if(claims[field]!==proof[field]) throw conflict();
+    const id=randomUUID(), hash=Buffer.from(claims.remoteHash,"hex");
+    const state=remote.stage==="Completed"?"history_only":remote.stage==="Rework" || remote.stage==="On Hold"?"pending_review":"synced";
+    const flags=remote.stage==="On Hold"?["external_hold"]:remote.stage==="Rework"?["external_rework"]:[];
+    if(existing) {
+      // J12 excluded unresolved work. J07 doubles as a transactional assertion
+      // that there are no terminal receipts: rollback restores any rows found.
+      const [history]=await c.execute<ResultSetHeader>(sql.J07,[existing.id]);
+      if(history.affectedRows!==0) throw conflict();
+      const [removed]=await c.execute<ResultSetHeader>(sql.A04,[existing.id]);
+      if(removed.affectedRows!==previousAliases.length) throw conflict();
+      one((await c.execute<ResultSetHeader>(sql.L08,[existing.id,claims.linkRevision]))[0]);
+    }
+    if(overrideReview) for(const alias of overrideReview.aliases) {
+      if(alias.deletedAt!==null) one((await c.execute<ResultSetHeader>(sql.T03,[alias.externalId,alias.deletedAt]))[0]);
+    }
+    one((await c.execute<ResultSetHeader>(sql.L05,[id,connection.id,ticket.id,remote.clientId,null,scope.projectId,scope.languageProjectId,"manual_bind",
+      state,ticket.properties.target_completion_date ?? null,JSON.stringify(safeTicket(ticket)),JSON.stringify(flags),hash,remote.modifiedAt,null,null]))[0]);
+    const aliases=ids.slice(1);
+    const [changed]=await c.execute<ResultSetHeader>(sql.L06,[ticket.id,JSON.stringify(aliases),remote.clientId,null,scope.projectId,scope.languageProjectId,state,
+      ticket.properties.target_completion_date ?? null,JSON.stringify(safeTicket(ticket)),null,JSON.stringify(flags),hash,null,remote.modifiedAt,null,null,id,1]);
+    if(changed.affectedRows!==1) throw conflict();
+
+    await persistTicketAliases(c,connection.id,id,ids,[]);
+    const result={receiptId:proof.nonce,linkId:id,linkRevision:2,syncState:state};
+    await audit(c,actor,"hubspot.bind.confirm",proof.nonce,{...scope,result,...(overrideReview?{overrideReview}:{}),...(existing?{replacedStagingId:existing.id}:{})});
+    return result;
+  });
+}

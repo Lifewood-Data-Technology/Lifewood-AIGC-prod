@@ -1,9 +1,11 @@
 import snapshot from "../../db/mysql/schema-contract.json" with {type:'json'};
 import {currentSchemaVersion, migrationNames} from './migrations.mjs';
+import {verifyHubSpotDefinitions, verifyHubSpotRelationships} from './verify-hubspot-schema.mjs';
 import {verifyReviewDefinitions} from './verify-review-schema.mjs';
 export function schemaForVersion(version=currentSchemaVersion) {
  if (!migrationNames.some(name => name.slice(0, 4) === version)) throw Error('Unknown schema version');
  const schema=structuredClone(snapshot);
+ if (version < '0014') for (const name of Object.keys(schema.tables)) if (name.startsWith('hubspot_')) delete schema.tables[name];
  if (version < '0013') {
   for (const name of ['share_review_releases','share_review_comments','share_review_receipts']) delete schema.tables[name];
   const share = schema.tables.share_links;
@@ -57,6 +59,7 @@ export async function verifySchema(c, version=currentSchemaVersion){
  if(business.length!==Object.keys(snapshot.tables).length)throw Error('Unexpected business table count');
  for(const source of Object.values(snapshot.tables)){
   const actual=business.find(t=>t.TABLE_NAME===source.name);if(!actual||actual.ENGINE!=='InnoDB'||actual.TABLE_COLLATION!=='utf8mb4_0900_bin')throw Error('Table engine or collation mismatch: '+source.name);
+  if(source.name.startsWith('hubspot_')) { await verifyHubSpotDefinitions(c,source); continue; }
   const [columns]=await c.execute('SELECT COLUMN_NAME,DATA_TYPE,IS_NULLABLE,COLUMN_KEY,CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?',[source.name]);
   if(columns.filter(c=>!c.COLUMN_NAME.startsWith('__uq_')).length!==Object.keys(source.columns).length)throw Error('Column count mismatch: '+source.name);
   for(const field of Object.values(source.columns)){
@@ -70,6 +73,7 @@ export async function verifySchema(c, version=currentSchemaVersion){
   for(const index of expectedIndexes)if(!indexes.some(i=>i.INDEX_NAME===index.name&&Boolean(i.NON_UNIQUE)===!index.isUnique))throw Error('Missing index: '+index.name);
   if(indexes.length!==expectedIndexes.length+Number(Object.values(source.columns).some(c=>c.primaryKey)))throw Error('Unexpected indexes: '+source.name);
  }
+ if (version >= '0014') await verifyHubSpotRelationships(c);
  if (version >= '0013') await verifyReviewDefinitions(c, snapshot.tables);
  const [checks]=await c.query("SELECT CONSTRAINT_NAME,ENFORCED FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA=DATABASE() AND CONSTRAINT_TYPE='CHECK'");
  for(const table of Object.values(snapshot.tables))for(const check of Object.values(table.checkConstraints))if(!checks.some(c=>c.CONSTRAINT_NAME===check.name&&c.ENFORCED==='YES'))throw Error('Missing enforced check: '+check.name);

@@ -4,6 +4,7 @@ import { businessUnlockedSql } from "./business-visibility";
 import { assertBusinessAvailable, businessScopes } from "./business-deletion";
 import { getAccount, requireCapability, workflowSubmissionDatabase, type PublicAccount } from "./backend";
 import { guardedMutation } from "./mutation-guard";
+import { applyHubSpotLifecycle } from "./hubspot-integration";
 import { PublicError } from "../lib/security-controls";
 type Row = Record<string, unknown>;
 type GuardedActor = PublicAccount & { managementRevision: number };
@@ -74,6 +75,8 @@ export async function mutateBusiness(email: string, body: { operation: string; i
   const capability = actor.access === "project" ? "projects.manage" : kind === "customer" ? "customers.manage" : "requests.create";
   condition += " AND EXISTS (SELECT 1 FROM accounts WHERE email = ? AND access_group = ? AND status = 'active' AND must_change_password = 0 AND management_revision = ?) AND NOT EXISTS (SELECT 1 FROM account_permissions WHERE account_email = ? AND permission_key = ? AND allowed = 0)";
   values.push(actor.email, actor.access, actor.managementRevision, actor.email, capability);
-  await guardedMutation(db,condition,values,statements);
+  await guardedMutation(db,condition,values,statements,restoring?undefined:{
+    after:c=>applyHubSpotLifecycle(c,kind==="customer"?{clientId:body.id}:{requestId:body.id},"pause",now)
+  });
   return {ok:true};
 }

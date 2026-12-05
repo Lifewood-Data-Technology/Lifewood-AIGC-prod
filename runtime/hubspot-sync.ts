@@ -1,0 +1,161 @@
+import { randomUUID } from "node:crypto";
+import type { PoolConnection,RowDataPacket } from "mysql2/promise";
+import { hubspotSql as sql } from "../db/hubspot-sql.ts";
+import { hsConnection,hsNow,hsRows,hsWrite,ingestHubSpotTicket,one,ownedConnection,dateInstant,ticketIds,validHubSpotId,type HubSpotConfig,type HubSpotTicket } from "../db/hubspot-integration.ts";
+import { dispatchHubSpotHead,reconcileLink,retryAt,type HubSpotWorkerOptions } from "./hubspot-jobs.ts";
+export {HubSpotRejectedWrite,type HubSpotTransport,type HubSpotWorkerOptions} from "./hubspot-jobs.ts";
+export type {HubSpotConfig,HubSpotTicket} from "../db/hubspot-integration.ts";
+type Cursor={watermark:number;windowStart:number;upper:number;after:string|null;boundAfter:string;phase:"search"|"bound"|"idle"};
+const leaseMs=60000;
+export function parseHubSpotCursor(raw:string,now:number):Cursor {
+  const v=JSON.parse(raw);
+  const watermark=v.watermark??0;
+  if(!Number.isSafeInteger(watermark) || watermark<0) throw Error("Invalid HubSpot watermark");
+  if(v.phase==="search" || v.phase==="bound") {
+    if(!Number.isSafeInteger(v.windowStart) || v.windowStart<0 || !Number.isSafeInteger(v.upper) || v.upper<v.windowStart ||
+      (v.after!==null && typeof v.after!=="string") || typeof v.boundAfter!=="string") throw Error("Invalid HubSpot cursor");
+    return v;
+  }
+  if(v.phase!==undefined && v.phase!=="idle") throw Error("Unknown HubSpot cursor phase");
+  return {watermark,windowStart:Math.max(0,watermark-60000),upper:Math.max(watermark,now),after:null,boundAfter:"",phase:"search"};
+}
+type State={opts:HubSpotWorkerOptions;stopping:boolean;timer?:ReturnType<typeof setTimeout>;launch?:Promise<string>;running?:Promise<void>;id?:string;failures:number};
+const symbol=Symbol.for("lifewood.hubspot.sync");
+const shared=globalThis as typeof globalThis & {[symbol]?:State};
+function service() {
+  const s=shared[symbol];
+  if(!s || s.stopping) throw Object.assign(Error("HubSpot integration is unavailable"),{status:503});
+  return s;
+}
+export function getHubSpotConfig():HubSpotConfig {return service().opts.config}
+export async function readHubSpotTicket(id:string):Promise<HubSpotTicket> {
+  if(!validHubSpotId(id)) throw Object.assign(Error("Invalid ticket ID"),{status:422});
+  const {config,db,transport}=service().opts;
+  await db.transaction(async c=>{if((await hsConnection(c,config)).mode==="off") throw Object.assign(Error("HubSpot is disabled"),{status:503})});
+  const ticket=await transport.read(id,AbortSignal.timeout(10000));
+  if(ticket.portalId!==config.portalId || !ticketIds(ticket).includes(id)) throw Object.assign(Error("Ticket identity changed"),{status:409});
+  return ticket;
+}
+export function reconcileHubSpotLink(id:string,authorize:(c:PoolConnection,link:RowDataPacket)=>Promise<void>) {
+  return reconcileLink(service().opts,id,authorize);
+}
+async function pollRun(state:State,owner:string) {
+  const {db,config,transport}=state.opts;
+  let running=true,renewFailure=false;
+  const renewal=setInterval(()=>{
+    if(!running) return;
+    void db.transaction(async c=>{
+      const {conn,now}=await ownedConnection(c,config,owner);
+      one(await hsWrite(c,sql.C05,now+leaseMs,conn.id,owner,now));
+    }).catch(()=>{renewFailure=true});
+  },20000);
+  renewal.unref();
+  const check=()=>{if(state.stopping || renewFailure) throw Error("HubSpot synchronization interrupted")};
+  async function read(id:string) {
+    check();
+    if(!validHubSpotId(id)) throw Error("Invalid ticket ID in poll");
+    const ticket=await transport.read(id,AbortSignal.timeout(10000));
+    if(!ticketIds(ticket).includes(id)) throw Error("HubSpot read returned another ticket");
+    check();
+    const result=await ingestHubSpotTicket(db,config,owner,ticket);
+    return {result,modified:dateInstant(ticket.properties.hs_lastmodifieddate)};
+  }
+  async function cas(previous:string,next:Cursor) {
+    check();
+    await db.transaction(async c=>{
+      const {conn,now}=await ownedConnection(c,config,owner);
+      if(conn.cursor_json!==previous) throw Error("HubSpot cursor changed");
+      one(await hsWrite(c,sql.C06,JSON.stringify(next),conn.id,owner,now));
+    });
+  }
+  try {
+    const initial=await db.transaction(async c=>{
+      const {conn,now}=await ownedConnection(c,config,owner);
+      return {raw:String(conn.cursor_json),cursor:parseHubSpotCursor(conn.cursor_json,now),events:await hsRows(c,sql.E03,conn.id,now)};
+    });
+    for(const e of initial.events) {
+      check();
+      let result:string="received";
+      try {result=(await read(e.external_object_id)).result} catch {if(Number(e.attempts)>=7) result="failed"}
+      await db.transaction(async c=>{
+        const {now}=await ownedConnection(c,config,owner);
+        await hsWrite(c,sql.E04,result,retryAt(now,Number(e.attempts)+1),e.id);
+      });
+    }
+    let cursor=initial.cursor,previous=initial.raw;
+    if(JSON.stringify(cursor)!==previous) {await cas(previous,cursor);previous=JSON.stringify(cursor)}
+    const offsets=new Set<string>();
+    while(cursor.phase!=="idle") {
+      check();
+      let next:Cursor;
+      if(cursor.phase==="search") {
+        const page=await transport.page({windowStart:cursor.windowStart,upper:cursor.upper,after:cursor.after},AbortSignal.timeout(10000));
+        if(page.ids.length>100 || page.after!==null && (page.after===cursor.after || offsets.has(page.after) || page.after.length>255)) throw Error("HubSpot page boundary is ambiguous");
+        if(page.after!==null) offsets.add(page.after);
+        const times=new Set<number>();
+        for(const id of page.ids) times.add((await read(id)).modified);
+        // The provider search sorts on mtime only. A saturated millisecond needs ID slicing before this watermark can move.
+        if(page.after!==null && page.ids.length>=50 && times.size===1) throw Error("HubSpot timestamp page requires ID slicing");
+        next={...cursor,after:page.after,phase:page.after===null?"bound":"search"};
+      } else {
+        const links=await db.transaction(async c=>{const {conn}=await ownedConnection(c,config,owner);return hsRows(c,sql.L03,conn.id,cursor.boundAfter)});
+        for(const link of links) {
+          check();
+          if(link.head_sequence_no!=null) await reconcileLink(state.opts,link.id,async c=>{await ownedConnection(c,config,owner)});
+          if(link.external_object_id) await read(link.external_object_id);
+        }
+        next=links.length===50 ? {...cursor,boundAfter:links[links.length-1].id} : {...cursor,watermark:cursor.upper,phase:"idle",after:null,boundAfter:""};
+      }
+      await cas(previous,next);cursor=next;previous=JSON.stringify(next);
+    }
+    for(let i=0;i<50;i++) {check();if(!await dispatchHubSpotHead(state.opts,owner)) break}
+  } finally {
+    running=false;clearInterval(renewal);
+    await db.transaction(async c=>{const conn=await hsConnection(c,config);await hsWrite(c,sql.C07,conn.id,owner)});
+  }
+}
+function schedule(s:State,ms:number) {
+  if(s.stopping || s.failures>=8) return;
+  if(s.timer) clearTimeout(s.timer);
+  s.timer=setTimeout(()=>{void launch(s).catch(()=>{s.failures++;schedule(s,retryAt(Date.now(),s.failures)-Date.now())})},ms);
+  s.timer.unref();
+}
+async function launch(s:State):Promise<string> {
+  if(s.id) return s.id;
+  if(s.launch) return s.launch;
+  s.launch=(async()=>{
+    const {config,db}=s.opts,owner=randomUUID();
+    const elected=await db.transaction(async c=>{
+      let [conn]=await hsRows(c,sql.C01);
+      if(!conn) {
+        one(await hsWrite(c,sql.C02,randomUUID(),config.portalId,config.pipelineId,"{}"));
+        [conn]=await hsRows(c,sql.C01);
+      }
+      if(conn.portal_id!==config.portalId || conn.pipeline_id!==config.pipelineId || conn.mode==="off") throw Object.assign(Error("HubSpot connection unavailable"),{status:503});
+      const now=await hsNow(c);
+      if(conn.lease_owner && Number(conn.lease_until_ms)>now) return String(conn.lease_owner);
+      one(await hsWrite(c,sql.C04,owner,now+leaseMs,conn.id,now));
+      return owner;
+    });
+    if(elected!==owner) {schedule(s,60000);return elected}
+    s.id=owner;
+    s.running=pollRun(s,owner).then(()=>{s.failures=0},()=>{s.failures++;console.warn("HubSpot synchronization incomplete",{runId:owner,attempt:s.failures})}).finally(()=>{
+      s.id=undefined;s.running=undefined;schedule(s,s.failures?retryAt(Date.now(),s.failures)-Date.now():60000);
+    });
+    return owner;
+  })();
+  try{return await s.launch}finally{s.launch=undefined}
+}
+export async function requestHubSpotSync() {
+  const s=service();s.failures=0;
+  return {runId:await launch(s)};
+}
+export function startHubSpotSync(opts:HubSpotWorkerOptions) {
+  if(shared[symbol] && !shared[symbol]!.stopping) throw Error("HubSpot worker already started");
+  const state:State={opts,stopping:false,failures:0};
+  shared[symbol]=state;schedule(state,0);
+  return async()=>{
+    state.stopping=true;if(state.timer) clearTimeout(state.timer);
+    try {await state.launch}finally{await state.running;if(shared[symbol]===state) delete shared[symbol]}
+  };
+}

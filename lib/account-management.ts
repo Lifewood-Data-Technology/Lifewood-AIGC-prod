@@ -15,6 +15,7 @@ export function accountRoleCounts(accounts: Row[]) {
 export const accountPermissionLabels = {
   "customers.manage": ["客户资料管理", "Manage customers"],
   "requests.create": ["补充历史项目资料", "Update legacy project briefs"],
+  "integrations.hubspot.bind": ["历史工单绑定", "Link historical tickets"],
   "projects.manage": ["项目管理", "Manage projects"],
   "standards.manage": ["客户素材标准", "Manage client standards"],
   "files.upload": ["文件上传", "Upload files"],
@@ -30,15 +31,15 @@ export const isAdminPermission = (key: string) => key === "accounts.manage" || k
 // A permission enables a function inside a role; it must never create another role.
 export const rolePermissionAllowlist: Record<string, readonly string[]> = {
   client: ["customers.manage", "requests.create", "files.upload", "delivery.manage"],
-  project: ["customers.manage", "projects.manage", "standards.manage", "files.upload", "delivery.manage"],
+  project: ["customers.manage", "projects.manage", "integrations.hubspot.bind", "standards.manage", "files.upload", "delivery.manage"],
   production: ["standards.manage", "files.upload", "assets.manage"],
   quality: ["files.upload", "quality.review"],
   system: ["accounts.manage", "system.manage"],
 };
 export const permissionAllowedForRole = (role: unknown, key: string) => Boolean(rolePermissionAllowlist[String(role)]?.includes(key));
 export function accountPermissionValues(value: unknown): Record<AccountPermissionKey, boolean> | null {
-  if (!value || typeof value !== "object" || accountPermissionKeys.some(key => typeof (value as Row)[key] !== "boolean")) return null;
-  return Object.fromEntries(accountPermissionKeys.map(key => [key, (value as Row)[key]])) as Record<AccountPermissionKey, boolean>;
+  if (!value || typeof value !== "object" || accountPermissionKeys.some(key => !(key === "integrations.hubspot.bind" && !(key in value)) && typeof (value as Row)[key] !== "boolean")) return null;
+  return Object.fromEntries(accountPermissionKeys.map(key => [key, (value as Row)[key] === true])) as Record<AccountPermissionKey, boolean>;
 }
 
 // Display guidance only. Authorization and data ownership remain server-enforced.
@@ -50,6 +51,10 @@ export const accountPermissionGuidance: Record<AccountPermissionKey, { purpose: 
   "requests.create": {
     purpose: ["补充本人负责的历史项目需求及附件，不授予立项权限。", "Update owned legacy project briefs and attachments; this does not allow project creation."],
     disabled: ["无法补充或调整需要此权限的历史项目资料与附件。", "Updates to legacy briefs and attachments requiring this permission are unavailable."],
+  },
+  "integrations.hubspot.bind": {
+    purpose: ["在负责项目内核验并绑定历史工单，另需项目管理权限。", "Verify and link historical tickets within managed projects."],
+    disabled: ["历史工单绑定未授权。", "Historical ticket linking is disabled."],
   },
   "projects.manage": {
     purpose: ["在项目负责人职责范围内立项、维护需求并分配人员；仍受项目状态与交接规则约束。", "Create projects, maintain briefs and assign people within the project manager's scope; workflow and handover rules still apply."],

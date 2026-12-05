@@ -1,5 +1,5 @@
 import mysql, { type Pool, type PoolConnection, type ResultSetHeader, type RowDataPacket } from 'mysql2/promise';
-import type { Database, DatabaseStatement, DatabaseResult } from '../database.ts';
+import type { Database, DatabaseStatement, DatabaseResult, NativeBatchHook } from '../database.ts';
 import { mysqlOptions } from './config.ts';
 import { lex, word, identifier, quote, param, matching, findTop, split, bindTokens, render, substituted, type Token, type Value } from './sql.ts';
 import snapshot from "./schema-contract.json" with { type: 'json' };
@@ -13,19 +13,21 @@ export class MySqlDatabase implements Database {
     readonly pool: Pool;
     constructor(options = mysqlOptions()) { this.pool = mysql.createPool(options); }
     prepare(sql: string) { return new Statement(this, sql, []); }
-    async acquireBatchLock(c: PoolConnection) {
-        const [[row]] = await c.query<RowDataPacket[]>("SELECT GET_LOCK(CONCAT(DATABASE(), ':lifewood-batch'),30) AS acquired");
+    async acquireBatchLock(c: PoolConnection, waitSeconds = 30) {
+        if (!Number.isInteger(waitSeconds) || waitSeconds < 1 || waitSeconds > 30)
+            throw new RangeError('Invalid batch lock wait');
+        const [[row]] = await c.query<RowDataPacket[]>("SELECT GET_LOCK(CONCAT(DATABASE(), ':lifewood-batch'),?) AS acquired", [waitSeconds]);
         if (row.acquired !== 1)
             throw Object.assign(Error('Database batch lock timed out'), { code: 'MYSQL_BATCH_BUSY' });
     }
     async releaseBatchLock(c: PoolConnection) { await c.query("DO RELEASE_LOCK(CONCAT(DATABASE(), ':lifewood-batch'))"); }
-    async transaction<T>(work: (connection: PoolConnection, state: State) => Promise<T>) {
+    async transaction<T>(work: (connection: PoolConnection, state: State) => Promise<T>, waitSeconds = 30) {
         const c = await this.pool.getConnection();
         let locked = false;
         try {
             // Preserve the application batch ordering across every Node pool/process.
             // This prevents range-lock/upsert lock upgrades from racing; no transaction is retried.
-            await this.acquireBatchLock(c);
+            await this.acquireBatchLock(c, waitSeconds);
             locked = true;
             await c.query('SET NAMES utf8mb4 COLLATE utf8mb4_0900_bin');
             await c.query("SET SESSION sql_mode='STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,ANSI_QUOTES,NO_BACKSLASH_ESCAPES,PIPES_AS_CONCAT'");
@@ -50,11 +52,19 @@ export class MySqlDatabase implements Database {
         }
     }
     async batch<T = Record<string, unknown>>(statements: DatabaseStatement[]): Promise<DatabaseResult<T>[]> {
-        return this.transaction(async (c, state) => { const out = []; for (const s of statements) {
+        return this.atomicBatch<T>(statements);
+    }
+    async atomicBatch<T = Record<string, unknown>>(statements: DatabaseStatement[], before?: NativeBatchHook, after?: NativeBatchHook): Promise<DatabaseResult<T>[]> {
+        return this.transaction(async (c, state) => {
+          await before?.(c);
+          const out = []; for (const s of statements) {
             if (!(s instanceof Statement) || s.owner !== this)
                 throw Error('Foreign database statement');
             out.push(await this.execute(c, s, state));
-        } return out as DatabaseResult<T>[]; });
+          }
+          await after?.(c);
+          return out as DatabaseResult<T>[];
+        });
     }
     async exec(sql: string) { await this.batch([this.prepare(sql)]); return { count: 1, duration: 0 }; }
     async close() { await this.pool.end(); }

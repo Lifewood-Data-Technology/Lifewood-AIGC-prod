@@ -1,0 +1,372 @@
+import { randomUUID } from "node:crypto";
+import type { PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
+import { hubspotSql as sql } from "./hubspot-sql.ts";
+import { canCloseHubSpotStage, describeHubSpotTicket, hashHubSpotProperties, hubspotPropertyNames, hubspotStageName, mapHubSpotLanguage } from "../lib/hubspot-contract.ts";
+export interface HubSpotConfig {
+  portalId:string;pipelineId:string;timeZone:string;
+  companyClients:Readonly<Record<string,string>>;ownerEmails:Readonly<Record<string,string>>;
+  integrationSourceId?:string;createEnabled?:boolean;uniqueRequestPropertyVerified?:boolean;noteEnabled?:boolean;workbenchOrigin?:string;
+}
+export interface HubSpotHistoryEntry {value:string|null;timestamp:string;sourceType:string;sourceId:string}
+export interface HubSpotTicket {
+  id:string;portalId:string;archived:boolean;properties:Record<string,string|null>;primaryCompanyId:string|null;
+  propertiesWithHistory?:Record<string,HubSpotHistoryEntry[]>;
+}
+export interface HubSpotDatabase {transaction<T>(work:(c:PoolConnection)=>Promise<T>):Promise<T>}
+type Bind=string|number|Buffer|null;
+export async function hsRows(c:PoolConnection,statement:string,...values:Bind[]) {
+  return (await c.execute<RowDataPacket[]>(statement,values))[0];
+}
+export async function hsWrite(c:PoolConnection,statement:string,...values:Bind[]) {
+  return (await c.execute<ResultSetHeader>(statement,values))[0];
+}
+export function one(header:ResultSetHeader) {
+  if(header.affectedRows!==1) throw Object.assign(Error("HubSpot version changed"),{status:409});
+}
+export async function hsNow(c:PoolConnection) {return Number((await hsRows(c,sql.K01))[0].now_ms)}
+export async function hsConnection(c:PoolConnection,config:HubSpotConfig) {
+  const [row]=await hsRows(c,sql.C01);
+  if(!row || row.portal_id!==config.portalId || row.pipeline_id!==config.pipelineId) throw Object.assign(Error("HubSpot connection identity mismatch"),{status:503});
+  return row;
+}
+export async function ownedConnection(c:PoolConnection,config:HubSpotConfig,owner:string) {
+  const conn=await hsConnection(c,config),now=await hsNow(c);
+  if(conn.mode==="off" || conn.lease_owner!==owner || Number(conn.lease_until_ms)<=now) throw Object.assign(Error("HubSpot lease expired"),{status:409});
+  return {conn,now};
+}
+export async function hsAudit(c:PoolConnection,action:string,subject:string,details:string,at:string) {
+  await hsWrite(c,"INSERT INTO audit_logs (action,actor_email,subject,details,created_at) VALUES (?,'hubspot:ticket',?,?,?)",action,subject,details,at);
+}
+export function validHubSpotId(id:unknown):id is string {return typeof id==="string" && /^[1-9]\d{0,254}$/.test(id)}
+export function ticketIds(ticket:HubSpotTicket) {
+  const ids=[ticket.id,...(ticket.properties.hs_merged_object_ids||"").split(";").map(s=>s.trim()).filter(Boolean)];
+  if(ids.length>256 || !ids.every(validHubSpotId)) throw Error("Invalid HubSpot aliases");
+  return [...new Set(ids)];
+}
+export function dateInstant(raw:unknown) {
+  if(typeof raw!=="string" || !raw) return NaN;
+  if(/^\d{13}$/.test(raw)) return Number(raw);
+  const match=/^(\d{4}-\d{2}-\d{2})(?:T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2}))?$/.exec(raw);
+  if(!match) return NaN;
+  const day=Date.parse(match[1]);
+  return Number.isFinite(day) && new Date(day).toISOString().slice(0,10)===match[1] ? Date.parse(raw):NaN;
+}
+export function calendarDay(raw:string|null|undefined,zone:string) {
+  const ms=dateInstant(raw);
+  if(!Number.isFinite(ms)) return null;
+  if(raw?.length===10) return raw;
+  const parts=new Intl.DateTimeFormat("en-CA",{timeZone:zone,year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(ms);
+  return ["year","month","day"].map(k=>parts.find(p=>p.type===k)!.value).join("-");
+}
+function mapValue(mapping:Readonly<Record<string,string>>,key:string|null|undefined) {
+  return key && Object.hasOwn(mapping,key) ? mapping[key]:null;
+}
+export function intakeFields(ticket:HubSpotTicket,config:HubSpotConfig,now:number) {
+  const p=ticket.properties,flags:string[]=[],language=mapHubSpotLanguage(p.aigc_language??""),due=calendarDay(p.target_completion_date,config.timeZone);
+  if(language.flag) flags.push(language.flag);
+  if(!language.code && !p.aigc_language) flags.push("missing_language");
+  if(!due) flags.push("missing_due_date");
+  if(due && due<calendarDay(new Date(now).toISOString(),config.timeZone)!) flags.push("past_due_date");
+  const q=p.planned_video_quantity;
+  if(q==null || q==="" || Number(q)===0) flags.push("missing_quantity");
+  else if(!/^\d+$/.test(q) || Number(q)>30) flags.push("invalid_quantity");
+  const stage=hubspotStageName(p.hs_pipeline_stage??"");
+  if(!stage) flags.push("unknown_stage");
+  if(stage==="On Hold") flags.push("external_hold");
+  if(stage==="Rework") flags.push("external_rework");
+  return {flags,stage,due,language:language.code,title:p.subject||`Ticket ${ticket.id}`,requirements:describeHubSpotTicket(p).text,
+    client:mapValue(config.companyClients,ticket.primaryCompanyId),owner:mapValue(config.ownerEmails,p.hubspot_owner_id)};
+}
+const scopeLock="SELECT 1 AS locked FROM business_deletion_locks WHERE scope_id=? OR scope_id=? LIMIT 1 FOR UPDATE";
+const liveSales="SELECT email FROM accounts WHERE email=? AND access_group='client' AND status='active' AND must_change_password=0 AND NOT EXISTS (SELECT 1 FROM account_permissions d WHERE d.account_email=accounts.email AND d.permission_key='requests.create' AND d.allowed=0) FOR UPDATE";
+const reviewPm="SELECT account.email FROM accounts account WHERE account.access_group='project' AND account.status='active' AND account.must_change_password=0 AND NOT EXISTS (SELECT 1 FROM account_permissions denied WHERE denied.account_email=account.email AND denied.permission_key='projects.manage' AND denied.allowed=0) ORDER BY account.last_sign_in DESC,account.email LIMIT 1";
+const notifyPm="INSERT INTO notifications(id,recipient_email,type,title_zh,title_en,body_zh,body_en,target_type,target_id,is_read,created_at,actor_email,actor_name,actor_role,event_action) VALUES(?,?,'project_request','新项目需求待受理','New project request','请核对 HubSpot 工单。','Review the incoming HubSpot ticket.','request',?,0,?,'hubspot:ticket','HubSpot','integration','project_request.submitted')";
+export async function carryHubSpotDocuments(c:PoolConnection,requestId:string,oldRevision:number,newRevision:number,time:string) {
+  for(const doc of await hsRows(c,sql.B05,requestId,oldRevision))
+    one(await hsWrite(c,sql.B09,randomUUID(),newRevision,time,doc.id,requestId,oldRevision));
+}
+export function requestSnapshot(row:RowDataPacket|undefined) {
+  if(!row) return null;
+  return Object.fromEntries(["title","requirements","due_date","language_codes","videos_json","revision","plan_version"].map(key=>[key,row[key]]));
+}
+export function safeTicket(ticket:HubSpotTicket) {
+  const keys=[...hubspotPropertyNames,"hs_lastmodifieddate","hs_merged_object_ids","createdate","aigc_request_id"];
+  const properties=Object.fromEntries(keys.filter(k=>Object.hasOwn(ticket.properties,k)).map(k=>[k,ticket.properties[k]]));
+  return {id:ticket.id,portalId:ticket.portalId,archived:ticket.archived,primaryCompanyId:ticket.primaryCompanyId,properties};
+}
+const currentState=(state:string,head:unknown)=>(state==="synced" || state==="outbox_pending") ? (head==null ? "synced":"outbox_pending"):state;
+export async function updateHubSpotLink(c:PoolConnection,link:RowDataPacket,patch:Record<string,Bind>) {
+  const n={...link,...patch};
+  one(await hsWrite(c,sql.L06,n.external_object_id,n.hs_merged_object_ids,n.client_id,n.request_id,n.project_id,n.language_project_id,currentState(n.sync_state,link.head_sequence_no),n.external_due_date,n.raw_snapshot_json,n.conflict_snapshot_json,n.intake_flags_json,n.inbound_sync_hash,n.last_outbound_hash,n.remote_modified_ms,n.base_request_revision,n.base_plan_version,link.id,link.revision));
+}
+export async function lockTicketAliases(c:PoolConnection,connectionId:string,ids:string[]) {
+  const owners=new Set<string>();
+  let tombstone=false;
+  for(const id of ids) {
+    if((await hsRows(c,sql.T01,id)).length) tombstone=true;
+    const [a]=await hsRows(c,sql.L01,connectionId,"ticket",id);
+    if(a) owners.add(a.link_id);
+  }
+  const links:RowDataPacket[]=[];
+  for(const id of [...owners].sort()) {
+    const [link]=await hsRows(c,sql.L02,id);
+    if(!link || link.connection_id!==connectionId) throw Error("HubSpot alias ownership mismatch");
+    links.push(link);
+  }
+  return {links,tombstone};
+}
+export async function persistTicketAliases(c:PoolConnection,conn:string,linkId:string,ids:string[],old:RowDataPacket[]) {
+  for(const a of old) if(a.alias_kind==="primary" && a.external_object_id!==ids[0]) one(await hsWrite(c,sql.A02,"merged",a.id,linkId,"primary"));
+  for(const id of ids) {
+    const a=old.find(o=>o.external_object_id===id),kind=id===ids[0]?"primary":"merged";
+    if(!a) one(await hsWrite(c,sql.A01,randomUUID(),conn,id,linkId,kind));
+    else if(kind==="primary" && a.alias_kind!=="primary") one(await hsWrite(c,sql.A02,kind,a.id,linkId,a.alias_kind));
+  }
+}
+export async function advanceHubSpotHead(c:PoolConnection,link:RowDataPacket,state=String(link.sync_state)) {
+  const lowerBound = link.head_sequence_no == null ? "0" : (BigInt(link.head_sequence_no) - BigInt(1)).toString();
+  const [next]=await hsRows(c,sql.J12,link.id,lowerBound),head=next?.sequence_no??null;
+  one(await hsWrite(c,sql.L11,head,currentState(state,head),link.id,link.head_sequence_no));
+}
+export async function freezeHubSpotJobs(c:PoolConnection,link:RowDataPacket,state:string) {
+  await hsWrite(c,sql.J06,link.id); await hsWrite(c,sql.J09,link.id);
+  await advanceHubSpotHead(c,link,state);
+}
+export async function applyHubSpotLifecycle(c:PoolConnection,scope:{clientId?:string,requestId?:string,projectId?:string,taskIds?:ReadonlySet<string>},action:"pause"|"prepare_delete"|"delete",time:string) {
+  // Historical schemas also run this hook. Use the text protocol so the schema
+  // probe does not allocate a prepared statement on every pooled connection.
+  const [tables] = await c.query<RowDataPacket[]>(`SELECT TABLE_TYPE AS kind FROM information_schema.TABLES
+    WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('hubspot_connections','hubspot_object_links')`);
+  if (tables.length === 0) return;
+  if (tables.length !== 2 || tables.some(table => table.kind !== "BASE TABLE"))
+    throw new Error("Incomplete HubSpot 0014 schema for business lifecycle");
+  await hsRows(c,sql.C01);
+  for(const ref of await hsRows(c,sql.L07,scope.clientId??null,scope.requestId??null,scope.projectId??null)) {
+    const [link]=await hsRows(c,sql.L02,ref.id);
+    if(scope.taskIds && link.language_project_id && !scope.taskIds.has(link.language_project_id))continue;
+    if(action==="pause" && link.sync_state==="history_only")continue;
+    if(scope.taskIds && !link.language_project_id){
+      if(action==="prepare_delete"){
+        if(link.sync_state!=="history_only")await freezeHubSpotJobs(c,link,"pending_review");
+        if((await hsRows(c,sql.J10,link.id)).length)throw Object.assign(Error("Reconcile the whole-project Ticket before changing its scope"),{status:409});
+      }
+      continue;
+    }
+    await freezeHubSpotJobs(c,link,"paused_recycled");
+    if(action==="pause") continue;
+    if((await hsRows(c,sql.J10,link.id)).length) throw Object.assign(Error("Reconcile dispatched HubSpot work before deletion"),{status:409});
+    if(action==="prepare_delete")continue;
+    for(const alias of await hsRows(c,sql.A03,link.id)) {
+      await hsWrite(c,sql.T02,alias.external_object_id,time);
+      await hsWrite(c,sql.E05,link.connection_id,alias.external_object_id);
+    }
+    await hsWrite(c,sql.J07,link.id); await hsWrite(c,sql.A04,link.id);
+    one(await hsWrite(c,sql.L08,link.id,link.revision));
+  }
+}
+
+export async function verifiedIntake(c:PoolConnection,ticket:HubSpotTicket,config:HubSpotConfig,now:number) {
+  const f=intakeFields(ticket,config,now);
+  const [client]=f.client ? await hsRows(c,sql.B06,f.client):[];
+  const [sales]=f.owner ? await hsRows(c,liveSales,f.owner):[];
+  if(!client) {f.flags.push("missing_company");f.client=null}
+  if(!sales || (client && client.owner_email!==f.owner)) {f.flags.push("missing_owner");f.owner=null}
+  return f;
+}
+const inputKeys=["subject","content","aigc_language","aigc_video_duration","aigc_video_style","planned_video_quantity","target_completion_date","aigc_start_date","hs_ticket_priority","hubspot_owner_id"] as const;
+function changedInputs(a:HubSpotTicket|undefined,b:HubSpotTicket) {
+  return inputKeys.filter(k=>!a || Object.hasOwn(a.properties,k)!==Object.hasOwn(b.properties,k) || a.properties[k]!==b.properties[k]);
+}
+export async function reviseFromHubSpot(c:PoolConnection,request:RowDataPacket,ticket:HubSpotTicket,config:HubSpotConfig,nowMs:number,priorTicket?:HubSpotTicket) {
+  const f=await verifiedIntake(c,ticket,config,nowMs);
+  if(!f.client || !f.owner || !f.due || !f.language || f.client!==request.client_id || f.owner!==request.sales_email || request.project_id || request.status!=="submitted") throw Object.assign(Error("HubSpot intake requires review"),{status:409});
+  const old=Number(request.revision),rev=old+1,now=new Date(nowMs).toISOString(),changed=changedInputs(priorTicket,ticket);
+  const originalPlan=JSON.parse(request.planning_json);
+  const plan={...originalPlan};
+  // The existing review model binds all analysis decisions to one token. A content change invalidates that token as a unit.
+  if(changed.length && Object.hasOwn(plan,"analysisToken")) { delete plan.analysisToken; delete plan.decisions }
+  if(changed.includes("target_completion_date") && plan.projectDueDate===request.due_date) delete plan.projectDueDate;
+  if(Object.hasOwn(plan,"requestRevision")) plan.requestRevision=rev;
+  const planChanged=JSON.stringify(plan)!==JSON.stringify(originalPlan);
+  const language=priorTicket && !changed.includes("aigc_language") ? request.language_codes:JSON.stringify([f.language]);
+  const titleZh=f.title===request.title ? request.title_zh:null,titleEn=f.title===request.title ? request.title_en:null;
+  const values:Bind[]=[f.title,titleZh,titleEn,language,request.videos_json,f.requirements,f.due];
+  one(await hsWrite(c,sql.B03,...values,JSON.stringify(plan),Number(planChanged),now,request.id,old,request.plan_version,request.recycle_revision));
+  one(await hsWrite(c,sql.B04,randomUUID(),request.id,rev,...values,describeHubSpotTicket(ticket.properties).source,now));
+  await carryHubSpotDocuments(c,request.id,old,rev,now);
+  await hsAudit(c,"hubspot.request_revised",request.id,JSON.stringify({revision:rev}),now);
+  return {revision:rev,planVersion:Number(request.plan_version)+Number(planChanged)};
+}
+export async function ingestHubSpotTicket(db:HubSpotDatabase,config:HubSpotConfig,owner:string,ticket:HubSpotTicket) {
+  const ids=ticketIds(ticket);
+  if(ticket.portalId!==config.portalId) throw Error("Unexpected HubSpot portal");
+  const raw=safeTicket(ticket),json=JSON.stringify(raw),p=ticket.properties;
+  const hash=Buffer.from(await hashHubSpotProperties(p),"hex"),mtime=dateInstant(p.hs_lastmodifieddate);
+  if(!Number.isFinite(mtime)) throw Error("Ticket modification time unavailable");
+  return db.transaction(async c=>{
+    const {conn,now}=await ownedConnection(c,config,owner),time=new Date(now).toISOString();
+    const {links,tombstone}=await lockTicketAliases(c,conn.id,ids);
+    if(tombstone) return "ignored_tombstone";
+    let conflictingOrigin=false;
+    // Search/webhooks can discover a successful POST before its readback. Its
+    // signed-off local request already exists. Only the sending job or J11 may
+    // attach that external identity after validating its unique request key.
+    const originKey=p.aigc_request_id;
+    if(config.uniqueRequestPropertyVerified && typeof originKey==="string" && originKey.length>0 && originKey.length<=255) {
+      const [ref]=await hsRows(c,sql.L07,null,originKey,null);
+      const [origin]=ref ? await hsRows(c,sql.L02,ref.id):[];
+      if(origin?.binding_mode==="aigc_origin" && origin.connection_id===conn.id) {
+        if(!origin.external_object_id && !links.length) return "ignored_scope";
+        if(!links.some(existing=>existing.id===origin.id)) {
+          links.push(origin);
+          conflictingOrigin=true;
+        }
+      }
+    }
+    if(links.length>1 || conflictingOrigin) {
+      for(const l of links) {
+        const flags:string[]=JSON.parse(l.intake_flags_json);
+        if(!flags.includes("merged_collision")) await updateHubSpotLink(c,l,{sync_state:l.sync_state==="staging"?"staging":"pending_review",intake_flags_json:JSON.stringify([...flags,"merged_collision"])});
+      }
+      return "conflict";
+    }
+    let link:RowDataPacket|undefined=links[0];
+    const stage=hubspotStageName(p.hs_pipeline_stage??""),mismatch=ticket.archived || p.hs_pipeline!==config.pipelineId || p.service_type!=="video_generation" || stage==="Draft";
+    if(!link && (mismatch || stage==="Completed" || !stage)) return "ignored_scope";
+    if(link && (link.sync_state==="history_only" || Number(link.remote_modified_ms)>mtime)) return "ignored_scope";
+    const oldAliases=link ? await hsRows(c,sql.A03,link.id):[];
+    for(const a of oldAliases) if(!ids.includes(a.external_object_id) && (await hsRows(c,sql.T01,a.external_object_id)).length) return "ignored_tombstone";
+    const f=await verifiedIntake(c,ticket,config,now);
+    const [request]=link?.request_id ? await hsRows(c,sql.B01,link.request_id):[];
+    const locked=await hsRows(c,scopeLock,"customer:"+(link?.client_id||f.client||""),"project:"+(link?.project_id||""));
+    const [project]=link?.project_id ? await hsRows(c,sql.B07,link.project_id):[];
+    if(locked.length || (link?.request_id && !request) || (link?.project_id && !project) || (link?.sync_state==="paused_recycled" && !f.client)) {
+      if(link && link.sync_state!=="paused_recycled") await freezeHubSpotJobs(c,link,"paused_recycled");
+      return "ignored_scope";
+    }
+    const oldRaw=link ? JSON.parse(link.raw_snapshot_json) as HubSpotTicket:undefined;
+    const priorConflict=link?.conflict_snapshot_json ? JSON.parse(link.conflict_snapshot_json):null;
+    const existingFlags:string[]=link ? JSON.parse(link.intake_flags_json):[];
+    const admissible=Boolean(f.due && f.language && f.owner && f.client && stage && !mismatch);
+    const ownershipChanged=Boolean(link?.client_id && f.client!==link.client_id || request && request.sales_email!==f.owner);
+    const diff=changedInputs(oldRaw?.properties ? oldRaw:undefined,ticket);
+    let requestId=link?.request_id??null,baseRev=link?.base_request_revision??null,basePlan=link?.base_plan_version??null;
+    let state="synced",conflict=priorConflict;
+    if(mismatch) state="paused_scope_mismatch";
+    else if(!request && !link?.project_id && !admissible) state="staging";
+    else if(!admissible || ownershipChanged || stage==="Rework" || !stage || existingFlags.includes("merged_collision")) state="pending_review";
+    if(existingFlags.includes("merged_collision")) f.flags.push("merged_collision");
+    if((state==="synced" || state==="pending_review" && stage==="Rework" && admissible && !ownershipChanged) && !request && !link?.project_id) {
+      if(stage==="Completed") {state="staging";f.flags.push("historical_completion")}
+      else {
+        requestId=randomUUID();baseRev=1;basePlan=0;
+        const [pm]=await hsRows(c,reviewPm),values:Bind[]=[f.title,null,null,JSON.stringify([f.language]),"[]",f.requirements,f.due];
+        one(await hsWrite(c,sql.B02,requestId,f.client,f.owner,...values,pm?.email??null,time,time));
+        one(await hsWrite(c,sql.B04,randomUUID(),requestId,1,...values,describeHubSpotTicket(p).source,time));
+        await hsAudit(c,"hubspot.request_submitted",requestId,JSON.stringify({revision:1}),time);
+        if(pm) one(await hsWrite(c,notifyPm,randomUUID(),pm.email,requestId,time));
+      }
+    }
+    if(link && state==="synced" && (request || link.project_id)) {
+      if(priorConflict || (link.sync_state==="pending_review" && !existingFlags.includes("external_rework"))) state="pending_review";
+      if(diff.length) {
+        if(link.project_id || !request || request.status!=="submitted" || request.project_id || link.head_sequence_no!=null ||
+          Number(request.revision)!==Number(baseRev) || Number(request.plan_version)!==Number(basePlan) || state==="pending_review") state="pending_review";
+        else {
+          const revised=await reviseFromHubSpot(c,request,ticket,config,now,oldRaw);
+          baseRev=revised.revision;basePlan=revised.planVersion;
+        }
+      }
+      if(stage==="Completed" && !link.last_outbound_hash?.equals(hash)) {state="pending_review";f.flags.push("verify_completion_receipt")}
+    }
+    if(state==="pending_review") conflict={...priorConflict,base:priorConflict?.base??oldRaw??raw,local:requestSnapshot(request),remote:raw};
+    if(ownershipChanged && link?.client_id) f.flags.push("ownership_changed");
+    const client=link?.request_id || link?.project_id ? link.client_id:f.client;
+    const patch={external_object_id:ticket.id,hs_merged_object_ids:JSON.stringify(ids.slice(1)),client_id:client,request_id:requestId,
+      sync_state:state,external_due_date:p.target_completion_date??null,raw_snapshot_json:json,conflict_snapshot_json:conflict?JSON.stringify(conflict):null,
+      intake_flags_json:JSON.stringify(f.flags),inbound_sync_hash:hash,remote_modified_ms:mtime,base_request_revision:baseRev,base_plan_version:basePlan};
+    const newLink=!link;
+    if(!link) {
+      const id=randomUUID();
+      one(await hsWrite(c,sql.L05,id,conn.id,ticket.id,client,requestId,null,null,"auto_intake",state,patch.external_due_date,json,patch.intake_flags_json,hash,mtime,baseRev,basePlan));
+      [link]=await hsRows(c,sql.L02,id);
+    }
+    await persistTicketAliases(c,conn.id,link.id,ids,oldAliases);
+    const different=Object.entries(patch).some(([k,v])=>Buffer.isBuffer(v) ? !v.equals(link![k]??Buffer.alloc(0)) : k==="sync_state" ? currentState(String(v),link!.head_sequence_no)!==link![k] : link![k]!==v);
+    if(different) await updateHubSpotLink(c,link,patch);
+    if(link.head_sequence_no!=null && (mismatch || (stage==="On Hold" && !existingFlags.includes("external_hold")))) await freezeHubSpotJobs(c,link,state);
+    if(state==="pending_review") return "conflict";
+    if(!newLink && link.last_outbound_hash?.equals(hash) && !different) return "ignored_echo";
+    return mismatch ? "ignored_scope":"applied";
+  });
+}
+export interface HubSpotCompletion {actualCompletionDate:string;acceptanceStatus:"Accepted";acceptanceDate?:string}
+export function completionProperties(proof:HubSpotCompletion) {
+  if(proof.acceptanceStatus!=="Accepted" || !/^\d{4}-\d{2}-\d{2}$/.test(proof.actualCompletionDate) || !Number.isFinite(dateInstant(proof.actualCompletionDate))) throw Error("Invalid completion receipt");
+  if(proof.acceptanceDate && (!/^\d{4}-\d{2}-\d{2}$/.test(proof.acceptanceDate) || !Number.isFinite(dateInstant(proof.acceptanceDate)) || proof.acceptanceDate<proof.actualCompletionDate)) throw Error("Invalid acceptance date");
+  return {hs_pipeline_stage:"4243065539",actual_completion_date:proof.actualCompletionDate+"T00:00:00.000Z",acceptance_status:"Accepted",...(proof.acceptanceDate?{acceptance_date:proof.acceptanceDate+"T00:00:00.000Z"}:{})};
+}
+export function operationAllowed(config:HubSpotConfig,conn:RowDataPacket,link:RowDataPacket,op:string) {
+  if(conn.mode!=="controlled_bidirectional" || !["synced","outbox_pending"].includes(link.sync_state)) return false;
+  const flags:string[]=JSON.parse(link.intake_flags_json);
+  if(["merged_collision","external_hold","external_rework","ownership_changed","unknown_stage"].some(f=>flags.includes(f))) return false;
+  if(op==="create") return config.createEnabled===true && config.uniqueRequestPropertyVerified===true && link.binding_mode==="aigc_origin" && !link.external_object_id;
+  const p=JSON.parse(link.raw_snapshot_json).properties;
+  if(!p || p.service_type!=="video_generation" || p.hs_pipeline!==config.pipelineId || !link.external_object_id) return false;
+  const stage=hubspotStageName(p.hs_pipeline_stage);
+  if(!stage || ["Draft","Rework","On Hold"].includes(stage)) return false;
+  if(op==="note") return config.noteEnabled===true && Boolean(config.workbenchOrigin);
+  return op==="patch" && (Number(conn.outbound_milestones)&1)===1 && Boolean(link.project_id) && (canCloseHubSpotStage(p.hs_pipeline_stage) || stage==="Completed");
+}
+async function enqueue(c:PoolConnection,conn:RowDataPacket,link:RowDataPacket,config:HubSpotConfig,key:string,operation:string,payload:object) {
+  if(!operationAllowed(config,conn,link,operation)) return null;
+  const [prior]=await hsRows(c,sql.J02,link.id,key);
+  const json=JSON.stringify(payload);
+  if(prior) {
+    // A receipt binds business intent. Later polling and mode changes can
+    // legitimately change the stored dispatch preconditions on a repeated call.
+    const intent=(value:string)=>{
+      const copy=JSON.parse(value);
+      delete copy.before;
+      delete copy.connectionRevision;
+      return JSON.stringify(copy);
+    };
+    if(prior.operation!==operation || intent(prior.payload_json)!==intent(json)) throw Object.assign(Error("HubSpot receipt changed"),{status:409});
+    return Number(prior.sequence_no);
+  }
+  const job=await hsWrite(c,sql.J01,link.id,key,operation,json,link.revision,await hsNow(c));
+  one(job);
+  if(link.head_sequence_no==null) one(await hsWrite(c,sql.L11,job.insertId,"outbox_pending",link.id,null));
+  return job.insertId;
+}
+export async function enqueueHubSpotCompletion(c:PoolConnection,config:HubSpotConfig,linkId:string,receiptKey:string,proof:HubSpotCompletion) {
+  const conn=await hsConnection(c,config),[link]=await hsRows(c,sql.L02,linkId);
+  if(!link || link.connection_id!==conn.id) return null;
+  completionProperties(proof);
+  return enqueue(c,conn,link,config,"deliver:"+receiptKey,"patch",{proof,connectionRevision:Number(conn.revision),projectId:link.project_id,languageProjectId:link.language_project_id,before:JSON.parse(link.raw_snapshot_json)});
+}
+export async function enqueueHubSpotNote(c:PoolConnection,config:HubSpotConfig,linkId:string,receiptId:string) {
+  if(!/^[a-f\d-]{36}$/i.test(receiptId)) throw Error("Invalid HubSpot note receipt");
+  const conn=await hsConnection(c,config),[link]=await hsRows(c,sql.L02,linkId);
+  if(!link || link.connection_id!==conn.id) return null;
+  return enqueue(c,conn,link,config,"note:"+receiptId,"note",{receiptId,before:JSON.parse(link.raw_snapshot_json)});
+}
+export async function enqueueHubSpotOrigin(c:PoolConnection,config:HubSpotConfig,requestId:string) {
+  const conn=await hsConnection(c,config);
+  if(conn.mode!=="controlled_bidirectional" || !config.createEnabled || !config.uniqueRequestPropertyVerified) return null;
+  const [req]=await hsRows(c,sql.B01,requestId);
+  if(!req || req.status!=="submitted" || req.creation_mode==="hubspot_intake") return null;
+  const [client]=await hsRows(c,sql.B06,req.client_id);
+  if(!client || client.owner_email!==req.sales_email || !(await hsRows(c,liveSales,req.sales_email)).length ||
+    (await hsRows(c,scopeLock,"customer:"+req.client_id,"project:"+(req.project_id||""))).length) return null;
+  const [ref]=await hsRows(c,sql.L07,null,requestId,null);
+  let [existing]=ref ? await hsRows(c,sql.L02,ref.id):[];
+  if(existing && (existing.connection_id!==conn.id || existing.binding_mode!=="aigc_origin")) return null;
+  if(!existing) {
+    const id=randomUUID();
+    one(await hsWrite(c,sql.L05,id,conn.id,null,req.client_id,requestId,null,null,"aigc_origin","synced",null,"{}","[]",null,null,req.revision,req.plan_version));
+    [existing]=await hsRows(c,sql.L02,id);
+  }
+  return enqueue(c,conn,existing,config,"create:"+requestId,"create",{requestId,requestRevision:req.revision});
+}
+

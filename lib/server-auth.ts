@@ -14,7 +14,7 @@ function sessionToken(request: Request) {
 function isPublicApi(request: Request, pathname: string) {
   // These exact POST handlers authenticate their raw body with a dedicated
   // service HMAC. Caller-supplied user identity headers are still removed below.
-  if (request.method === "POST" && ["/api/integrations/deseret-book/handoffs", "/api/integrations/deseret-book/events"].includes(pathname)) return true;
+  if (request.method === "POST" && ["/api/integrations/deseret-book/handoffs", "/api/integrations/deseret-book/events", "/api/integrations/hubspot/webhook"].includes(pathname)) return true;
   // Same-origin cache-only cleanup works after logout; it grants no data access.
   if (pathname === "/api/session-cache") return true;
   // Session-close authenticates its cookie + body proof itself, including beacons.

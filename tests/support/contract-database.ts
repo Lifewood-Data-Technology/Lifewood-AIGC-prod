@@ -3,17 +3,24 @@
 // deletion run against the real table set with synthetic rows only.
 import contract from "../../db/mysql/schema-contract.json" with { type: "json" };
 import { sqliteDatabase } from "./sqlite-database";
+import { createHash } from "node:crypto";
 
 type Column = { name: string; type: string; primaryKey?: boolean; notNull?: boolean; default?: unknown };
-type Table = { name: string; columns: Record<string, Column>; indexes: Record<string, { name: string; columns: string[]; isUnique: boolean; where?: string }>; checkConstraints: Record<string, { name: string; value: string }> };
+type Table = { name: string; columns: Record<string, Column>; indexes: Record<string, { name: string; columns: string[]; isUnique: boolean; where?: string }>; checkConstraints: Record<string, { name: string; value: string }>; mysqlGenerated?:Record<string,string>; compositePrimaryKeys?:Record<string,{columns:string[]}> };
 
 export function contractDatabase() {
   const db = sqliteDatabase();
+  db.sqlite.function("hubspot_hash", {deterministic:true}, value=>createHash("sha256").update(String(value)).digest());
   for (const table of Object.values(contract.tables as Record<string, Table>)) {
     const columns = Object.values(table.columns).map(column => `"${column.name}" ${column.type === "integer" ? "INTEGER" : column.type === "real" ? "REAL" : "TEXT"}` +
       `${column.primaryKey ? " PRIMARY KEY" : ""}${column.notNull ? " NOT NULL" : ""}${"default" in column ? ` DEFAULT (${String(column.default)})` : ""}`);
-    const checks = Object.values(table.checkConstraints).map(check => `CONSTRAINT "${check.name}" CHECK (${check.value})`);
-    db.sqlite.exec(`CREATE TABLE "${table.name}" (${[...columns, ...checks].join(", ")})`);
+    for (const [name,expression] of Object.entries(table.mysqlGenerated ?? {})) {
+      const normalized=expression.replace(/UNHEX\(SHA2\(CAST\((JSON_ARRAY\([\w,]+\)) AS CHAR CHARACTER SET utf8mb4\),256\)\)/gi,"hubspot_hash($1)").replace(/\bIF\(/gi,"iif(");
+      columns.push(`"${name}" BLOB GENERATED ALWAYS AS (${normalized}) STORED`);
+    }
+    const checks = Object.values(table.checkConstraints).map(check => `CONSTRAINT "${check.name}" CHECK (${check.value.replace(/\bCHAR_LENGTH\(/gi,"length(")})`);
+    const keys=Object.values(table.compositePrimaryKeys ?? {}).map(key=>"PRIMARY KEY ("+key.columns.join(",")+")");
+    db.sqlite.exec(`CREATE TABLE "${table.name}" (${[...columns, ...keys, ...checks].join(", ")})`);
     for (const index of Object.values(table.indexes))
       db.sqlite.exec(`CREATE ${index.isUnique ? "UNIQUE " : ""}INDEX "${index.name}" ON "${table.name}" (${index.columns.map(column => `"${column}"`).join(", ")})${index.where ? ` WHERE ${index.where}` : ""}`);
   }

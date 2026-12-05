@@ -1,0 +1,142 @@
+// Run from the repository root: node tests/hubspot-mysql-isolated.mjs --owned-docker
+import assert from 'node:assert/strict';
+import {createHash,randomBytes} from 'node:crypto';
+import {readMigrations} from '../scripts/mysql/migrations.mjs';
+import {runMigrations} from '../scripts/mysql-migrate.mjs';
+import {verifySchema,schemaForVersion} from '../scripts/mysql/verify-schema.mjs';
+import {verifyHubSpotRelationships} from '../scripts/mysql/verify-hubspot-schema.mjs';
+import {verifyTriggers} from '../scripts/mysql/verify-triggers.mjs';
+import {hubspotSql as sql} from '../db/hubspot-sql.ts';
+import {acknowledgeWebhookReceipts} from '../db/hubspot-webhook.ts';
+import {MySqlDatabase} from '../db/mysql/driver.ts';
+import {withOwnedMysql,tableSnapshot,triggers,seed,seedReview} from './share-review-restore-isolated.mjs';
+import {measurePressure} from './hubspot-mysql-pressure.mjs';
+
+const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
+const digest=Buffer.from(sha('owned webhook'),'hex');
+const checks=async(c,table)=>Number((await c.query('SELECT COUNT(*) n FROM '+table))[0][0].n);
+const linkArgs=(id,project=null,task=null)=>[id,'conn',id,'client',null,project,task,'manual_bind','synced',null,'{}','[]',digest,1,null,null];
+
+async function rehearsal({c,assertOwned,loopback,nativeDump,nativeImport}) {
+  await assertOwned(c);
+  const suffix=randomBytes(8).toString('hex');
+  const db='hs_src_'+suffix, target='hs_dst_'+suffix, user='hs_dml_'+suffix, password=randomBytes(32).toString('hex');
+  const old='0013', latest='0014';
+  for(const schema of [db,target]) await c.query('CREATE DATABASE '+schema+' CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin');
+  await c.query('USE '+db);
+  const migrations=await readMigrations(), base=migrations.filter(m=>m.version<=old), delta=migrations.at(-1);
+  assert.equal(delta.version,latest);
+  assert.equal(base.at(-1).digest,'9b34a55fe093a0658dc88462c259509507199fea9a31fff01d62b1f2f59f1457');
+  assert.equal(delta.statements.length,6);
+  await c.query('CREATE TABLE _lifewood_migrations(version VARCHAR(40) PRIMARY KEY,sha256 CHAR(64) NOT NULL,completed BOOLEAN NOT NULL) ENGINE=InnoDB');
+  await c.query('CREATE TABLE _lifewood_bootstrap(version VARCHAR(40) PRIMARY KEY,created_at VARCHAR(40) NOT NULL) ENGINE=InnoDB');
+  await c.query("INSERT INTO _lifewood_bootstrap VALUES('0001','2026-12-05T00:00:00Z')");
+  for(const migration of base) {
+    for(const ddl of migration.statements) await c.query(ddl);
+    await c.execute('INSERT INTO _lifewood_migrations VALUES(?,?,TRUE)',[migration.version,migration.digest]);
+  }
+  const legacy=schemaForVersion(old);
+  await seed(c,legacy);await seedReview(c,legacy);
+  await verifySchema(c,old);const oldTriggers=await triggers(c);
+  assert.equal(oldTriggers.length,76);
+  assert.equal(Object.keys(legacy.tables).length,81);
+  const counts=await tableSnapshot(c);
+  assert.equal(Object.keys(counts).length,83);
+  // First upgrade goes through the production migration runner and its ledger.
+  await c.query('ALTER TABLE _lifewood_migrations ALTER COLUMN completed SET DEFAULT FALSE');
+  await runMigrations(c);await runMigrations(c);
+  const now=await tableSnapshot(c);
+  for(const name of Object.keys(legacy.tables)) assert.deepEqual(now[name],counts[name],name);
+  assert.equal(Object.keys(now).length,89);
+  assert.deepEqual(await triggers(c),oldTriggers);
+
+  await c.query("CREATE USER '"+user+"'@'%' IDENTIFIED BY ?",[password]);
+  await c.query("GRANT SELECT,INSERT,UPDATE,DELETE ON "+db+".* TO '"+user+"'@'%'");
+  const options={...loopback,user,password,database:db,decimalNumbers:true};
+  const pressure=await measurePressure(c,options);
+  await c.execute(sql.C02,['conn','fixture','pipeline','{}']);
+  const app=new MySqlDatabase({...options,connectionLimit:3,maxPreparedStatements:128});
+  let waitMs,plans;
+  try {
+    // Use the actual driver's 2-second timeout, confirm no callback can commit after timeout.
+    await c.query("SELECT GET_LOCK(CONCAT(DATABASE(),':lifewood-batch'),0)");
+    const registered=()=>app.transaction(raw=>raw.execute(sql.E01,['e','conn','ticket','delivery',digest,1,1]),2);
+    const start=performance.now();
+    try {
+      const response=await acknowledgeWebhookReceipts(app,{portalId:'fixture'},'pipeline',[{key:'delivery',objectId:'ticket',hash:digest}]);
+      assert.equal(response.status,503);
+      assert.equal(response.headers.get('retry-after'),'2');
+    }
+    finally {waitMs=Math.round(performance.now()-start);await c.query("DO RELEASE_LOCK(CONCAT(DATABASE(),':lifewood-batch'))");}
+    assert.ok(waitMs>=1850&&waitMs<=3200,`measured lock wait ${waitMs} ms`);
+    assert.equal(await checks(c,'hubspot_webhook_events'),0);
+    const outcomes=await Promise.allSettled([registered(),registered()]);
+    assert.equal(outcomes.filter(item=>item.status==='fulfilled').length,1);
+    assert.equal(outcomes.find(item=>item.status==='rejected').reason.code,'ER_DUP_ENTRY');
+    assert.equal(await checks(c,'hubspot_webhook_events'),1);
+    assert.deepEqual((await c.execute(sql.E02,['conn','delivery']))[0][0].payload_hash,digest);
+
+    const bind=async(raw,id,project,task)=>{
+      await raw.execute(sql.L05,linkArgs(id,project,task));
+      await raw.execute(sql.A01,['alias-'+id,'conn',id,id,'primary']);
+    };
+    await app.transaction(raw=>bind(raw,'ticket','project','task'));
+    // Keep deliberate invariant violations in a transaction that always rolls back.
+    await c.beginTransaction();
+    try{
+      await bind(c,'whole','project',null);
+      await assert.rejects(verifyHubSpotRelationships(c),/whole-project overlap: project/);
+      await assert.rejects(bind(c,'whole2','project',null),{code:'ER_DUP_ENTRY'});
+    }finally{await c.rollback();}
+    await c.beginTransaction();
+    try {
+      const [{insertId}]=await c.execute(sql.J01,['ticket','fixture','patch','{}',1,0]);
+      await c.execute(sql.L11,[insertId,'synced','ticket',null]);
+      await assert.rejects(verifyHubSpotRelationships(c),/synced head: ticket/);
+      await c.execute(sql.L11,[null,'synced','ticket',insertId]);
+      await assert.rejects(verifyHubSpotRelationships(c),/unresolved head: ticket/);
+      await c.execute(sql.L11,[insertId,'outbox_pending','ticket',null]);
+      await verifyHubSpotRelationships(c);
+      await c.execute(sql.T02,['ticket','2026-12-05']);
+      plans={};
+      for (const [id,values] of Object.entries({L01:['conn','ticket','ticket'],J02:['ticket','fixture'],J03:['conn',1,1],E02:['conn','delivery'],T01:['ticket']})) {
+        const [rows]=await c.execute('EXPLAIN FORMAT=JSON '+sql[id],values);
+        plans[id]=JSON.parse(rows[0].EXPLAIN);
+        const tableNodes=[];
+        const visit=node=>{
+          if(!node || typeof node!=='object')return;
+          if(node.table_name)tableNodes.push(node);
+          for(const child of Object.values(node))visit(child);
+        };
+        visit(plans[id]);
+        const keys={L01:'uq_hs_alias',J02:'uq_hs_job',J03:'PRIMARY',E02:'uq_hs_delivery',T01:'PRIMARY'};
+        assert.ok(tableNodes.some(node=>node.key===keys[id] &&
+          ['const','eq_ref','ref'].includes(node.access_type)),id+' requires an indexed point lookup');
+      }
+    } finally {await c.rollback();}
+    // Commit one record per integration table. Both aliases and an unresolved queue head survive recovery.
+    await app.transaction(async raw=>{
+      await raw.execute(sql.A01,['merged','conn','merged-ticket','ticket','merged']);
+      const [{insertId}]=await raw.execute(sql.J01,['ticket','real-receipt','patch','{}',1,10]);
+      await raw.execute(sql.L11,[insertId,'outbox_pending','ticket',null]);
+      await raw.execute(sql.T02,['retired-ticket','2026-12-05']);
+    });
+  } finally {await app.close();}
+  await verifySchema(c,latest);await assertOwned(c);
+  const source=await tableSnapshot(c), dump=await nativeDump(db);
+  assert.ok(Buffer.isBuffer(dump)&&dump.length>1024);
+  assert.doesNotMatch(dump.toString('utf8'),/^\s*(?:USE\s|CREATE DATABASE\s|DROP DATABASE\s)/im);
+  await c.query('USE '+target);
+  assert.deepEqual(await tableSnapshot(c),{});
+  await nativeImport(target,dump);
+  await verifySchema(c,latest);await verifyTriggers(c,migrations.flatMap(m=>m.statements));
+  assert.deepEqual(await triggers(c),oldTriggers);
+  assert.deepEqual(await tableSnapshot(c),source);
+  const [history]=await c.query('SELECT version,sha256,completed FROM _lifewood_migrations ORDER BY version');
+  assert.deepEqual(history.map(row=>[row.version,row.sha256,row.completed]),migrations.map(m=>[m.version,m.digest,1]));
+  return {mysql:'8.4.13',from:old,to:latest,tables:89,businessTables:87,triggers:76,ddlParts:6,migrations:history,lockWaitMs:waitMs,
+    pressure,plans,dumpBytes:dump.length,dumpSha256:sha(dump),sourceTargetMatched:true};
+}
+
+try {console.log(JSON.stringify(await withOwnedMysql(rehearsal)));}
+catch (error) {console.error('HubSpot isolated rehearsal failed.',error.code??error.name,error.message);process.exitCode=1;}

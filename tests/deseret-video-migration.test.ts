@@ -20,8 +20,8 @@ it("reads a single frozen aspect verbatim with only outer whitespace trimmed", (
 });
 
 it("registers 0012 with one atomic ALTER and preserves all historical schema shapes", async () => {
-  assert.equal(currentSchemaVersion, "0013");
-  assert.equal(migrationNames.at(-2), "0012-deseret-video-provenance.sql");
+  assert.ok(currentSchemaVersion >= "0012");
+  assert.equal(migrationNames[11], "0012-deseret-video-provenance.sql");
   const migration = (await readMigrations()).find(row => row.version === "0012")!;
   assert.match(migration.digest, /^[a-f0-9]{64}$/);
   assert.equal(migration.statements.length, 1);

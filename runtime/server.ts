@@ -14,7 +14,10 @@ import { directUploadService } from '../db/direct-upload';
 import {createUploadFinalizer} from '../db/direct-upload-finalizer';
 import { browserVideoGuard } from './browser-video-guard';
 import { startDeseretIntegrationMaintenance } from './deseret-integration-maintenance';
+import { createHubSpotTransport,readHubSpotConfig } from './hubspot-transport';
+import { startHubSpotSync } from './hubspot-sync';
 import { readPublicIngress, publicRequestContext, removeProxyHeaders } from './public-ingress';
+import { verifiedIngress } from './verified-ingress';
 import {readTrustedProxy,trustedProxyRequest} from './trusted-proxy';
 loadEnvironment();
 const trustedProxy=readTrustedProxy();
@@ -50,7 +53,7 @@ const handleRequest: RequestListener = async (req, res) => {
         // Static assets contain no authenticated data. Do not serve arbitrary build files.
         if (!pathname.startsWith('/api/') && await tryServeStatic(req, res, resolve('dist-mysql/client'), pathname, true, undefined, { 'x-content-type-options': 'nosniff' }))
             return;
-        const response = await authenticatedResponse(request, env.DB, verifiedPublic?.clientIp ?? proxyContext?.clientIp ?? req.socket.remoteAddress ?? '127.0.0.1', r => businessLifecycleResponse(r, env.DB, fetchHandler));
+        const response = await authenticatedResponse(request, env.DB, verifiedPublic?.clientIp ?? proxyContext?.clientIp ?? req.socket.remoteAddress ?? '127.0.0.1', r => verifiedIngress.run(Boolean(verifiedPublic), () => businessLifecycleResponse(r, env.DB, fetchHandler)));
         await sendOpenResponse(secureResponse(response, request), req, res, sendWebResponse);
     }
     catch (error) {
@@ -79,6 +82,9 @@ const directCleanup = setInterval(()=>{
 },60000);
 directCleanup?.unref();
 const stopDeseretIntegration = startDeseretIntegrationMaintenance();
+const hubspotConfig=readHubSpotConfig();
+const stopHubspot=hubspotConfig ? startHubSpotSync({db:env.DB,config:hubspotConfig,
+    transport:createHubSpotTransport(hubspotConfig,process.env.HUBSPOT_ACCESS_TOKEN || '')}) : null;
 let closing = false;
 for (const signal of ['SIGINT', 'SIGTERM'] as const)
     process.on(signal, () => {
@@ -86,5 +92,5 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const)
         closing = true;
         clearInterval(directCleanup);
         stopDeseretIntegration();
-        void closeHttpListeners(servers).then(() => shutdown()).then(() => process.exit(0)).catch(() => process.exit(1));
+        void Promise.all([closeHttpListeners(servers),stopHubspot?.()]).then(() => shutdown()).then(() => process.exit(0)).catch(() => process.exit(1));
     });

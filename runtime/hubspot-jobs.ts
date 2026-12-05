@@ -1,0 +1,269 @@
+import { randomUUID } from "node:crypto";
+import type { PoolConnection, RowDataPacket } from "mysql2/promise";
+import { hubspotSql as sql } from "../db/hubspot-sql.ts";
+import { readHubSpotDeliveryProof } from "../db/hubspot-delivery.ts";
+import { canCloseHubSpotStage, hashHubSpotProperties, hubspotLanguageForCode, hubspotPropertyNames } from "../lib/hubspot-contract.ts";
+import { advanceHubSpotHead,completionProperties,dateInstant,hsAudit,hsConnection,hsNow,hsRows,hsWrite,lockTicketAliases,one,operationAllowed,ownedConnection,persistTicketAliases,requestSnapshot,safeTicket,ticketIds,updateHubSpotLink,validHubSpotId,type HubSpotCompletion,type HubSpotConfig,type HubSpotDatabase,type HubSpotTicket } from "../db/hubspot-integration.ts";
+
+export interface HubSpotTransport {
+  page(input:{windowStart:number;upper:number;after:string|null},signal:AbortSignal):Promise<{ids:string[];after:string|null}>;
+  read(id:string,signal:AbortSignal):Promise<HubSpotTicket>;
+  complete(id:string,properties:Record<string,string>,signal:AbortSignal):Promise<void>;
+  prepareCreate?(signal:AbortSignal):Promise<void>;
+  create?(properties:Record<string,string>,signal:AbortSignal,primaryCompanyId:string):Promise<{id:string}>;
+  findByRequestId?(requestId:string,signal:AbortSignal):Promise<HubSpotTicket[]>;
+  note?(ticketId:string,receiptId:string,deepLink:string,signal:AbortSignal):Promise<{id:string}>;
+  findNoteReceipt?(ticketId:string,receiptId:string,signal:AbortSignal):Promise<string[]>;
+}
+export interface HubSpotWorkerOptions {db:HubSpotDatabase;config:HubSpotConfig;transport:HubSpotTransport}
+export class HubSpotRejectedWrite extends Error {
+  readonly status:number;readonly code:string;readonly correlationId:string;readonly retryAfter?:string;
+  constructor(status:number,code:string,correlationId:string,retryAfter?:string) {
+    super("HubSpot rejected this write");this.status=status;this.code=code;this.correlationId=correlationId;this.retryAfter=retryAfter;
+  }
+}
+export function retryAt(now:number,attempt:number,retryAfter?:string) {
+  const server=retryAfter && /^\d+$/.test(retryAfter) ? now+Number(retryAfter)*1000:Date.parse(retryAfter||"");
+  return Math.max(now+Math.min(900000,1000*2**Math.max(0,Math.min(attempt-1,10))),Number.isFinite(server)?server:0)+Math.floor(Math.random()*250);
+}
+const deadline=()=>AbortSignal.timeout(10000);
+export function sameTicketScope(a:HubSpotTicket,b:HubSpotTicket) {
+  return a.id===b.id && a.portalId===b.portalId && a.archived===b.archived && a.primaryCompanyId===b.primaryCompanyId &&
+    JSON.stringify(ticketIds(a).sort())===JSON.stringify(ticketIds(b).sort());
+}
+const dateFields=new Set(["actual_completion_date","acceptance_date"]);
+function sameValue(key:string,actual:string|null|undefined,expected:string) {
+  return dateFields.has(key) ? Number.isFinite(dateInstant(actual)) && dateInstant(actual)===dateInstant(expected) : actual===expected;
+}
+export function provesCompletion(before:HubSpotTicket,after:HubSpotTicket,proof:HubSpotCompletion,config:HubSpotConfig,dispatched:number) {
+  if(!sameTicketScope(before,after) || after.archived || !config.integrationSourceId) return false;
+  const expected:Record<string,string>=completionProperties(proof),history=after.propertiesWithHistory;
+  const baseTime=dateInstant(before.properties.hs_lastmodifieddate),end=dateInstant(after.properties.hs_lastmodifieddate);
+  if(!history || !Number.isFinite(baseTime) || !Number.isFinite(end) || end<dispatched || end<=baseTime) return false;
+  for(const key of [...hubspotPropertyNames,"hs_merged_object_ids"]) {
+    const old=before.properties[key],now=after.properties[key],written=Object.hasOwn(expected,key);
+    if(written ? !sameValue(key,now,expected[key]) : Object.hasOwn(before.properties,key)!==Object.hasOwn(after.properties,key) || old!==now) return false;
+    const records=history[key];
+    // Require history for all fields we wrote and all keys defining the object's business scope.
+    const mandatory=written || ["hs_pipeline","hs_pipeline_stage","service_type","hubspot_owner_id","hs_merged_object_ids"].includes(key);
+    if(!records && mandatory) return false;
+    if(!records) continue;
+    if(records.some(entry=>!Number.isFinite(dateInstant(entry.timestamp)))) return false;
+    const baseline=records.filter(e=>dateInstant(e.timestamp)<=baseTime).sort((a,b)=>dateInstant(b.timestamp)-dateInstant(a.timestamp));
+    if(old!=null && old!=="" && (!baseline.length || baseline[0].value!==old)) return false;
+    if(baseline.length>1 && baseline[0].timestamp===baseline[1].timestamp) return false;
+    const recent=records.filter(e=>dateInstant(e.timestamp)>baseTime);
+    if(!recent.length) {if(written && !sameValue(key,old,expected[key])) return false;continue}
+    if(!written || recent.length!==1) return false;
+    const [v]=recent,at=dateInstant(v.timestamp);
+    if(v.sourceType!=="INTEGRATION" || v.sourceId!==config.integrationSourceId || at<dispatched || at>end || !sameValue(key,v.value,expected[key])) return false;
+  }
+  return true;
+}
+function completedMatches(ticket:HubSpotTicket,proof:HubSpotCompletion) {
+  return Object.entries(completionProperties(proof)).every(([k,v])=>sameValue(k,ticket.properties[k],v));
+}
+async function liveScope(c:PoolConnection,link:RowDataPacket) {
+  if(!link.client_id || !(await hsRows(c,sql.B06,link.client_id)).length) return false;
+  if((await hsRows(c,"SELECT scope_id FROM business_deletion_locks WHERE scope_id=? OR scope_id=? LIMIT 1 FOR UPDATE","customer:"+link.client_id,"project:"+(link.project_id||""))).length) return false;
+  if(link.project_id) {
+    const [project]=await hsRows(c,sql.B07,link.project_id);
+    if(!project || project.client_id!==link.client_id) return false;
+    if(link.language_project_id && !(await hsRows(c,sql.B08,link.language_project_id,link.project_id)).length) return false;
+  }
+  return true;
+}
+async function assertRemoteIdentity(c:PoolConnection,conn:RowDataPacket,link:RowDataPacket,ticket:HubSpotTicket,config:HubSpotConfig,creating=false) {
+  if(ticket.portalId!==config.portalId || ticket.archived || ticket.properties.hs_pipeline!==config.pipelineId || ticket.properties.service_type!=="video_generation" ||
+    (!creating && ticket.id!==link.external_object_id) || !ticket.primaryCompanyId || !Object.hasOwn(config.companyClients,ticket.primaryCompanyId) || config.companyClients[ticket.primaryCompanyId]!==link.client_id) return false;
+  if(creating) {
+    const [r]=await hsRows(c,sql.B01,link.request_id),owner=ticket.properties.hubspot_owner_id;
+    if(!r || r.client_id!==link.client_id || !owner || !Object.hasOwn(config.ownerEmails,owner) || config.ownerEmails[owner]!==r.sales_email) return false;
+    const [client]=await hsRows(c,sql.B06,link.client_id);
+    if(!client || client.owner_email!==r.sales_email) return false;
+  }
+  const {tombstone,links}=await lockTicketAliases(c,conn.id,ticketIds(ticket));
+  if(tombstone || links.some(l=>l.id!==link.id) || (!creating && !links.length)) return false;
+  for(const alias of await hsRows(c,sql.A03,link.id)) if((await hsRows(c,sql.T01,alias.external_object_id)).length) return false;
+  return true;
+}
+async function recordEcho(c:PoolConnection,link:RowDataPacket,ticket:HubSpotTicket) {
+  const hash=Buffer.from(await hashHubSpotProperties(ticket.properties),"hex"),ids=ticketIds(ticket);
+  await persistTicketAliases(c,link.connection_id,link.id,ids,await hsRows(c,sql.A03,link.id));
+  await updateHubSpotLink(c,link,{external_object_id:ticket.id,hs_merged_object_ids:JSON.stringify(ids.slice(1)),
+    inbound_sync_hash:hash,last_outbound_hash:hash,remote_modified_ms:dateInstant(ticket.properties.hs_lastmodifieddate),raw_snapshot_json:JSON.stringify(safeTicket(ticket))});
+}
+async function pendingWriteReview(c:PoolConnection,link:RowDataPacket,code:string,remote?:HubSpotTicket) {
+  const previous=link.conflict_snapshot_json?JSON.parse(link.conflict_snapshot_json):{};
+  const raw=JSON.parse(link.raw_snapshot_json);
+  const [local]=link.request_id ? await hsRows(c,sql.B01,link.request_id):[];
+  await updateHubSpotLink(c,link,{sync_state:"pending_review",intake_flags_json:JSON.stringify([...new Set([...JSON.parse(link.intake_flags_json),code])]),
+    conflict_snapshot_json:JSON.stringify({...previous,base:previous.base??raw,local:requestSnapshot(local),remote:remote?safeTicket(remote):previous.remote??raw,writeResult:code,writeOnly:previous.writeOnly??(!link.conflict_snapshot_json && link.sync_state!=="pending_review")})});
+}
+function confirmedRejection(e:HubSpotRejectedWrite) {
+  const codes:Record<number,string[]>={429:["RATE_LIMIT","RATE_LIMITS"],401:["INVALID_AUTHENTICATION","EXPIRED_AUTHENTICATION"],
+    403:["MISSING_SCOPES","FORBIDDEN"],400:["VALIDATION_ERROR"],422:["VALIDATION_ERROR"]};
+  return codes[e.status]?.includes(e.code) && /^[\w-]{1,128}$/.test(e.correlationId);
+}
+export async function dispatchHubSpotHead(options:HubSpotWorkerOptions,owner:string) {
+  const {db,config,transport}=options,token=randomUUID();
+  const claimed=await db.transaction(async c=>{
+    const {conn,now}=await ownedConnection(c,config,owner),[candidate]=await hsRows(c,sql.J03,conn.id,now,now);
+    if(!candidate) return null;
+    const [link]=await hsRows(c,sql.L02,candidate.link_id);
+    one(await hsWrite(c,sql.J04,token,now+60000,candidate.sequence_no,now,now));
+    const [job]=await hsRows(c,sql.J02,link.id,candidate.idempotency_key);
+    if(job.state!=="running" || job.lease_owner!==token) return {done:true as const};
+    return {done:false as const,job,link};
+  });
+  if(!claimed) return false;
+  if(claimed.done) return true;
+  const {job,link}=claimed,payload=JSON.parse(job.payload_json),op=job.operation as string;
+  let before:HubSpotTicket|undefined,created:HubSpotTicket|undefined,lookupMatch=false;
+  let readError=false;
+  try {
+    if(op==="create") {
+      if(transport.findByRequestId) {
+        await transport.prepareCreate?.(deadline());
+        const matches=await transport.findByRequestId(payload.requestId,deadline());
+        if(matches.length>1) readError=true;
+        if(matches.length===1) {created=matches[0];lookupMatch=true}
+      }
+    } else before=await transport.read(link.external_object_id,deadline());
+  } catch {readError=true}
+  const decision=await db.transaction(async c=>{
+    const {conn,now}=await ownedConnection(c,config,owner),[l]=await hsRows(c,sql.L02,link.id),[j]=await hsRows(c,sql.J02,l.id,job.idempotency_key);
+    if(j.lease_owner!==token || j.state!=="running" || Number(j.lease_until_ms)<=now || j.dispatched_ms!=null) return null;
+    const stop=async(state:string,code:string)=>{
+      one(await hsWrite(c,sql.J05,state,code,null,retryAt(now,Number(j.attempts)),j.sequence_no,token,now));
+      if(state==="superseded") await advanceHubSpotHead(c,l);
+      if(state==="blocked" && !["paused_scope_mismatch","paused_recycled","history_only","staging"].includes(l.sync_state)) {
+        await pendingWriteReview(c,l,code,before);
+      }
+      return null;
+    };
+    if(op==="patch" && conn.mode==="controlled_bidirectional" && (Number(conn.outbound_milestones)&1)===0) return stop("superseded","MILESTONE_DISABLED");
+    if(!operationAllowed(config,conn,l,op) || Number(j.expected_revision)!==Number(l.revision) || !(await liveScope(c,l))) return stop("blocked","LOCAL_SCOPE_CHANGED");
+    if(readError) return stop(Number(j.attempts)>=8?"blocked":"retry","PREFLIGHT_READ_FAILED");
+    let properties:Record<string,string>={};
+    let primaryCompanyId:string|null=null;
+    if(op==="create") {
+      const [r]=await hsRows(c,sql.B01,l.request_id);
+      if(!r || r.status!=="submitted" || r.revision!==payload.requestRevision || r.client_id!==l.client_id || !transport.create || !transport.findByRequestId) return stop("blocked","CREATE_UNAVAILABLE");
+      const [client]=await hsRows(c,sql.B06,l.client_id);
+      const [sales]=await hsRows(c,"SELECT email FROM accounts WHERE email=? AND access_group='client' AND status='active' AND must_change_password=0 AND NOT EXISTS (SELECT 1 FROM account_permissions d WHERE d.account_email=accounts.email AND d.permission_key='requests.create' AND d.allowed=0) FOR UPDATE",r.sales_email);
+      if(!sales || client.owner_email!==r.sales_email) return stop("blocked","CREATE_OWNER_CHANGED");
+      const companyIds=Object.keys(config.companyClients).filter(id=>config.companyClients[id]===r.client_id);
+      const owners=Object.keys(config.ownerEmails).filter(id=>config.ownerEmails[id]===r.sales_email);
+      if(companyIds.length!==1 || owners.length!==1 || !validHubSpotId(companyIds[0]) || !validHubSpotId(owners[0])) return stop("blocked","CREATE_MAPPING_AMBIGUOUS");
+      primaryCompanyId=companyIds[0];
+      if(lookupMatch && created) {
+        if(created.properties.aigc_request_id!==r.id || !(await assertRemoteIdentity(c,conn,l,created,config,true))) return stop("blocked","CREATE_ID_CONFLICT");
+        await recordEcho(c,l,created);
+        return stop("superseded","ALREADY_CREATED");
+      }
+      properties={aigc_request_id:r.id,subject:r.title,hubspot_owner_id:owners[0],service_type:"video_generation",hs_pipeline:config.pipelineId,hs_pipeline_stage:"4243065534",target_completion_date:r.due_date+"T00:00:00.000Z"};
+      const codes:unknown=JSON.parse(r.language_codes);
+      const language=Array.isArray(codes) && codes.length===1 && typeof codes[0]==="string" ? hubspotLanguageForCode(codes[0]):null;
+      if(language) properties.aigc_language=language;
+    } else {
+      if(!before || !(await assertRemoteIdentity(c,conn,l,before,config))) return stop("blocked","REMOTE_SCOPE_CHANGED");
+      const prior=payload.before as HubSpotTicket;
+      const unchanged=sameTicketScope(prior,before) && prior.properties.hs_lastmodifieddate===before.properties.hs_lastmodifieddate && await hashHubSpotProperties(prior.properties)===await hashHubSpotProperties(before.properties);
+      if(op==="patch") {
+        const [revocation]=await hsRows(c,"SELECT id FROM audit_logs WHERE action='hubspot.connection.changed' AND JSON_UNQUOTE(JSON_EXTRACT(details,'$.proposal.portalId'))=? AND JSON_UNQUOTE(JSON_EXTRACT(details,'$.proposal.pipelineId'))=? AND CAST(JSON_EXTRACT(details,'$.proposal.previousMask') AS UNSIGNED) & 1 AND (CAST(JSON_EXTRACT(details,'$.proposal.mask') AS UNSIGNED) & 1)=0 AND CAST(JSON_EXTRACT(details,'$.result.revision') AS UNSIGNED)>? LIMIT 1",config.portalId,config.pipelineId,Number(payload.connectionRevision??0));
+        if(revocation) return stop("superseded","POLICY_REVIEW_REQUIRED");
+        const proof=await readHubSpotDeliveryProof(c,l.project_id,l.language_project_id,payload.proof.acceptanceDate);
+        if(!proof || proof.actualCompletionDate!==payload.proof.actualCompletionDate || proof.acceptanceStatus!=="Accepted" || proof.acceptanceDate!==payload.proof.acceptanceDate || l.project_id!==payload.projectId || l.language_project_id!==payload.languageProjectId) return stop("blocked","DELIVERY_RECEIPT_CHANGED");
+        if(before.properties.hs_pipeline_stage==="4243065539") {
+          if(!completedMatches(before,proof) || !sameTicketScope(prior,before)) return stop("blocked","COMPLETED_CONFLICT");
+          return stop("superseded","ALREADY_COMPLETED");
+        }
+        if(!unchanged || !canCloseHubSpotStage(before.properties.hs_pipeline_stage??"")) return stop("blocked","REMOTE_STAGE_CHANGED");
+        properties=completionProperties(proof);
+      } else if(op!=="note" || !unchanged || !transport.note || !/^[a-f\d-]{36}$/i.test(payload.receiptId)) return stop("blocked","NOTE_UNAVAILABLE");
+    }
+    one(await hsWrite(c,sql.J08,now,l.external_object_id,j.sequence_no,token,now));
+    return {at:now,properties,primaryCompanyId};
+  });
+  if(!decision) return true;
+  let observed:HubSpotTicket|undefined,resultId:string|null=null,applied=false,rejected:HubSpotRejectedWrite|undefined;
+  try {
+    if(op==="patch") await transport.complete(link.external_object_id,decision.properties,deadline());
+    else if(op==="create") resultId=(await transport.create!(decision.properties,deadline(),decision.primaryCompanyId!)).id;
+    else resultId=(await transport.note!(link.external_object_id,payload.receiptId,new URL("/?project="+encodeURIComponent(link.project_id||"")+"&receipt="+payload.receiptId,config.workbenchOrigin).href,deadline())).id;
+  } catch(e) {if(e instanceof HubSpotRejectedWrite) rejected=e}
+  if(!rejected) try {
+    if(op==="patch") {observed=await transport.read(link.external_object_id,deadline());applied=provesCompletion(before!,observed,payload.proof,config,decision.at)}
+    else if(op==="create" && validHubSpotId(resultId)) {observed=await transport.read(resultId,deadline());applied=observed.id===resultId && observed.properties.aigc_request_id===payload.requestId}
+    else if(op==="note") applied=validHubSpotId(resultId);
+  } catch {applied=false}
+  await db.transaction(async c=>{
+    const conn=await hsConnection(c,config),now=await hsNow(c),[l]=await hsRows(c,sql.L02,link.id),[j]=await hsRows(c,sql.J02,link.id,job.idempotency_key);
+    if(!l || !j || j.lease_owner!==token || j.state!=="running" || Number(j.lease_until_ms)<=now || Number(j.dispatched_ms)!==decision.at) return;
+    if(rejected && confirmedRejection(rejected)) {
+      const state=rejected.status===429?"retry":"blocked",code="HTTP_"+rejected.status;
+      const out=await hsWrite(c,sql.J13,state,code,retryAt(now,j.attempts,rejected.retryAfter),j.sequence_no,token,now,decision.at);
+      if(out.affectedRows) {
+        await hsAudit(c,"hubspot.write_rejected",String(j.sequence_no),JSON.stringify({dispatchedMs:decision.at,status:rejected.status,code:rejected.code,correlationId:rejected.correlationId}),new Date(now).toISOString());
+        if(state==="blocked") await pendingWriteReview(c,l,code,before);
+      }
+      return;
+    }
+    if(applied && observed) applied=await assertRemoteIdentity(c,conn,l,observed,config,op==="create");
+    const code=applied?"APPLIED_VERIFIED":op==="patch"?"PATCH_READBACK":"REMOTE_OUTCOME_UNKNOWN";
+    one(await hsWrite(c,sql.J05,applied?"applied":"uncertain",code,validHubSpotId(resultId)?resultId:null,now,j.sequence_no,token,now));
+    if(applied && observed) await recordEcho(c,l,observed);
+    if(applied) await advanceHubSpotHead(c,l);
+    else await pendingWriteReview(c,l,code,observed);
+  });
+  return true;
+}
+
+export async function reconcileLink(options:HubSpotWorkerOptions,linkId:string,authorize:(c:PoolConnection,link:RowDataPacket)=>Promise<void>) {
+  const {db,config,transport}=options;
+  const work=await db.transaction(async c=>{
+    const conn=await hsConnection(c,config),[link]=await hsRows(c,sql.L02,linkId);
+    if(!link || link.connection_id!==conn.id) throw Object.assign(Error("HubSpot link unavailable"),{status:404});
+    await authorize(c,link);
+    const jobs=await hsRows(c,sql.J10,link.id);
+    return {link,job:jobs.find(j=>String(j.sequence_no)===String(link.head_sequence_no))};
+  });
+  if(!work.job) return {reconciled:0};
+  const {link,job}=work,payload=JSON.parse(job.payload_json);
+  let observed:HubSpotTicket|undefined,remoteId:string|null=null;
+  if(job.operation==="patch") {
+    observed=await transport.read(link.external_object_id,deadline());
+    if(!provesCompletion(payload.before,observed,payload.proof,config,Number(job.dispatched_ms))) return {reconciled:0};
+    remoteId=observed.id;
+  } else if(job.operation==="create" && transport.findByRequestId) {
+    const matches=await transport.findByRequestId(payload.requestId,deadline());
+    if(matches.length!==1 || matches[0].properties.aigc_request_id!==payload.requestId) return {reconciled:0};
+    observed=matches[0];remoteId=observed.id;
+  } else if(job.operation==="note" && transport.findNoteReceipt) {
+    const matches=await transport.findNoteReceipt(link.external_object_id,payload.receiptId,deadline());
+    if(matches.length!==1) return {reconciled:0};
+    remoteId=matches[0];
+  }
+  if(!validHubSpotId(remoteId)) return {reconciled:0};
+  return db.transaction(async c=>{
+    const conn=await hsConnection(c,config),[l]=await hsRows(c,sql.L02,linkId);
+    if(!l || l.connection_id!==conn.id || l.revision!==link.revision) throw Object.assign(Error("HubSpot link changed"),{status:409});
+    await authorize(c,l);
+    if(observed && !(await assertRemoteIdentity(c,conn,l,observed,config,job.operation==="create"))) return {reconciled:0};
+    const changed=await hsWrite(c,sql.J11,"applied",remoteId,"APPLIED_RECONCILED",job.sequence_no,l.id,job.dispatched_ms,job.result_code);
+    if(!changed.affectedRows) return {reconciled:0};
+    if(observed) await recordEcho(c,l,observed);
+    const [fresh]=await hsRows(c,sql.L02,l.id);
+    const flags:string[]=JSON.parse(fresh.intake_flags_json);
+    const cleared=flags.filter(f=>!["REMOTE_OUTCOME_UNKNOWN","PATCH_READBACK"].includes(f));
+    const dispute=fresh.conflict_snapshot_json ? JSON.parse(fresh.conflict_snapshot_json):null;
+    const solelyThisWrite=!dispute || (dispute.writeOnly && ["REMOTE_OUTCOME_UNKNOWN","PATCH_READBACK"].includes(dispute.writeResult) && !dispute.changeRequest);
+    const canClear=(cleared.length!==flags.length || dispute?.writeOnly) && solelyThisWrite && !cleared.some(f=>["merged_collision","external_hold","external_rework","unknown_stage","ownership_changed"].includes(f));
+    if(cleared.length!==flags.length || canClear) await updateHubSpotLink(c,fresh,{intake_flags_json:JSON.stringify(cleared),conflict_snapshot_json:canClear?null:fresh.conflict_snapshot_json});
+    await advanceHubSpotHead(c,l,canClear?"synced":l.sync_state);
+    await hsAudit(c,"hubspot.reconciled",String(job.sequence_no),JSON.stringify({operation:job.operation,dispatchedMs:job.dispatched_ms,result:"applied"}),new Date(await hsNow(c)).toISOString());
+    return {reconciled:1};
+  });
+}
+

@@ -104,7 +104,7 @@ export async function rehearse({c,assertOwned,nativeDump,nativeImport}) {
   await assertOwned(c);
   const [[version]]=await c.query('SELECT VERSION() AS version,@@innodb_page_size AS pageBytes');
   assert.match(version.version,/^8\./);assert.equal(Number(version.pageBytes),16384);
-  const migrations=await readMigrations(),statements=migrations.flatMap(m=>m.statements);
+  const migrations=(await readMigrations()).filter(m=>m.version<='0013'),statements=migrations.flatMap(m=>m.statements);
   assert.equal(migrations.at(-1).version,'0013');
   await c.query('CREATE DATABASE '+src+' CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin');
   await c.query('CREATE DATABASE '+dst+' CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin');
@@ -176,12 +176,12 @@ export async function rehearse({c,assertOwned,nativeDump,nativeImport}) {
 
 
 const dumpOptions=['--single-transaction','--quick','--hex-blob','--no-tablespaces','--set-gtid-purged=OFF','--triggers','--routines','--events','--default-character-set=utf8mb4','--skip-add-drop-table','--skip-add-locks','--skip-lock-tables'];
-export {dumpOptions};
+export {dumpOptions, tableSnapshot, triggers, seed, seedReview, insert};
 
 // Docker wrapper uses an already-installed exact-version image and the same loopback/tmpfs
 // pattern as the repository's mysql-project-deletion-rule-isolated suite. Native dump/import
 // use only the container's local socket. No operational env or external object store is loaded.
-async function standalone(){
+export async function withOwnedMysql(drill = rehearse){
   assert.deepEqual(process.argv.slice(2),['--owned-docker']);
   const owner=randomUUID(),name='lw-review-restore-'+owner,secret=randomBytes(30).toString('hex');
   const cleanEnv=Object.fromEntries(Object.entries(process.env).filter(([k])=>/^(PATH|PATHEXT|USERPROFILE|HOME|SystemRoot|WINDIR|TEMP|TMP|LANG|LOCALAPPDATA|APPDATA|PROGRAMDATA)$/i.test(k)));
@@ -220,7 +220,7 @@ async function standalone(){
       assert.equal(s.hostname,'lw-'+owner);assert.equal(s.datadir,'/var/lib/mysql/');assert.equal(s.version,'8.4.13');
     };
     const native=(bin,args,input)=>docker(['exec','-i','--env','MYSQL_PWD',id,bin,'--no-defaults','--protocol=SOCKET','--user=root',...args],input,{MYSQL_PWD:secret});
-    const result=await rehearse({c,assertOwned,
+    const result=await drill({c,assertOwned, loopback:{host:'127.0.0.1',port,charset:'utf8mb4_bin'},
       nativeDump:db=>native('mysqldump',[...dumpOptions,db]),
       nativeImport:(db,bytes)=>native('mysql',['--binary-mode=1','--batch','--local-infile=0','--default-character-set=utf8mb4',db],bytes)});
     return result;
@@ -230,6 +230,6 @@ async function standalone(){
   }
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href){
-  try{console.log(JSON.stringify(await standalone()));}
+  try{console.log(JSON.stringify(await withOwnedMysql()));}
   catch(e){console.error('Restore rehearsal failed:',e.code||e.name,String(e.message||'').slice(0,350));process.exitCode=1;}
 }

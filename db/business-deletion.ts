@@ -5,6 +5,7 @@ import { guardedMutation } from "./mutation-guard";
 import { PublicError } from "../lib/security-controls";
 import {uploadClaimActive,uploadClaimInterrupted} from '../lib/direct-upload-state';
 import { integrationDeletionInventory } from "./deseret-integration-deletion";
+import { applyHubSpotLifecycle } from "./hubspot-integration";
 
 /** `video` and `language` delete one video or one language version inside a project; the parent stays. */
 export type DeletionTarget = { kind: "customer" | "project" | "video" | "language"; id: string };
@@ -630,7 +631,10 @@ export function createBusinessDeletionService(deps: {
       // Hand-over targets: still live, and not under deletion, when the files move (their scopes are never locked here).
       const targets = current.rehome.map(item => ({ sql: `EXISTS(SELECT 1 FROM aigc_folders WHERE id=? AND language_project_id=? AND deleted_at IS NULL) AND EXISTS(SELECT 1 FROM language_projects WHERE id=?) AND NOT EXISTS(SELECT 1 FROM business_deletion_locks WHERE ${inList("scope_id")})`,
         values: [item.toFolderId, item.toTaskId, item.toTaskId, idList([`language:${item.toTaskId}`, `video:${item.toVideoId}`])] }));
-      await guardedMutation(db, [authority.condition, ...targets.map(item => item.sql)].join(" AND "), [...authority.values, ...targets.flatMap(item => item.values)], statements);
+      const hsScope=request.kind==="customer"?{clientId:request.id}:request.kind==="project"?{projectId:request.id}:{
+        projectId:current.summary.parentProjectId,taskIds:new Set(current.records.filter(r=>r.table==="language_projects").map(r=>String(r.selector.id)))};
+      await guardedMutation(db, [authority.condition, ...targets.map(item => item.sql)].join(" AND "), [...authority.values, ...targets.flatMap(item => item.values)], statements,
+        {before:c=>applyHubSpotLifecycle(c,hsScope,"prepare_delete",now)});
     } catch (error) {
       await db.batch([db.prepare("DELETE FROM business_deletion_locks WHERE job_id=? AND EXISTS(SELECT 1 FROM business_deletion_jobs WHERE id=? AND state='preparing')").bind(request.submissionId, request.submissionId), db.prepare("UPDATE business_deletion_jobs SET state='rejected',last_error='PREPARATION_FAILED',updated_at=? WHERE id=? AND state='preparing'").bind(new Date().toISOString(), request.submissionId)]);
       throw error;
@@ -699,7 +703,9 @@ export function createBusinessDeletionService(deps: {
           ];
         })() : []),
         prepareAuditStatement(db, "INSERT INTO audit_logs(action,actor_email,subject,details,created_at) VALUES('business.permanent_delete_completed',?,?,?,?)").bind(email, job.target_id, JSON.stringify({ jobId, kind: job.target_kind, counts: JSON.parse(job.summary_json) }), new Date().toISOString()),
-      ]);
+      ],{before:c=>applyHubSpotLifecycle(c,job.target_kind==="customer"?{clientId:String(job.target_id)}:
+        job.target_kind==="project"?{projectId:String(job.target_id)}:{projectId:JSON.parse(job.summary_json).parentProjectId,
+          taskIds:new Set(records.filter(r=>r.table_name==="language_projects").map(r=>String(JSON.parse(String(r.selector_json)).id)))},"delete",now)});
     } catch (error) {
       await db.prepare("UPDATE business_deletion_jobs SET state='failed',lease_id=NULL,last_error=?,updated_at=? WHERE id=? AND lease_id=?").bind(error instanceof PublicError ? error.code ?? "DELETION_REJECTED" : "DELETION_CLEANUP_FAILED", new Date().toISOString(), jobId, lease).run();
       throw error;

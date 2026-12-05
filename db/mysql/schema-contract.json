@@ -7628,6 +7628,863 @@
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "checkConstraints": {}
+    },
+    "hubspot_connections": {
+      "name": "hubspot_connections",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "portal_id": {
+          "name": "portal_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "pipeline_id": {
+          "name": "pipeline_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "mode": {
+          "name": "mode",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(32)"
+        },
+        "outbound_milestones": {
+          "name": "outbound_milestones",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "tinyint unsigned",
+          "default": 1
+        },
+        "cursor_json": {
+          "name": "cursor_json",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "longtext"
+        },
+        "lease_owner": {
+          "name": "lease_owner",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "lease_until_ms": {
+          "name": "lease_until_ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false,
+          "mysqlType": "bigint"
+        },
+        "revision": {
+          "name": "revision",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "bigint",
+          "default": 1
+        },
+        "singleton": {
+          "name": "singleton",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "tinyint",
+          "default": 1
+        }
+      },
+      "indexes": {
+        "uq_hs_singleton": {
+          "name": "uq_hs_singleton",
+          "columns": [
+            "singleton"
+          ],
+          "isUnique": true
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "checkConstraints": {
+        "hubspot_connections_chk_1": {
+          "name": "hubspot_connections_chk_1",
+          "value": "singleton=1"
+        },
+        "hubspot_connections_chk_2": {
+          "name": "hubspot_connections_chk_2",
+          "value": "mode IN ('off','readonly_poll','controlled_bidirectional')"
+        },
+        "hubspot_connections_chk_3": {
+          "name": "hubspot_connections_chk_3",
+          "value": "outbound_milestones BETWEEN 0 AND 7"
+        },
+        "hubspot_connections_chk_4": {
+          "name": "hubspot_connections_chk_4",
+          "value": "JSON_VALID(cursor_json) AND revision>0"
+        },
+        "hubspot_connections_chk_5": {
+          "name": "hubspot_connections_chk_5",
+          "value": "(lease_owner IS NULL) = (lease_until_ms IS NULL)"
+        }
+      },
+      "mysqlGenerated": {}
+    },
+    "hubspot_object_links": {
+      "name": "hubspot_object_links",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "connection_id": {
+          "name": "connection_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "external_object_type": {
+          "name": "external_object_type",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(32)",
+          "default": "'ticket'"
+        },
+        "external_object_id": {
+          "name": "external_object_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "hs_merged_object_ids": {
+          "name": "hs_merged_object_ids",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "longtext",
+          "default": "'[]'"
+        },
+        "client_id": {
+          "name": "client_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "request_id": {
+          "name": "request_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "project_id": {
+          "name": "project_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "language_project_id": {
+          "name": "language_project_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "head_sequence_no": {
+          "name": "head_sequence_no",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false,
+          "mysqlType": "bigint"
+        },
+        "binding_mode": {
+          "name": "binding_mode",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(32)"
+        },
+        "sync_state": {
+          "name": "sync_state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(32)"
+        },
+        "external_due_date": {
+          "name": "external_due_date",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "raw_snapshot_json": {
+          "name": "raw_snapshot_json",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "longtext"
+        },
+        "conflict_snapshot_json": {
+          "name": "conflict_snapshot_json",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false,
+          "mysqlType": "longtext"
+        },
+        "intake_flags_json": {
+          "name": "intake_flags_json",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "longtext"
+        },
+        "inbound_sync_hash": {
+          "name": "inbound_sync_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false,
+          "mysqlType": "binary(32)"
+        },
+        "last_outbound_hash": {
+          "name": "last_outbound_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false,
+          "mysqlType": "binary(32)"
+        },
+        "remote_modified_ms": {
+          "name": "remote_modified_ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false,
+          "mysqlType": "bigint"
+        },
+        "base_request_revision": {
+          "name": "base_request_revision",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false,
+          "mysqlType": "bigint"
+        },
+        "base_plan_version": {
+          "name": "base_plan_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false,
+          "mysqlType": "bigint"
+        },
+        "revision": {
+          "name": "revision",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "bigint",
+          "default": 1
+        }
+      },
+      "indexes": {
+        "uq_hs_scope": {
+          "name": "uq_hs_scope",
+          "columns": [
+            "__uq_scope"
+          ],
+          "isUnique": true
+        },
+        "uq_hs_origin": {
+          "name": "uq_hs_origin",
+          "columns": [
+            "__uq_origin"
+          ],
+          "isUnique": true
+        },
+        "uq_hs_request": {
+          "name": "uq_hs_request",
+          "columns": [
+            "request_id"
+          ],
+          "isUnique": true
+        },
+        "ix_hs_project_scope": {
+          "name": "ix_hs_project_scope",
+          "columns": [
+            "project_id",
+            "language_project_id"
+          ],
+          "isUnique": false
+        },
+        "ix_hs_head": {
+          "name": "ix_hs_head",
+          "columns": [
+            "head_sequence_no"
+          ],
+          "isUnique": false
+        },
+        "ix_hs_links": {
+          "name": "ix_hs_links",
+          "columns": [
+            "connection_id",
+            "sync_state",
+            "id"
+          ],
+          "isUnique": false
+        },
+        "ix_hs_customer": {
+          "name": "ix_hs_customer",
+          "columns": [
+            "client_id"
+          ],
+          "isUnique": false
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "checkConstraints": {
+        "hubspot_object_links_chk_1": {
+          "name": "hubspot_object_links_chk_1",
+          "value": "external_object_type='ticket' AND revision>0"
+        },
+        "hubspot_object_links_chk_2": {
+          "name": "hubspot_object_links_chk_2",
+          "value": "external_object_id IS NOT NULL OR (binding_mode='aigc_origin' AND request_id IS NOT NULL)"
+        },
+        "hubspot_object_links_chk_3": {
+          "name": "hubspot_object_links_chk_3",
+          "value": "language_project_id IS NULL OR project_id IS NOT NULL"
+        },
+        "hubspot_object_links_chk_4": {
+          "name": "hubspot_object_links_chk_4",
+          "value": "head_sequence_no IS NULL OR head_sequence_no>0"
+        },
+        "hubspot_object_links_chk_5": {
+          "name": "hubspot_object_links_chk_5",
+          "value": "sync_state<>'staging' OR (request_id IS NULL AND project_id IS NULL)"
+        },
+        "hubspot_object_links_chk_6": {
+          "name": "hubspot_object_links_chk_6",
+          "value": "binding_mode<>'aigc_origin' OR request_id IS NOT NULL"
+        },
+        "hubspot_object_links_chk_7": {
+          "name": "hubspot_object_links_chk_7",
+          "value": "binding_mode IN ('auto_intake','manual_bind','aigc_origin')"
+        },
+        "hubspot_object_links_chk_8": {
+          "name": "hubspot_object_links_chk_8",
+          "value": "sync_state IN ('synced','pending_review','paused_scope_mismatch','outbox_pending','error','history_only','paused_recycled','staging')"
+        },
+        "hubspot_object_links_chk_9": {
+          "name": "hubspot_object_links_chk_9",
+          "value": "JSON_VALID(raw_snapshot_json) AND JSON_VALID(intake_flags_json) AND JSON_VALID(hs_merged_object_ids)"
+        },
+        "hubspot_object_links_chk_10": {
+          "name": "hubspot_object_links_chk_10",
+          "value": "conflict_snapshot_json IS NULL OR JSON_VALID(conflict_snapshot_json)"
+        },
+        "hubspot_object_links_chk_11": {
+          "name": "hubspot_object_links_chk_11",
+          "value": "sync_state<>'history_only' OR (binding_mode='manual_bind' AND project_id IS NOT NULL)"
+        }
+      },
+      "mysqlGenerated": {
+        "__uq_scope": "IF(project_id IS NULL,NULL,UNHEX(SHA2(CAST(JSON_ARRAY(connection_id,project_id,language_project_id) AS CHAR CHARACTER SET utf8mb4),256)))",
+        "__uq_origin": "IF(binding_mode='aigc_origin',UNHEX(SHA2(CAST(JSON_ARRAY(connection_id,request_id) AS CHAR CHARACTER SET utf8mb4),256)),NULL)"
+      }
+    },
+    "hubspot_object_aliases": {
+      "name": "hubspot_object_aliases",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "connection_id": {
+          "name": "connection_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "external_object_type": {
+          "name": "external_object_type",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(32)"
+        },
+        "external_object_id": {
+          "name": "external_object_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "link_id": {
+          "name": "link_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "alias_kind": {
+          "name": "alias_kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(32)"
+        }
+      },
+      "indexes": {
+        "uq_hs_alias": {
+          "name": "uq_hs_alias",
+          "columns": [
+            "__uq_alias"
+          ],
+          "isUnique": true
+        },
+        "uq_hs_primary": {
+          "name": "uq_hs_primary",
+          "columns": [
+            "__uq_primary"
+          ],
+          "isUnique": true
+        },
+        "ix_hs_alias_link": {
+          "name": "ix_hs_alias_link",
+          "columns": [
+            "link_id",
+            "alias_kind"
+          ],
+          "isUnique": false
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "checkConstraints": {
+        "hubspot_object_aliases_chk_1": {
+          "name": "hubspot_object_aliases_chk_1",
+          "value": "alias_kind IN ('primary','merged') AND external_object_type='ticket' AND CHAR_LENGTH(external_object_id)>0"
+        }
+      },
+      "mysqlGenerated": {
+        "__uq_alias": "UNHEX(SHA2(CAST(JSON_ARRAY(connection_id,external_object_type,external_object_id) AS CHAR CHARACTER SET utf8mb4),256))",
+        "__uq_primary": "IF(alias_kind='primary',UNHEX(SHA2(CAST(JSON_ARRAY(link_id) AS CHAR CHARACTER SET utf8mb4),256)),NULL)"
+      }
+    },
+    "hubspot_sync_jobs": {
+      "name": "hubspot_sync_jobs",
+      "columns": {
+        "sequence_no": {
+          "name": "sequence_no",
+          "type": "integer",
+          "primaryKey": true,
+          "notNull": true,
+          "autoincrement": true,
+          "mysqlType": "bigint"
+        },
+        "link_id": {
+          "name": "link_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "idempotency_key": {
+          "name": "idempotency_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "operation": {
+          "name": "operation",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(32)"
+        },
+        "payload_json": {
+          "name": "payload_json",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "longtext"
+        },
+        "expected_revision": {
+          "name": "expected_revision",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "bigint"
+        },
+        "state": {
+          "name": "state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(32)",
+          "default": "'pending'"
+        },
+        "attempts": {
+          "name": "attempts",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "bigint",
+          "default": 0
+        },
+        "next_ms": {
+          "name": "next_ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "bigint"
+        },
+        "lease_owner": {
+          "name": "lease_owner",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "lease_until_ms": {
+          "name": "lease_until_ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false,
+          "mysqlType": "bigint"
+        },
+        "dispatched_ms": {
+          "name": "dispatched_ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false,
+          "mysqlType": "bigint"
+        },
+        "remote_object_id": {
+          "name": "remote_object_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "result_code": {
+          "name": "result_code",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false,
+          "mysqlType": "varchar(64)"
+        }
+      },
+      "indexes": {
+        "uq_hs_job": {
+          "name": "uq_hs_job",
+          "columns": [
+            "__uq_job"
+          ],
+          "isUnique": true
+        },
+        "ix_hs_job_due": {
+          "name": "ix_hs_job_due",
+          "columns": [
+            "state",
+            "next_ms",
+            "sequence_no"
+          ],
+          "isUnique": false
+        },
+        "ix_hs_job_order": {
+          "name": "ix_hs_job_order",
+          "columns": [
+            "link_id",
+            "sequence_no"
+          ],
+          "isUnique": false
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "checkConstraints": {
+        "hubspot_sync_jobs_chk_1": {
+          "name": "hubspot_sync_jobs_chk_1",
+          "value": "dispatched_ms IS NULL OR dispatched_ms>=0"
+        },
+        "hubspot_sync_jobs_chk_2": {
+          "name": "hubspot_sync_jobs_chk_2",
+          "value": "remote_object_id IS NULL OR (dispatched_ms IS NOT NULL AND CHAR_LENGTH(remote_object_id)>0)"
+        },
+        "hubspot_sync_jobs_chk_3": {
+          "name": "hubspot_sync_jobs_chk_3",
+          "value": "result_code IS NULL OR CHAR_LENGTH(result_code)>0"
+        },
+        "hubspot_sync_jobs_chk_4": {
+          "name": "hubspot_sync_jobs_chk_4",
+          "value": "state NOT IN ('uncertain','applied','not_applied') OR (dispatched_ms IS NOT NULL AND result_code IS NOT NULL)"
+        },
+        "hubspot_sync_jobs_chk_5": {
+          "name": "hubspot_sync_jobs_chk_5",
+          "value": "state NOT IN ('pending','retry','blocked','superseded') OR dispatched_ms IS NULL"
+        },
+        "hubspot_sync_jobs_chk_6": {
+          "name": "hubspot_sync_jobs_chk_6",
+          "value": "operation IN ('create','patch','note')"
+        },
+        "hubspot_sync_jobs_chk_7": {
+          "name": "hubspot_sync_jobs_chk_7",
+          "value": "state IN ('pending','running','retry','applied','superseded','uncertain','blocked','not_applied')"
+        },
+        "hubspot_sync_jobs_chk_8": {
+          "name": "hubspot_sync_jobs_chk_8",
+          "value": "(state='running') = (lease_owner IS NOT NULL) AND (lease_owner IS NULL) = (lease_until_ms IS NULL)"
+        },
+        "hubspot_sync_jobs_chk_9": {
+          "name": "hubspot_sync_jobs_chk_9",
+          "value": "expected_revision>0 AND attempts>=0 AND JSON_VALID(payload_json)"
+        }
+      },
+      "mysqlGenerated": {
+        "__uq_job": "UNHEX(SHA2(CAST(JSON_ARRAY(link_id,idempotency_key) AS CHAR CHARACTER SET utf8mb4),256))"
+      }
+    },
+    "hubspot_webhook_events": {
+      "name": "hubspot_webhook_events",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "connection_id": {
+          "name": "connection_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "external_object_id": {
+          "name": "external_object_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "event_key": {
+          "name": "event_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "payload_hash": {
+          "name": "payload_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "binary(32)"
+        },
+        "received_ms": {
+          "name": "received_ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "bigint"
+        },
+        "next_ms": {
+          "name": "next_ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "bigint"
+        },
+        "attempts": {
+          "name": "attempts",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "bigint",
+          "default": 0
+        },
+        "state": {
+          "name": "state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(32)"
+        }
+      },
+      "indexes": {
+        "uq_hs_delivery": {
+          "name": "uq_hs_delivery",
+          "columns": [
+            "__uq_delivery"
+          ],
+          "isUnique": true
+        },
+        "ix_hs_event_due": {
+          "name": "ix_hs_event_due",
+          "columns": [
+            "connection_id",
+            "state",
+            "next_ms"
+          ],
+          "isUnique": false
+        },
+        "ix_hs_event_ticket": {
+          "name": "ix_hs_event_ticket",
+          "columns": [
+            "connection_id",
+            "external_object_id"
+          ],
+          "isUnique": false
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "checkConstraints": {
+        "hubspot_webhook_events_chk_1": {
+          "name": "hubspot_webhook_events_chk_1",
+          "value": "attempts>=0 AND state IN ('received','applied','ignored_echo','ignored_scope','ignored_tombstone','conflict','failed')"
+        }
+      },
+      "mysqlGenerated": {
+        "__uq_delivery": "UNHEX(SHA2(CAST(JSON_ARRAY(connection_id,event_key) AS CHAR CHARACTER SET utf8mb4),256))"
+      }
+    },
+    "hubspot_deleted_tombstones": {
+      "name": "hubspot_deleted_tombstones",
+      "columns": {
+        "external_object_type": {
+          "name": "external_object_type",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(32)"
+        },
+        "external_object_id": {
+          "name": "external_object_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "deleted_at": {
+          "name": "deleted_at",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {
+        "PRIMARY": {
+          "name": "PRIMARY",
+          "columns": [
+            "external_object_type",
+            "external_object_id"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "checkConstraints": {
+        "hubspot_deleted_tombstones_chk_1": {
+          "name": "hubspot_deleted_tombstones_chk_1",
+          "value": "external_object_type='ticket' AND CHAR_LENGTH(external_object_id)>0"
+        }
+      },
+      "mysqlGenerated": {}
     }
   }
 }
