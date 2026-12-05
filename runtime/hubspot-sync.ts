@@ -115,9 +115,10 @@ async function pollRun(state:State,owner:string) {
   }
 }
 function schedule(s:State,ms:number) {
-  if(s.stopping || s.failures>=8) return;
+  if(s.stopping) return;
   if(s.timer) clearTimeout(s.timer);
-  s.timer=setTimeout(()=>{void launch(s).catch(()=>{s.failures++;schedule(s,retryAt(Date.now(),s.failures)-Date.now())})},ms);
+  const waitMs=Math.min(900000,Math.max(0,ms));
+  s.timer=setTimeout(()=>{void launch(s).catch(()=>{s.failures++;schedule(s,retryAt(Date.now(),s.failures)-Date.now())})},waitMs);
   s.timer.unref();
 }
 async function launch(s:State):Promise<string> {

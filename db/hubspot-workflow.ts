@@ -20,8 +20,8 @@ export async function reviseSubmittedHubSpot(db:HubSpotDatabase,email:string,gua
       link.head_sequence_no!=null || [req.revision,req.plan_version,req.recycle_revision].some((v,i)=>Number(v)!==Number(versions[i])))
       throw new PublicError("Review the latest request before saving.",409);
     const title=input.name?.trim(),body=input.requirements?.trim(),due=input.dueDate;
-    if(!title || !body || !validCalendarDate(due) || (input.languages && input.languages!==req.language_codes))
-      throw new PublicError("Provide a title, brief and valid date. Ticket language requires a separate scope review.",422);
+    if(!title || !body || title.length>255 || body.length>20000 || !validCalendarDate(due) || (input.languages && input.languages!==req.language_codes))
+      throw new PublicError("Provide a valid title, brief and date within length limits. Ticket language requires a separate scope review.",422);
     const plan=JSON.parse(req.planning_json||"{}");
     const oldPlan=JSON.stringify(plan);
     if(title!==req.title || body!==req.requirements || due!==req.due_date){
@@ -31,7 +31,8 @@ export async function reviseSubmittedHubSpot(db:HubSpotDatabase,email:string,gua
     const revision=Number(req.revision)+1,now=new Date().toISOString();
     if(Object.hasOwn(plan,"requestRevision"))plan.requestRevision=revision;
     const newPlan=JSON.stringify(plan),changed=Number(oldPlan!==newPlan);
-    const fields=[title,input.nameZh?.trim() || title,input.nameEn?.trim() || title,req.language_codes,req.videos_json,body,due];
+    const sameTitle=title===req.title;
+    const fields=[title,input.nameZh?.trim()||(sameTitle&&req.title_zh?String(req.title_zh):title),input.nameEn?.trim()||(sameTitle&&req.title_en?String(req.title_en):title),req.language_codes,req.videos_json,body,due];
     one(await hsWrite(c,sql.B03,...fields,newPlan,changed,now,req.id,req.revision,req.plan_version,req.recycle_revision));
     await c.execute("INSERT INTO project_request_revisions(id,request_id,revision_number,title,title_zh,title_en,language_codes,videos_json,requirements,due_date,submitted_by,change_notes,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
       [crypto.randomUUID(),req.id,revision,...fields,email,input.changeNotes?.trim()||"Sales revision",now]);
@@ -83,7 +84,8 @@ export async function recordHubSpotDelivery(c:PoolConnection,config:HubSpotConfi
         base:remote,remote,local:{receiptId,acceptance_status:status},changeRequest:"partial_acceptance"})});
       continue;
     }
-    if(status && status!=="Accepted" || acceptanceDate && (!validCalendarDate(acceptanceDate) || acceptanceDate<proof.actualCompletionDate))throw new PublicError("Confirm acceptance and use a date on or after delivery.",422);
+    if(!status)continue;
+    if(status!=="Accepted" || acceptanceDate && (!validCalendarDate(acceptanceDate) || acceptanceDate<proof.actualCompletionDate))throw new PublicError("Confirm acceptance and use a date on or after delivery.",422);
     // The original sign-off guard already requires customer acceptance and current-version delivery.
     const snapshot=JSON.parse(link.raw_snapshot_json),stage=hubspotStageName(snapshot.properties?.hs_pipeline_stage);
     if(!canCloseHubSpotStage(snapshot.properties?.hs_pipeline_stage) && stage!=="Completed"){

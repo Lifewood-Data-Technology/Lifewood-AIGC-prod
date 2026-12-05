@@ -125,10 +125,10 @@ test("initial draft, completed and non-video discovery create no database record
 
 function dispatchFixture(outcome:"timeout"|"rate"|"field"|"late"|"applied"|"expired"|"rejectedStage"|"off"|"capOff"|"badRate"|"lostDispatch"|"revoked") {
   const t=ticket(),calls:string[]=[],proof={actualCompletionDate:"2026-01-01",acceptanceStatus:"Accepted"} as const;
-  const conn={id:"conn",mode:outcome==="off"?"readonly_poll":"controlled_bidirectional",outbound_milestones:outcome==="capOff"?0:1,portal_id:"700",pipeline_id:"31",lease_owner:"worker",lease_until_ms:now+60000};
+  const conn={id:"conn",mode:outcome==="off"?"readonly_poll":"controlled_bidirectional",outbound_milestones:outcome==="capOff"?0:1,completion_revoked_revision:outcome==="revoked"?2:0,portal_id:"700",pipeline_id:"31",lease_owner:"worker",lease_until_ms:now+60000};
   const link:Record<string,unknown>={id:"link",connection_id:"conn",client_id:"client",project_id:"p",language_project_id:"language",external_object_id:t.id,
     sync_state:"outbox_pending",intake_flags_json:"[]",raw_snapshot_json:JSON.stringify(safeTicket(t)),head_sequence_no:5,revision:1,hs_merged_object_ids:"[]"};
-  const job:Record<string,unknown>={sequence_no:5,link_id:"link",idempotency_key:"done",operation:"patch",expected_revision:1,payload_json:JSON.stringify({proof,projectId:"p",languageProjectId:"language",before:safeTicket(t)}),
+  const job:Record<string,unknown>={sequence_no:5,link_id:"link",idempotency_key:"done",operation:"patch",expected_revision:1,payload_json:JSON.stringify({proof,connectionRevision:1,projectId:"p",languageProjectId:"language",before:safeTicket(t)}),
     state:outcome==="expired"?"running":"pending",attempts:0,dispatched_ms:outcome==="expired"?now-60000:null};
   let inTx=false,writeCount=0,readCount=0;
   const c={execute:async(statement:string,args:unknown[])=>{
@@ -189,6 +189,7 @@ test("dispatch marker commits before HTTP, unknown writes retain evidence and la
     if(outcome==="timeout" || outcome==="badRate") {assert.equal(f.job.state,"uncertain");assert.equal(f.job.dispatched_ms,now)}
     if(outcome==="late") {assert.equal(f.job.dispatched_ms,now);assert.ok(!f.calls.includes("rejected"))}
     if(outcome==="rate" || outcome==="field") {assert.equal(f.job.dispatched_ms,null);assert.equal(f.job.state,outcome==="rate"?"retry":"blocked")}
+    if(outcome==="field") {assert.equal(f.link.head_sequence_no,null);assert.equal(f.link.sync_state,"pending_review")}
     if(outcome==="applied") {assert.equal(f.job.state,"applied");assert.equal(f.link.head_sequence_no,null)}
   }
 });

@@ -1,5 +1,5 @@
 import type { RowDataPacket } from "mysql2/promise";
-import type { HubSpotConfig, HubSpotDatabase } from "./hubspot-integration";
+import { calendarDay, type HubSpotConfig, type HubSpotDatabase } from "./hubspot-integration";
 import type { HubSpotAction, HubSpotLinkSummary, HubSpotPlatformSummary } from "../lib/hubspot-contract";
 import { describeHubSpotTicket, hubspotStageName } from "../lib/hubspot-contract";
 import { hubspotSql as sql } from "./hubspot-sql";
@@ -15,25 +15,24 @@ function nonnegativeInteger(value:unknown):number|null {
   return Number.isSafeInteger(number) && number >= 0 ? number : null;
 }
 
-/** Seed from already visible customers, then reauthorize each link under its own
- * business scope. Never serialize raw snapshots, transport metadata or credentials. */
+/** Seed from already visible customers and reauthorize each link inside one
+ * transaction. Never serialize raw snapshots, transport metadata or credentials. */
 export async function hubSpotPlatformSummary(db:HubSpotDatabase,actor:Actor,clientIds:string[],canBind:boolean,
-  config:Pick<HubSpotConfig,"createEnabled"|"uniqueRequestPropertyVerified">|null=null):Promise<HubSpotPlatformSummary>{
-  const [conn]=await db.transaction(async c=>(await c.execute<RowDataPacket[]>(sql.C01))[0]);
-  if(!conn || conn.mode==="off")return {mode:"off",createEnabled:false,completedWriteback:false,links:[],actions:[]};
-  const links:HubSpotLinkSummary[]=[];
-  for(const id of clientIds){
-    const refs=await db.transaction(async c=>{
-      await recheck(c,actor);
-      return (await c.execute<RowDataPacket[]>(sql.L07,[id,null,null]))[0];
-    });
-    for(const ref of refs){
-      const entry=await db.transaction(async c=>{
-        await recheck(c,actor);
+  config:Pick<HubSpotConfig,"createEnabled"|"uniqueRequestPropertyVerified">|{createEnabled?:boolean;uniqueRequestPropertyVerified?:boolean;timeZone?:string}|null=null):Promise<HubSpotPlatformSummary>{
+  const timeZone=(config && "timeZone" in config && config.timeZone) ? config.timeZone : "Asia/Singapore";
+  const serverBusinessDate=calendarDay(new Date().toISOString(),timeZone) || new Date().toISOString().slice(0,10);
+  return db.transaction(async c=>{
+    const [conn]=(await c.execute<RowDataPacket[]>(sql.C01))[0];
+    if(!conn || conn.mode==="off")return {mode:"off",createEnabled:false,completedWriteback:false,serverBusinessDate,links:[],actions:[]};
+    await recheck(c,actor);
+    const links:HubSpotLinkSummary[]=[];
+    for(const id of clientIds){
+      const refs=(await c.execute<RowDataPacket[]>(sql.L07,[id,null,null]))[0];
+      for(const ref of refs){
         let row:RowDataPacket;
         try { row=(await visibleLink(c,actor,ref.id)).link; }
-        catch(err){if(err instanceof PublicError && err.status===404) return null;throw err;}
-        if(row.connection_id!==conn.id || row.client_id!==id) return null;
+        catch(err){if(err instanceof PublicError && err.status===404) continue;throw err;}
+        if(row.connection_id!==conn.id || row.client_id!==id) continue;
         const props=JSON.parse(row.raw_snapshot_json).properties ?? {};
         const flags:string[]=JSON.parse(row.intake_flags_json);
         const actions:HubSpotAction[]=[];
@@ -45,7 +44,7 @@ export async function hubSpotPlatformSummary(db:HubSpotDatabase,actor:Actor,clie
           const [jobs]=await c.execute<RowDataPacket[]>(sql.J10,[row.id]);
           if(jobs.length) actions.push("reconcile");
         }
-        return {id:row.id,ticketId:row.external_object_id,requestId:row.request_id,projectId:row.project_id,
+        links.push({id:row.id,ticketId:row.external_object_id,requestId:row.request_id,projectId:row.project_id,
           bindingMode:row.binding_mode,clientId:row.client_id,
           subject:textValue(props.subject),serviceType:textValue(props.service_type),sourceLanguage:textValue(props.aigc_language),
           duration:textValue(props.aigc_video_duration),style:textValue(props.aigc_video_style),
@@ -56,12 +55,11 @@ export async function hubSpotPlatformSummary(db:HubSpotDatabase,actor:Actor,clie
           acceptanceDate:textValue(props.acceptance_date),actualCompletionDate:textValue(props.actual_completion_date),
           remoteModifiedMs:nonnegativeInteger(row.remote_modified_ms),
           languageProjectId:row.language_project_id,syncState:row.sync_state,revision:Number(row.revision),flags,
-          stage:hubspotStageName(props.hs_pipeline_stage),description:describeHubSpotTicket(props),actions};
-      });
-      if(entry) links.push(entry);
+          stage:hubspotStageName(props.hs_pipeline_stage),description:describeHubSpotTicket(props),actions});
+      }
     }
-  }
-  return {mode:conn.mode,completedWriteback:conn.mode==="controlled_bidirectional" && (Number(conn.outbound_milestones)&1)===1,
-    createEnabled:conn.mode==="controlled_bidirectional" && config?.createEnabled===true && config.uniqueRequestPropertyVerified===true,
-    links,actions:actor.role==="project" && canBind?["sync","bind"]:["sync"]};
+    return {mode:conn.mode,completedWriteback:conn.mode==="controlled_bidirectional" && (Number(conn.outbound_milestones)&1)===1,
+      createEnabled:conn.mode==="controlled_bidirectional" && config?.createEnabled===true && config.uniqueRequestPropertyVerified===true,
+      serverBusinessDate,links,actions:actor.role==="project" && canBind?["sync","bind"]:["sync"]};
+  });
 }

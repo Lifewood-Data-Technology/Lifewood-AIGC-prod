@@ -137,8 +137,11 @@ export async function dispatchHubSpotHead(options:HubSpotWorkerOptions,owner:str
     const stop=async(state:string,code:string)=>{
       one(await hsWrite(c,sql.J05,state,code,null,retryAt(now,Number(j.attempts)),j.sequence_no,token,now));
       if(state==="superseded") await advanceHubSpotHead(c,l);
-      if(state==="blocked" && !["paused_scope_mismatch","paused_recycled","history_only","staging"].includes(l.sync_state)) {
-        await pendingWriteReview(c,l,code,before);
+      if(state==="blocked") {
+        const enterReview=!["paused_scope_mismatch","paused_recycled","history_only","staging"].includes(l.sync_state);
+        if(enterReview) await pendingWriteReview(c,l,code,before);
+        const [reloaded]=await hsRows(c,sql.L02,l.id);
+        if(reloaded) await advanceHubSpotHead(c,reloaded,enterReview?"pending_review":String(reloaded.sync_state));
       }
       return null;
     };
@@ -171,8 +174,7 @@ export async function dispatchHubSpotHead(options:HubSpotWorkerOptions,owner:str
       const prior=payload.before as HubSpotTicket;
       const unchanged=sameTicketScope(prior,before) && prior.properties.hs_lastmodifieddate===before.properties.hs_lastmodifieddate && await hashHubSpotProperties(prior.properties)===await hashHubSpotProperties(before.properties);
       if(op==="patch") {
-        const [revocation]=await hsRows(c,"SELECT id FROM audit_logs WHERE action='hubspot.connection.changed' AND JSON_UNQUOTE(JSON_EXTRACT(details,'$.proposal.portalId'))=? AND JSON_UNQUOTE(JSON_EXTRACT(details,'$.proposal.pipelineId'))=? AND CAST(JSON_EXTRACT(details,'$.proposal.previousMask') AS UNSIGNED) & 1 AND (CAST(JSON_EXTRACT(details,'$.proposal.mask') AS UNSIGNED) & 1)=0 AND CAST(JSON_EXTRACT(details,'$.result.revision') AS UNSIGNED)>? LIMIT 1",config.portalId,config.pipelineId,Number(payload.connectionRevision??0));
-        if(revocation) return stop("superseded","POLICY_REVIEW_REQUIRED");
+        if(Number(conn.completion_revoked_revision||0)>Number(payload.connectionRevision??0)) return stop("superseded","POLICY_REVIEW_REQUIRED");
         const proof=await readHubSpotDeliveryProof(c,l.project_id,l.language_project_id,payload.proof.acceptanceDate);
         if(!proof || proof.actualCompletionDate!==payload.proof.actualCompletionDate || proof.acceptanceStatus!=="Accepted" || proof.acceptanceDate!==payload.proof.acceptanceDate || l.project_id!==payload.projectId || l.language_project_id!==payload.languageProjectId) return stop("blocked","DELIVERY_RECEIPT_CHANGED");
         if(before.properties.hs_pipeline_stage==="4243065539") {
@@ -206,7 +208,11 @@ export async function dispatchHubSpotHead(options:HubSpotWorkerOptions,owner:str
       const out=await hsWrite(c,sql.J13,state,code,retryAt(now,j.attempts,rejected.retryAfter),j.sequence_no,token,now,decision.at);
       if(out.affectedRows) {
         await hsAudit(c,"hubspot.write_rejected",String(j.sequence_no),JSON.stringify({dispatchedMs:decision.at,status:rejected.status,code:rejected.code,correlationId:rejected.correlationId}),new Date(now).toISOString());
-        if(state==="blocked") await pendingWriteReview(c,l,code,before);
+        if(state==="blocked") {
+          await pendingWriteReview(c,l,code,before);
+          const [reloaded]=await hsRows(c,sql.L02,l.id);
+          if(reloaded) await advanceHubSpotHead(c,reloaded,"pending_review");
+        }
       }
       return;
     }

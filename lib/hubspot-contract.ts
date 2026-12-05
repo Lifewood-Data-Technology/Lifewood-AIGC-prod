@@ -68,9 +68,14 @@ export async function hashHubSpotProperties(props: HubSpotProperties): Promise<s
 export function describeHubSpotTicket(props: HubSpotProperties) {
   const original = typeof props.content === "string" ? props.content : null;
   if (original?.trim()) return {original,text:original,source:"original_content"} as const;
+  const display = (key: string) => {
+    const raw = String(props[key] ?? "").trim();
+    if (key === "service_type" && raw === "video_generation") return "视频制作";
+    return raw || "待核定";
+  };
   const fields = [["项目","subject"],["服务","service_type"],["语种","aigc_language"],["时长","aigc_video_duration"],
     ["风格","aigc_video_style"],["片数","planned_video_quantity"],["交期","target_completion_date"]];
-  const text = fields.map(([label,key])=>label+"："+(String(props[key] ?? "").trim() || "待核定")).join("；");
+  const text = fields.map(([label,key])=>label+"："+display(key)).join("；");
   return {original,text:"[系统按结构化字段拼装] "+text,source:"structured_fallback"} as const;
 }
 
@@ -103,6 +108,7 @@ export interface HubSpotLinkSummary {
 }
 export interface HubSpotPlatformSummary {
   readonly createEnabled:boolean;
+  readonly serverBusinessDate?:string;
   mode:HubSpotMode; completedWriteback:boolean; links:HubSpotLinkSummary[]; actions:HubSpotAction[];
 }
 

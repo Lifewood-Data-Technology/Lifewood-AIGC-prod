@@ -7706,6 +7706,15 @@
           "mysqlType": "bigint",
           "default": 1
         },
+        "completion_revoked_revision": {
+          "name": "completion_revoked_revision",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "bigint",
+          "default": 0
+        },
         "singleton": {
           "name": "singleton",
           "type": "integer",
@@ -7743,7 +7752,7 @@
         },
         "hubspot_connections_chk_4": {
           "name": "hubspot_connections_chk_4",
-          "value": "JSON_VALID(cursor_json) AND revision>0"
+          "value": "JSON_VALID(cursor_json) AND revision>0 AND completion_revoked_revision>=0"
         },
         "hubspot_connections_chk_5": {
           "name": "hubspot_connections_chk_5",
@@ -7751,6 +7760,80 @@
         }
       },
       "mysqlGenerated": {}
+    },
+    "hubspot_action_receipts": {
+      "name": "hubspot_action_receipts",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "action": {
+          "name": "action",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(64)"
+        },
+        "actor_email": {
+          "name": "actor_email",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "receipt_id": {
+          "name": "receipt_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "details_json": {
+          "name": "details_json",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "longtext"
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(64)"
+        }
+      },
+      "indexes": {
+        "uq_hs_action_receipt": {
+          "name": "uq_hs_action_receipt",
+          "columns": [
+            "__uq_receipt"
+          ],
+          "isUnique": true
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "checkConstraints": {
+        "hubspot_action_receipts_chk_1": {
+          "name": "hubspot_action_receipts_chk_1",
+          "value": "CHAR_LENGTH(action)>0 AND CHAR_LENGTH(actor_email)>0 AND CHAR_LENGTH(receipt_id)>0 AND JSON_VALID(details_json)"
+        }
+      },
+      "mysqlGenerated": {
+        "__uq_receipt": "UNHEX(SHA2(CAST(JSON_ARRAY(action,actor_email,receipt_id) AS CHAR CHARACTER SET utf8mb4),256))"
+      }
     },
     "hubspot_object_links": {
       "name": "hubspot_object_links",

@@ -47,6 +47,9 @@ test("delivery hook queues one Completed for its signed scope, deriving the date
   const {c,calls}=fixture();
   const deliver=(task:string,status?:string,date?:string)=>recordHubSpotDelivery(c,config,"p",task,"receipt",status,date);
   await deliver("unrelated","Accepted");
+  await deliver("task");
+  await deliver("task","");
+  assert.ok(calls.every(({statement})=>statement!==sql.J01));
   await assert.rejects(deliver("task","Accepted","2026-12-04"),{status:422});
   assert.ok(calls.every(({statement})=>statement!==sql.J01));
   await deliver("task","Accepted","2026-12-05");

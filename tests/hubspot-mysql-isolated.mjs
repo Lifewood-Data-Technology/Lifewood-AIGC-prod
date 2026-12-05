@@ -27,7 +27,7 @@ async function rehearsal({c,assertOwned,loopback,nativeDump,nativeImport}) {
   const migrations=await readMigrations(), base=migrations.filter(m=>m.version<=old), delta=migrations.at(-1);
   assert.equal(delta.version,latest);
   assert.equal(base.at(-1).digest,'9b34a55fe093a0658dc88462c259509507199fea9a31fff01d62b1f2f59f1457');
-  assert.equal(delta.statements.length,6);
+  assert.equal(delta.statements.length,7);
   await c.query('CREATE TABLE _lifewood_migrations(version VARCHAR(40) PRIMARY KEY,sha256 CHAR(64) NOT NULL,completed BOOLEAN NOT NULL) ENGINE=InnoDB');
   await c.query('CREATE TABLE _lifewood_bootstrap(version VARCHAR(40) PRIMARY KEY,created_at VARCHAR(40) NOT NULL) ENGINE=InnoDB');
   await c.query("INSERT INTO _lifewood_bootstrap VALUES('0001','2026-12-05T00:00:00Z')");
@@ -47,7 +47,7 @@ async function rehearsal({c,assertOwned,loopback,nativeDump,nativeImport}) {
   await runMigrations(c);await runMigrations(c);
   const now=await tableSnapshot(c);
   for(const name of Object.keys(legacy.tables)) assert.deepEqual(now[name],counts[name],name);
-  assert.equal(Object.keys(now).length,89);
+  assert.equal(Object.keys(now).length,90);
   assert.deepEqual(await triggers(c),oldTriggers);
 
   await c.query("CREATE USER '"+user+"'@'%' IDENTIFIED BY ?",[password]);
@@ -98,8 +98,9 @@ async function rehearsal({c,assertOwned,loopback,nativeDump,nativeImport}) {
       await c.execute(sql.L11,[insertId,'outbox_pending','ticket',null]);
       await verifyHubSpotRelationships(c);
       await c.execute(sql.T02,['ticket','2026-12-05']);
+      await c.execute(sql.R01,['rcpt-explain','hubspot.diff.resolve','project@example.test','r','{}','2026-12-05T00:00:00Z']);
       plans={};
-      for (const [id,values] of Object.entries({L01:['conn','ticket','ticket'],J02:['ticket','fixture'],J03:['conn',1,1],E02:['conn','delivery'],T01:['ticket']})) {
+      for (const [id,values] of Object.entries({L01:['conn','ticket','ticket'],J02:['ticket','fixture'],J03:['conn',1,1],E02:['conn','delivery'],R02:['hubspot.diff.resolve','project@example.test','r'],T01:['ticket']})) {
         const [rows]=await c.execute('EXPLAIN FORMAT=JSON '+sql[id],values);
         plans[id]=JSON.parse(rows[0].EXPLAIN);
         const tableNodes=[];
@@ -109,7 +110,7 @@ async function rehearsal({c,assertOwned,loopback,nativeDump,nativeImport}) {
           for(const child of Object.values(node))visit(child);
         };
         visit(plans[id]);
-        const keys={L01:'uq_hs_alias',J02:'uq_hs_job',J03:'PRIMARY',E02:'uq_hs_delivery',T01:'PRIMARY'};
+        const keys={L01:'uq_hs_alias',J02:'uq_hs_job',J03:'PRIMARY',E02:'uq_hs_delivery',R02:'uq_hs_action_receipt',T01:'PRIMARY'};
         assert.ok(tableNodes.some(node=>node.key===keys[id] &&
           ['const','eq_ref','ref'].includes(node.access_type)),id+' requires an indexed point lookup');
       }
@@ -120,6 +121,7 @@ async function rehearsal({c,assertOwned,loopback,nativeDump,nativeImport}) {
       const [{insertId}]=await raw.execute(sql.J01,['ticket','real-receipt','patch','{}',1,10]);
       await raw.execute(sql.L11,[insertId,'outbox_pending','ticket',null]);
       await raw.execute(sql.T02,['retired-ticket','2026-12-05']);
+      await raw.execute(sql.R01,['rcpt-committed','hubspot.diff.resolve','project@example.test','r','{}','2026-12-05T00:00:00Z']);
     });
   } finally {await app.close();}
   await verifySchema(c,latest);await assertOwned(c);
@@ -134,7 +136,7 @@ async function rehearsal({c,assertOwned,loopback,nativeDump,nativeImport}) {
   assert.deepEqual(await tableSnapshot(c),source);
   const [history]=await c.query('SELECT version,sha256,completed FROM _lifewood_migrations ORDER BY version');
   assert.deepEqual(history.map(row=>[row.version,row.sha256,row.completed]),migrations.map(m=>[m.version,m.digest,1]));
-  return {mysql:'8.4.13',from:old,to:latest,tables:89,businessTables:87,triggers:76,ddlParts:6,migrations:history,lockWaitMs:waitMs,
+  return {mysql:'8.4.13',from:old,to:latest,tables:90,businessTables:88,triggers:76,ddlParts:7,migrations:history,lockWaitMs:waitMs,
     pressure,plans,dumpBytes:dump.length,dumpSha256:sha(dump),sourceTargetMatched:true};
 }
 

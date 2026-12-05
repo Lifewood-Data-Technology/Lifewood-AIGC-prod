@@ -27,6 +27,7 @@ export async function reviewedMysqlInventoryWithConnection(c,location=validateEn
   const protectedTables = [
     'hubspot_connections', 'hubspot_object_links', 'hubspot_object_aliases',
     'hubspot_sync_jobs', 'hubspot_webhook_events', 'hubspot_deleted_tombstones',
+    'hubspot_action_receipts',
   ];
   for (const table of protectedTables) {
     const [present] = await c.query('SELECT 1 FROM '+table+' LIMIT 1');

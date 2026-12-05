@@ -181,7 +181,7 @@ export async function reviseFromHubSpot(c:PoolConnection,request:RowDataPacket,t
   const f=await verifiedIntake(c,ticket,config,nowMs);
   if(!f.client || !f.owner || !f.due || !f.language || f.client!==request.client_id || f.owner!==request.sales_email || request.project_id || request.status!=="submitted") throw Object.assign(Error("HubSpot intake requires review"),{status:409});
   const old=Number(request.revision),rev=old+1,now=new Date(nowMs).toISOString(),changed=changedInputs(priorTicket,ticket);
-  const originalPlan=JSON.parse(request.planning_json);
+  const originalPlan=JSON.parse(request.planning_json || "{}");
   const plan={...originalPlan};
   // The existing review model binds all analysis decisions to one token. A content change invalidates that token as a unit.
   if(changed.length && Object.hasOwn(plan,"analysisToken")) { delete plan.analysisToken; delete plan.decisions }

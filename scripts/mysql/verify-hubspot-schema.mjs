@@ -115,7 +115,7 @@ export async function verifyHubSpotRelationships(c) {
       HAVING COUNT(language_project_id)>0 AND COUNT(language_project_id)<COUNT(*)`],
     ['synced head', "SELECT id FROM hubspot_object_links WHERE head_sequence_no IS NOT NULL AND sync_state='synced'"],
     ['unresolved head', `SELECT l.id FROM hubspot_object_links l WHERE NOT(l.head_sequence_no <=>
-      (SELECT MIN(j.sequence_no) FROM hubspot_sync_jobs j WHERE j.link_id=l.id AND j.state NOT IN ('applied','superseded','not_applied')))`],
+      (SELECT MIN(j.sequence_no) FROM hubspot_sync_jobs j WHERE j.link_id=l.id AND j.state NOT IN ('applied','superseded','blocked','not_applied')))`],
   ];
   for (const [name,sql] of checks) {
     const [rows] = await c.query(sql+' LIMIT 10');

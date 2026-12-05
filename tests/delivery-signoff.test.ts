@@ -55,6 +55,11 @@ test("Policy B keeps customer revision and project pause local for a bound Ticke
   await runWorkflowAction("pm","project.pause",{languageProjectId:"T"});
   assert.equal(db.count("language_projects","status='已暂停'"),1);
   assert.equal(db.count("hubspot_sync_jobs"),0);
+  db.sqlite.prepare("UPDATE hubspot_connections SET mode='off' WHERE singleton=1").run();
+  await assert.rejects(runWorkflowAction("sales","sales.project_request.create",{
+    clientId:"C",name:"Blocked Off",requirements:"Spec",dueDate:"2099-01-01",languages:'["en-US"]',source:"hubspot",
+  }),denied);
+  db.sqlite.prepare("UPDATE hubspot_connections SET mode='readonly_poll' WHERE singleton=1").run();
 });
 
 for (const operation of operations) {

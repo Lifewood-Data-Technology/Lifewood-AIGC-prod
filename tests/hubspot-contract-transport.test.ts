@@ -30,7 +30,8 @@ test("digest hashes a fixed presence-aware projection and preserves distinct emp
   assert.notEqual(await h({planned_video_quantity:"0"}),await h({planned_video_quantity:""}));
   assert.notEqual(await h({target_completion_date:"2026-02-30"}),await h({target_completion_date:"2026-03-02"}));
   assert.equal(describeHubSpotTicket({content:"  original  "}).text,"  original  ");
-  assert.match(describeHubSpotTicket({planned_video_quantity:0}).text,/^\[系统按结构化字段拼装\].*片数：0/);
+  assert.match(describeHubSpotTicket({service_type:"video_generation",planned_video_quantity:0}).text,/^\[系统按结构化字段拼装\].*服务：视频制作.*片数：0/);
+  assert.doesNotMatch(describeHubSpotTicket({service_type:"video_generation"}).text,/video_generation/);
 });
 test("local HTTP Ticket transport checks tenant, caps search, handles optional company access and classifies write rejections",async()=>{
   const config=readHubSpotConfig({HUBSPOT_ENABLED:"1",HUBSPOT_PORTAL_ID:"12",HUBSPOT_PIPELINE_ID:"34"})!;

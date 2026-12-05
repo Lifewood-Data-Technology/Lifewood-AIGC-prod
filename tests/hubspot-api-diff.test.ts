@@ -38,10 +38,12 @@ function scenario(established=false) {
     if(q===sql.L06) {
       link.sync_state=String(args[6]);link.conflict_snapshot_json=args[9] as string;link.revision++;return [{affectedRows:1}];
     }
-    if(q.startsWith("SELECT details FROM audit_logs")) return [logs.has(String(args[2]))?[{details:logs.get(String(args[2]))}]:[]];
-    if(q.startsWith("INSERT INTO audit_logs")) {
-      if(args[0]==="hubspot.diff.resolve") logs.set(String(args[2]),String(args[3]));return [{affectedRows:1}];
+    if(q===sql.R02) return [logs.has(String(args[2]))?[{details_json:logs.get(String(args[2]))}]:[]];
+    if(q===sql.R01) {
+      if(args[1]==="hubspot.diff.resolve") logs.set(String(args[3]),String(args[4]));
+      return [{affectedRows:1}];
     }
+    if(q.startsWith("INSERT INTO audit_logs")) return [{affectedRows:1}];
     throw Error("Unexpected SQL in diff test");
   }} as unknown as PoolConnection;
   const service={db:{transaction:<T>(fn:(c:PoolConnection)=>Promise<T>)=>fn(c)},

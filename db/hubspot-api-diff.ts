@@ -5,7 +5,7 @@ import { getHubSpotConfig, readHubSpotTicket } from "../runtime/hubspot-sync";
 import { hashHubSpotProperties, hubspotPropertyNames } from "../lib/hubspot-contract";
 import { dateInstant, hsConnection, requestSnapshot, reviseFromHubSpot, ticketIds, updateHubSpotLink, type HubSpotConfig, type HubSpotDatabase, type HubSpotTicket } from "./hubspot-integration";
 import { hubspotSql as sql } from "./hubspot-sql";
-import { audit, canResolveTicketDiff, connectionFor, conflict, invalidField, priorReceipt, recheck, visibleLink, type Actor } from "./hubspot-api-access";
+import { audit, canResolveTicketDiff, connectionFor, conflict, invalidField, priorReceipt, recheck, recordReceipt, visibleLink, type Actor } from "./hubspot-api-access";
 
 type Ticket=HubSpotTicket;
 interface DiffService {config:HubSpotConfig;db:HubSpotDatabase;read:(id:string)=>Promise<Ticket>}
@@ -73,7 +73,9 @@ export async function resolveTicket(actor:Actor,id:string,input:Record<string,un
     await updateHubSpotLink(c,link,{sync_state:state,conflict_snapshot_json:needsReview ? JSON.stringify({...data,...(changeRequest?{changeRequest}:{}),decisionReceipt:receiptId}):null,
       base_request_revision:request?revision:null,base_plan_version:request?planVersion:null});
     const result={receiptId,decision,revision,planVersion,linkRevision:view.linkRevision+1,syncState:state,...(changeRequest?{changeRequestId:receiptId}:{})};
-    await audit(c,actor,"hubspot.diff.resolve",receiptId,{id,fingerprint,result});
+    const receipt={id,fingerprint,result};
+    await recordReceipt(c,actor,"hubspot.diff.resolve",receiptId,receipt);
+    await audit(c,actor,"hubspot.diff.resolve",receiptId,receipt);
     return result;
   });
 }

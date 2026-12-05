@@ -65,7 +65,9 @@ export async function changeHubSpotPolicy(db:HubSpotDatabase,config:HubSpotConfi
     verifyHubSpotApprovals(parsed,executor,publicKeys,now);
     if(conn.portal_id!==p.portalId || conn.pipeline_id!==p.pipelineId || Number(conn.revision)!==p.revision || conn.mode!==p.previousMode || Number(conn.outbound_milestones)!==p.previousMask)
       throw new PublicError("Ticket connection changed. Obtain fresh approvals.",409);
-    one(await hsWrite(c,sql.C03,p.mode,p.mask,conn.id,p.revision));
+    const completionRevoked=p.previousMode==="controlled_bidirectional" && (p.previousMask&1)===1 && (p.mode!=="controlled_bidirectional" || (p.mask&1)===0);
+    const nextRevoked=completionRevoked ? p.revision+1 : Number(conn.completion_revoked_revision||0);
+    one(await hsWrite(c,sql.C03,p.mode,p.mask,nextRevoked,conn.id,p.revision));
     const stopAll=p.previousMode==="controlled_bidirectional" && p.mode!=="controlled_bidirectional";
     if(stopAll) {
       let after="";

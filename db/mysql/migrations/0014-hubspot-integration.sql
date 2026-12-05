@@ -8,12 +8,13 @@ CREATE TABLE hubspot_connections (
   lease_owner VARCHAR(255) NULL,
   lease_until_ms BIGINT NULL,
   revision BIGINT NOT NULL DEFAULT 1,
+  completion_revoked_revision BIGINT NOT NULL DEFAULT 0,
   singleton TINYINT NOT NULL DEFAULT 1,
   UNIQUE KEY uq_hs_singleton (singleton),
   CHECK (singleton=1),
   CHECK (mode IN ('off','readonly_poll','controlled_bidirectional')),
   CHECK (outbound_milestones BETWEEN 0 AND 7),
-  CHECK (JSON_VALID(cursor_json) AND revision>0),
+  CHECK (JSON_VALID(cursor_json) AND revision>0 AND completion_revoked_revision>=0),
   CHECK ((lease_owner IS NULL) = (lease_until_ms IS NULL))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 --> statement-breakpoint
@@ -136,4 +137,17 @@ CREATE TABLE hubspot_deleted_tombstones (
   deleted_at VARCHAR(255) NOT NULL,
   PRIMARY KEY (external_object_type,external_object_id),
   CHECK (external_object_type='ticket' AND CHAR_LENGTH(external_object_id)>0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+--> statement-breakpoint
+CREATE TABLE hubspot_action_receipts (
+  id VARCHAR(255) NOT NULL PRIMARY KEY,
+  action VARCHAR(64) NOT NULL,
+  actor_email VARCHAR(255) NOT NULL,
+  receipt_id VARCHAR(255) NOT NULL,
+  details_json LONGTEXT NOT NULL,
+  created_at VARCHAR(64) NOT NULL,
+  __uq_receipt BINARY(32) GENERATED ALWAYS AS
+    (UNHEX(SHA2(CAST(JSON_ARRAY(action,actor_email,receipt_id) AS CHAR CHARACTER SET utf8mb4),256))) STORED,
+  UNIQUE KEY uq_hs_action_receipt (__uq_receipt),
+  CHECK (CHAR_LENGTH(action)>0 AND CHAR_LENGTH(actor_email)>0 AND CHAR_LENGTH(receipt_id)>0 AND JSON_VALID(details_json))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;

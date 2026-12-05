@@ -14,9 +14,9 @@ const config:HubSpotConfig={portalId:"1",pipelineId:"22",timeZone:"UTC",companyC
 const req=(ticketId:string,languageProjectId:string|null)=>({ticketId,languageProjectId,projectId:"p"});
 type Row=Record<string,string|number|null>;
 function fixture(mode="readonly_poll") {
-  const project={id:"p",project_owner_email:actor.email,client_id:"client",revision:1,sales_email:"sales@example.test"};
+  const project={id:"p",project_owner_email:actor.email,client_id:"client",revision:1,sales_email:"sales@example.test",status:"制作中"};
   const client={id:"client",owner_email:"sales@example.test",revision:1};
-  const state={links:[] as Row[],aliases:[] as Row[],logs:[] as Row[],readCount:0,granted:true,locked:false,disabled:false,subject:"Title",tombstones:new Map<string,string>(),history:[] as string[],pending:false,failT03:"",merged:"99",stage:"4243065539",language:"",due:"",owner:""};
+  const state={links:[] as Row[],aliases:[] as Row[],logs:[] as Row[],receipts:[] as Row[],readCount:0,granted:true,locked:false,disabled:false,taskStatus:"待分配",subject:"Title",tombstones:new Map<string,string>(),history:[] as string[],pending:false,failT03:"",merged:"99",stage:"4243065539",language:"",due:"",owner:""};
   const access=async (query:string,args:unknown[]=[])=>{
     if(query.startsWith("SELECT 1 AS ok WHERE")) return [state.granted?[{ok:1}]:[]];
     if(query===sql.C01) return [[{id:"conn",portal_id:"1",pipeline_id:"22",revision:1,mode,lease_owner:null}]];
@@ -25,7 +25,7 @@ function fixture(mode="readonly_poll") {
     if(query===sql.B07) return [args[0]===project.id?[project]:[]];
     if(query.startsWith("SELECT email FROM accounts")) return [args[0]===project.sales_email?[{email:project.sales_email}]:[]];
     if(query===sql.B06) return [args[0]===client.id && !state.disabled?[client]:[]];
-    if(query.startsWith("SELECT id,revision,video_id FROM language_projects")) return [["en","zh"].includes(String(args[0])) && args[1]==="p"?[{id:args[0],revision:1,video_id:"v"}]:[]];
+    if(query.startsWith("SELECT id,revision,video_id")) return [["en","zh"].includes(String(args[0])) && args[1]==="p"?[{id:args[0],revision:1,video_id:"v",status:state.taskStatus}]:[]];
     if(query.startsWith("SELECT scope_id FROM business_deletion_locks")) return [state.locked?[{scope_id:"project:p"}]:[]];
     if(query===sql.T01) {const value=state.tombstones.get(String(args[0]));return [value?[{deleted_at:value}]:[]];}
     if(query===sql.T03) {
@@ -53,7 +53,8 @@ function fixture(mode="readonly_poll") {
     if(query===sql.L05) {state.links.push({id:String(args[0]),connection_id:"conn",external_object_id:String(args[2]),client_id:String(args[3]),
       project_id:String(args[5]),language_project_id:args[6] as string|null,sync_state:String(args[8]),revision:1});return [{affectedRows:1}];}
     if(query===sql.L06) {const row=state.links.find(l=>l.id===args.at(-2));assert.ok(row);row.revision=Number(row.revision)+1;return [{affectedRows:1}];}
-    if(query.startsWith("SELECT details FROM audit_logs")) return [state.logs.filter(r=>r.action===args[0] && r.actor===args[1] && r.subject===args[2])];
+    if(query===sql.R02) return [state.receipts.filter(r=>r.action===args[0] && r.actor===args[1] && r.subject===args[2]).map(r=>({details_json:r.details}))];
+    if(query===sql.R01) {state.receipts.push({action:String(args[1]),actor:String(args[2]),subject:String(args[3]),details:String(args[4])});return [{affectedRows:1}];}
     if(query.startsWith("INSERT INTO audit_logs")) {state.logs.push({action:String(args[0]),actor:String(args[1]),subject:String(args[2]),details:String(args[3])});return [{affectedRows:1}];}
     throw Error("Unexpected SQL in binding scope test");
   };
@@ -86,9 +87,14 @@ test("platform summary advertises scoped reconciliation without exposing snapsho
 });
 test("Ticket creation requires both runtime flags and controlled bidirectional mode",async()=>{
   for(const mode of ["off","readonly_poll","controlled_bidirectional"]){
+    let transactions=0;
     const {service}=fixture(mode);
+    const tracked={transaction:async<T>(fn:(c:PoolConnection)=>Promise<T>)=>{transactions++;return service.db.transaction(fn);}};
     for(const createEnabled of [false,true])for(const uniqueRequestPropertyVerified of [false,true]){
-      const view=await hubSpotPlatformSummary(service.db,actor,[],false,{createEnabled,uniqueRequestPropertyVerified});
+      transactions=0;
+      const view=await hubSpotPlatformSummary(tracked,actor,[],false,{createEnabled,uniqueRequestPropertyVerified});
+      assert.equal(transactions,1);
+      assert.match(view.serverBusinessDate ?? "",/^\d{4}-\d{2}-\d{2}$/);
       assert.equal(view.createEnabled,mode==="controlled_bidirectional" && createEnabled && uniqueRequestPropertyVerified);
     }
     assert.equal((await hubSpotPlatformSummary(service.db,actor,[],false)).createEnabled,false);
@@ -194,7 +200,7 @@ test("explicit tombstone override binds all primary/merged deletion times, targe
   const normal=req("77","en"), override={...normal,tombstoneOverrideReason:"Restore approved synthetic ticket"};
   state.tombstones.set("77","2026-12-01T07:00:00.000Z");
   state.tombstones.set("99","2026-12-02T03:00:00.000Z");
-  await assert.rejects(lookup(normal),{status:409});
+  await assert.rejects(lookup(normal),err=>err instanceof PublicError && err.status===409 && err.code==="TOMBSTONE_OVERRIDE_REQUIRED");
   await assert.rejects(bindTicket({...actor,role:"client"},override,false,service),{status:403});
   const result=await bindTicket(actor,override,false,service);
   const aliases=[{externalId:"77",deletedAt:state.tombstones.get("77")},{externalId:"99",deletedAt:state.tombstones.get("99")}];
@@ -260,4 +266,14 @@ test("restoring an active Ticket rechecks intake admission before clearing any t
   await assert.rejects(confirm(body,token),{status:409});assert.equal(state.tombstones.size,1);
   state.owner="matched";
   const result=await confirm(body,token);assert.equal(result.syncState,"synced");assert.equal(state.tombstones.size,0);
+});
+test("binding lookup rejects archived/terminated projects and terminated language tasks",async()=>{
+  const fx=fixture();
+  fx.project.status="已归档";
+  await assert.rejects(fx.lookup(req("77","en")),{status:409});
+  fx.project.status="已终止";
+  await assert.rejects(fx.lookup(req("77","en")),{status:409});
+  fx.project.status="制作中";
+  fx.state.taskStatus="已终止";
+  await assert.rejects(fx.lookup(req("77","en")),{status:409});
 });

@@ -6,7 +6,8 @@ import { dateInstant, lockTicketAliases, one, persistTicketAliases, safeTicket, 
 import { hubspotSql as sql } from "./hubspot-sql";
 import { hashHubSpotProperties, hubspotStageName } from "../lib/hubspot-contract";
 import { issueBindingTicket, verifyBindingTicket, type BindScope, type BindingClaims } from "../lib/hubspot-bind-ticket";
-import { activeProject, audit, conflict, connectionFor, forbidden, hidden, invalidField, localId, priorReceipt, recheck, type Actor } from "./hubspot-api-access";
+import { PublicError } from "../lib/security-controls";
+import { activeProject, audit, conflict, connectionFor, forbidden, hidden, invalidField, localId, priorReceipt, recheck, recordReceipt, type Actor } from "./hubspot-api-access";
 
 interface BindingService {
   db:HubSpotDatabase;
@@ -57,7 +58,8 @@ async function bindState(c:PoolConnection,actor:Actor,scope:BindScope,ticket:Hub
     aliases.push({externalId,deletedAt:row ? String(row.deleted_at):null});
   }
   const tombstoned=aliases.some(a=>a.deletedAt!==null);
-  if(tombstoned!==Boolean(overrideReason)) throw conflict();
+  if(tombstoned && !overrideReason) throw new PublicError("This Ticket or a merged alias was previously deleted. Provide a tombstone review reason.",409,"TOMBSTONE_OVERRIDE_REQUIRED");
+  if(!tombstoned && overrideReason) throw conflict();
   const overrideReview=overrideReason ? {reason:overrideReason,aliases}:null;
   const [occupied]=await c.execute<RowDataPacket[]>(sql.L04,[project.id]);
   if(occupied.some(row=>scope.languageProjectId===null || row.language_project_id===null || row.language_project_id===scope.languageProjectId)) throw conflict();
@@ -136,7 +138,9 @@ export async function bindTicket(actor:Actor,input:Record<string,unknown>,confir
 
     await persistTicketAliases(c,connection.id,id,ids,[]);
     const result={receiptId:proof.nonce,linkId:id,linkRevision:2,syncState:state};
-    await audit(c,actor,"hubspot.bind.confirm",proof.nonce,{...scope,result,...(overrideReview?{overrideReview}:{}),...(existing?{replacedStagingId:existing.id}:{})});
+    const receipt={...scope,result,...(overrideReview?{overrideReview}:{}),...(existing?{replacedStagingId:existing.id}:{})};
+    await recordReceipt(c,actor,"hubspot.bind.confirm",proof.nonce,receipt);
+    await audit(c,actor,"hubspot.bind.confirm",proof.nonce,receipt);
     return result;
   });
 }

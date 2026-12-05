@@ -21,7 +21,7 @@ async function exercise(db, c, state) {
   await run('C02','conn','fixture','pipeline','{}');
   assert.equal((await run('C01'))[0].outbound_milestones, 1);
   const now=Number((await run('K01'))[0].now_ms), until=now+60000;
-  await run('C03','controlled_bidirectional',1,'conn',1);
+  await run('C03','controlled_bidirectional',1,0,'conn',1);
   await run('C04','worker',until,'conn',now);
   await run('C05',until+1,'conn','worker',now);
   await run('C06','{"after":"next"}','conn','worker',now);
@@ -87,6 +87,8 @@ async function exercise(db, c, state) {
     await run('E05','conn',alias.external_object_id);
   }
   assert.equal((await run('T03','ticket','old')).affectedRows,0);
+  await run('R01','rcpt-1','hubspot.diff.resolve',pm,'key','{}',stamp);
+  assert.deepEqual((await run('R02','hubspot.diff.resolve',pm,'key'))[0].details_json,'{}');
   await run('T03','ticket',stamp);
   await run('A04','link');await run('L08','link',2);
   await run('C07','conn','worker');
@@ -143,7 +145,7 @@ export async function measurePressure(monitor, options) {
     }
     assert.equal(metrics.size,instances*pool);
     const connections=Array.from(metrics,([id,texts])=>({id,templates:texts.size,fingerprints:[...texts].map(sha).sort()}));
-    assert.ok(connections.every(row=>row.templates>=53&&row.templates<=112));
+    assert.ok(connections.every(row=>row.templates>=55&&row.templates<=112));
     assert.ok(peak<=ceiling);assert.equal(errors1461,0);
     return {instances,pool,baseline,peak,ceiling,errors1461,connections,rounds};
   } finally {await Promise.all(databases.map(db=>db.close()));}

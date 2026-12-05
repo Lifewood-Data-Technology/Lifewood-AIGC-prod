@@ -7933,6 +7933,11 @@ export async function runWorkflowAction(
     if (actor.access !== "client")
       throw new PublicError("Project requests are available to sales accounts only.");
     await requireCapability(actor, "requests.create");
+    const hsConn = await db
+      .prepare(`SELECT mode FROM hubspot_connections WHERE singleton = 1`)
+      .first<{ mode?: string }>();
+    if (!hsConn || hsConn.mode === "off")
+      throw new PublicError("New projects must be created by a project manager.", 403);
     const client = await db
       .prepare(
         `SELECT id, name, status, revision FROM clients WHERE deleted_at IS NULL AND id = ? AND owner_email = ?`,
@@ -8047,7 +8052,7 @@ export async function runWorkflowAction(
         : []),
     ];
     const requestAuthority = await authorityGuard("requests.create");
-    let requestCondition = `${requestAuthority.sql} AND EXISTS (SELECT 1 FROM clients WHERE id = ? AND revision = ? AND owner_email = ? AND deleted_at IS NULL AND status <> 'Disabled') AND NOT EXISTS (SELECT 1 FROM project_requests WHERE client_id = ? AND lower(trim(title)) = lower(trim(?)) AND status IN ('submitted', 'needs_supplement') AND deleted_at IS NULL)`;
+    let requestCondition = `${requestAuthority.sql} AND EXISTS (SELECT 1 FROM hubspot_connections WHERE singleton = 1 AND mode <> 'off') AND EXISTS (SELECT 1 FROM clients WHERE id = ? AND revision = ? AND owner_email = ? AND deleted_at IS NULL AND status <> 'Disabled') AND NOT EXISTS (SELECT 1 FROM project_requests WHERE client_id = ? AND lower(trim(title)) = lower(trim(?)) AND status IN ('submitted', 'needs_supplement') AND deleted_at IS NULL)`;
     const requestValues = [...requestAuthority.values, String(client.id), Number(client.revision), actor.email, String(client.id), title];
     if (pm?.email) {
       requestCondition += " AND EXISTS (SELECT 1 FROM accounts WHERE email = ? AND access_group = 'project' AND status = 'active' AND must_change_password = 0 AND management_revision = ?) AND NOT EXISTS (SELECT 1 FROM account_permissions WHERE account_email = ? AND permission_key = 'projects.manage' AND allowed = 0)";

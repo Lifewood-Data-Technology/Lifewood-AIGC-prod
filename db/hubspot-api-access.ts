@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { env } from "../runtime/node-environment";
 import type { getAccount, mutationAuthority } from "./backend";
@@ -44,10 +45,12 @@ export async function connectionFor(c:PoolConnection, portalId:string, pipelineI
 export async function activeProject(c:PoolConnection,actor:Actor,id:string,languageId:string|null) {
   const [[project]]=await c.execute<RowDataPacket[]>(sql.B07,[id]);
   if(!project || (actor.role==="project"?project.project_owner_email!==actor.email:project.sales_email!==actor.email)) throw hidden();
+  if(["已归档","已终止"].includes(String(project.status))) throw conflict();
   const [[client]]=await c.execute<RowDataPacket[]>(sql.B06,[project.client_id]);
   if(!client || (actor.role==="client" && client.owner_email!==actor.email)) throw hidden();
-  const [[language]]=await c.execute<RowDataPacket[]>("SELECT id,revision,video_id FROM language_projects WHERE id=? AND project_id=? FOR UPDATE",[languageId,id]);
+  const [[language]]=await c.execute<RowDataPacket[]>("SELECT id,revision,video_id,status FROM language_projects WHERE id=? AND project_id=? FOR UPDATE",[languageId,id]);
   if(languageId && !language) throw hidden();
+  if(language && String(language.status)==="已终止") throw conflict();
   const [locks]=await c.execute<RowDataPacket[]>("SELECT scope_id FROM business_deletion_locks WHERE scope_id IN (?,?,?,?) LIMIT 1",[
     "project:"+id,"customer:"+project.client_id,languageId ? "language:"+languageId : "",language?.video_id ? "video:"+language.video_id : ""
   ]);
@@ -92,9 +95,11 @@ export async function audit(c:PoolConnection, actor:Actor, action:string, subjec
     [action,actor.email,subject,JSON.stringify(details),new Date().toISOString()]);
 }
 export async function priorReceipt(c:PoolConnection,actor:Actor,action:string,receiptId:string) {
-  const [[log]]=await c.execute<RowDataPacket[]>("SELECT details FROM audit_logs WHERE action=? AND actor_email=? AND subject=? ORDER BY id DESC LIMIT 1",
-    [action,actor.email,receiptId]);
-  return log ? JSON.parse(String(log.details)) : null;
+  const [[row]]=await c.execute<RowDataPacket[]>(sql.R02,[action,actor.email,receiptId]);
+  return row ? JSON.parse(String(row.details_json)) : null;
+}
+export async function recordReceipt(c:PoolConnection,actor:Actor,action:string,receiptId:string,details:object) {
+  await c.execute(sql.R01,[randomUUID(),action,actor.email,receiptId,JSON.stringify(details),new Date().toISOString()]);
 }
 export const localId = (value:unknown) => {
   if(typeof value!=="string" || !/^[a-zA-Z0-9_.:-]{1,160}$/.test(value)) throw invalidField();
