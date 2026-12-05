@@ -59,6 +59,8 @@ import { editorStageLabel, editorUploadLabel, isDeseretSubmissionOpen, type Edit
 import ProductionWorkspace, { openProductionWorkspace } from "./ProductionWorkspace";
 import OperationDialog from "./OperationDialog";
 import ProjectFormDialog from "./ProjectFormDialog";
+import type { HubSpotPlatformSummary } from "../lib/hubspot-contract";
+import { HubSpotAcceptanceScope, HubSpotBriefNotice, HubSpotIntakePanel, HubSpotLinkActions, HubSpotProjectLinks, HubSpotReviseDialog, canReviseSubmitted, hubspotAcceptance, hubspotAcceptancePayload, hubspotActive, hubspotLinkForRequest, hubspotSanitizeText, useHubSpotDelivery, type HubSpotAcceptanceValue } from "./HubSpotPanels";
 import { type ProgressTask } from "./UploadProgressDialog";
 import { uploadErrorForStaff } from "../lib/production-workspace-errors";
 import UploadFeedback from "./UploadFeedback";
@@ -192,6 +194,7 @@ type UploadTask = {
 type LogoutReason = "manual" | "idle" | "password-changed" | SessionExitReason;
 const browserTimestamp = () => Date.now();
 type Platform = {
+  hubspot?: HubSpotPlatformSummary;
   projectSourceDocuments?: Row[];
   projectFinalSubmissions?: Row[];
   projectConfirmedAnalyses?: Row[];
@@ -3615,7 +3618,9 @@ function SalesProjectBriefModal({
   request,
   close: onClose,
   submit,
+  hubspot,
 }: {
+  hubspot?: HubSpotPlatformSummary;
   locale: Locale;
   client: Row;
   request?: Row | null;
@@ -3690,6 +3695,7 @@ function SalesProjectBriefModal({
         </header>
         <DraftNotice draft={draft} locale={locale} />
         <div className="modal-grid" inert={Boolean(draft.pending) || saving}>
+          {!request && <HubSpotBriefNotice summary={hubspot} locale={locale} directTransfer={directTransferEnabled()} />}
           <SalesProjectBriefEditor
             locale={locale}
             projects={[project]}
@@ -4079,6 +4085,7 @@ function CustomersPage({
         languages: JSON.stringify(project.languages),
         videos: "[]",
         changeNotes: (project.changeNotes || "").trim(),
+        ...(!request && hubspotActive(platform.hubspot) ? { source: "hubspot" } : {}),
       },
     );
     if (!result) return { ok: false, uploaded: 0, failed: 0 };
@@ -4522,6 +4529,11 @@ function CustomersPage({
                             {locale === "zh" ? "查看详情" : "View details"}
                           </button>
                         )}
+                        {isSales && hubspotActive(platform.hubspot) && s(item.status).toLowerCase() !== "disabled" && item.owner_email === platform.account.email ? (
+                          <button className="row-action" onClick={() => { setIntakeClient(item); setIntakeRequest(null); }}>
+                            {locale === "zh" ? "新建项目需求" : "New project request"}
+                          </button>
+                        ) : null}
                       </div>
                     </td>
                   </tr>
@@ -4564,6 +4576,7 @@ function CustomersPage({
           locale={locale}
           client={intakeClient}
           request={intakeRequest}
+          hubspot={platform.hubspot}
           close={() => {
             setIntakeClient(null);
             setIntakeRequest(null);
@@ -5066,6 +5079,8 @@ function ProjectRequestsPage({
     newVideoPlan(),
   ]);
   const [decisionVideos, setDecisionVideos] = useState<VideoPlanDraft[]>([]);
+  const [hubspotScope, setHubspotScope] = useState<HubSpotAcceptanceValue>({ scope: "", taskId: "" });
+  const [reviseRequest, setReviseRequest] = useState<Row | null>(null);
   const planningStorageKey = `lifewood-planning:${platform.account.email}`;
   const [planningDrafts, setPlanningDrafts] = useState<Record<string, PlanningDraft>>({});
   const [pendingPlanningDrafts, setPendingPlanningDrafts] = useState<Record<string, PlanningDraft>>(() => readPlanningDrafts(planningStorageKey));
@@ -5557,6 +5572,8 @@ function ProjectRequestsPage({
     refresh();
     toast(locale === "zh" ? "需求文档已移除。" : "Requirement document removed.");
   };
+  const hubspotAccept = decision === "accept" ? hubspotAcceptance(platform.hubspot, selected, decisionVideos.map(video => video.languages), platform.languages, locale) : null;
+  const hubspotAcceptBlocked = Boolean(hubspotAccept) && !hubspotAcceptancePayload(hubspotAccept, hubspotScope);
   const submitDecision = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!selected || !decision) return;
@@ -5575,6 +5592,15 @@ function ProjectRequestsPage({
         expectedPlanVersion: String(currentPlanning.version),
         videos: JSON.stringify(serializeVideoPlans(decisionVideos)),
       };
+    if (decision === "accept") {
+      const hubspotPayload = hubspotAcceptancePayload(hubspotAccept, hubspotScope);
+      if (!hubspotPayload) {
+        setSaving(false);
+        toast(locale === "zh" ? "请先处理 HubSpot 工单提示并选择工单绑定范围。" : "Resolve the HubSpot ticket notes and choose the ticket scope first.");
+        return;
+      }
+      payload = { ...payload, ...hubspotPayload };
+    }
     else {
       const missing = form.getAll("missing").map(String);
       const note = s(form.get("notes")).trim();
@@ -5647,6 +5673,7 @@ function ProjectRequestsPage({
         title={t.requests}
         action={!sales && platform.permissions["projects.manage"] ? <button className="primary-button" onClick={() => openForm("new")}>{locale === "zh" ? "新增项目" : "Create project"}</button> : undefined}
       />
+      <HubSpotIntakePanel summary={platform.hubspot} clients={platform.clients} locale={locale} refresh={refresh} localize={message => localizedError(message, locale)} showStaging={!sales} />
       <section className="request-summary-grid">
         <article>
           <span>
@@ -5818,6 +5845,8 @@ function ProjectRequestsPage({
                   tabIndex={0}
                   onClick={() => setSelectedId(s(item.id))}
                   onKeyDown={(event) => {
+                    // Keys from nested controls (row actions, HubSpot dialogs) belong to those controls.
+                    if (event.target !== event.currentTarget || document.querySelector('[role="dialog"][aria-modal="true"]')) return;
                     if (event.key === "Enter" || event.key === " ") {
                       event.preventDefault();
                       setSelectedId(s(item.id));
@@ -5827,7 +5856,7 @@ function ProjectRequestsPage({
                   <td>
                     <strong>{<BusinessText value={s(item.title)} />}</strong>
                     <small>
-                      <b>R{n(item.revision) || 1}</b> · {<BusinessText value={s(item.requirements)} />}
+                      <b>R{n(item.revision) || 1}</b> · {<BusinessText value={hubspotSanitizeText(item.requirements, locale)} />}
                     </small>
                   </td>
                   <td>
@@ -5898,6 +5927,7 @@ function ProjectRequestsPage({
                         {decisionNote(item.decision_notes)}
                       </small>
                     ) : null}
+                    {(() => { const link = hubspotLinkForRequest(platform.hubspot, item.id); return link ? <HubSpotLinkActions link={link} locale={locale} refresh={refresh} localize={message => localizedError(message, locale)} badges /> : null; })()}
                   </td>
                   <td>
                     <div className="table-actions">
@@ -5910,6 +5940,11 @@ function ProjectRequestsPage({
                         {locale === "zh" ? "查看详情" : "View details"}
                       </button>
                       {!item.project_id && ["submitted","needs_supplement","rejected"].includes(s(item.status)) && <button className="danger" onClick={event => {event.stopPropagation();setDeleteRequest(item);}}>{locale === "zh" ? "删除" : "Delete"}</button>}
+                      {sales && canReviseSubmitted(item, hubspotLinkForRequest(platform.hubspot, item.id)) ? (
+                        <button className="row-action" onClick={(event) => { event.stopPropagation(); setReviseRequest(item); }}>
+                          {locale === "zh" ? "修订已提交需求" : "Revise submitted request"}
+                        </button>
+                      ) : null}
                       {sales && returned(item) ? (
                         <button
                           className="row-action"
@@ -5942,6 +5977,8 @@ function ProjectRequestsPage({
         {!visible.length ? <Empty locale={locale} /> : null}
       </Panel>
       </>}
+      {reviseRequest && hubspotLinkForRequest(platform.hubspot, reviseRequest.id) ? <HubSpotReviseDialog request={reviseRequest} link={hubspotLinkForRequest(platform.hubspot, reviseRequest.id)!} locale={locale}
+        act={async (action, payload) => { const ok = await act(action, payload); if (ok) toast(locale === "zh" ? "修订已提交，等待项目负责人受理。" : "Revision submitted for project manager review."); return ok; }} onClose={() => setReviseRequest(null)} /> : null}
       {deleteRequest && <BusinessDeleteDialog kind="request" item={deleteRequest} locale={locale} close={() => setDeleteRequest(null)} saved={() => {setSelectedId("");refresh();}} />}
       {selected && !formMode && !decision ? (
         <div className="modal-backdrop">
@@ -6009,7 +6046,7 @@ function ProjectRequestsPage({
                 ) : null}
                 <section>
                   <h3>{locale === "zh" ? "需求内容" : "Requirements"}</h3>
-                  <p className="request-copy">{<BusinessText value={s(selected.requirements)} />}</p>
+                  <p className="request-copy">{<BusinessText value={hubspotSanitizeText(selected.requirements, locale)} />}</p>
                 </section>
                 <section className="request-source-documents">
                   <div className="request-section-heading">
@@ -6516,6 +6553,7 @@ function ProjectRequestsPage({
                     onClick={async () => {
                       if (await savePlanning(false) === null) return;
                       setDecisionVideos(currentPlanning.videos);
+                      setHubspotScope({ scope: "", taskId: "" });
                       setDecision("accept");
                     }}
                   >
@@ -6702,6 +6740,7 @@ function ProjectRequestsPage({
                   <p>{locale === "zh" ? "项目截止：" : "Project due: "}{formatDate(currentPlanning.projectDueDate, locale)} · {priorityLabel(currentPlanning.priority, locale)}</p>
                   {currentPlanning.notes && <p>{currentPlanning.notes}</p>}
                 </div>
+                <HubSpotAcceptanceScope state={hubspotAccept} value={hubspotScope} onChange={setHubspotScope} locale={locale} />
                 <p className="full-field request-decision-tip">
                   {locale === "zh"
                     ? "受理后立即创建项目，可从列表进入项目详情分配剪辑师与质检人员。"
@@ -6767,7 +6806,7 @@ function ProjectRequestsPage({
                     ? "primary-button"
                     : "secondary-button danger-button"
                 }
-                disabled={saving}
+                disabled={saving || (decision === "accept" && hubspotAcceptBlocked)}
               >
                 {saving
                   ? t.loading
@@ -9363,7 +9402,7 @@ function SalesProjectWorkflow({
                       <div className="workflow-message"><strong>{labelStatus(publisherStatus, locale)}</strong></div>
                     ) : status === "待客户预览" || status === "待交付" ? (
                       signoffAvailable(platform, project, language, final) &&
-                        <TaskConclusion key={authority + languageId} language={language} final={final} locale={locale} act={act} toast={toast} />
+                        <TaskConclusion key={authority + languageId} language={language} final={final} locale={locale} act={act} toast={toast} hubspot={platform.hubspot} languages={platform.languages} />
                     ) : status === "待最终确认" ? (
                       <div className="workflow-message warn">
                         <strong>
@@ -9484,8 +9523,8 @@ function signoffAvailable(platform: Platform, project: Row | undefined, task: Ro
     (platform.permissions.canManageProjects && project.project_owner_email === platform.account.email);
 }
 
-function TaskConclusion({ language, final, locale, act, toast, initialNotes = "" }: {
-  language: Row; final: Row; initialNotes?: string;
+function TaskConclusion({ language, final, locale, act, toast, initialNotes = "", hubspot, languages }: {
+  language: Row; final: Row; initialNotes?: string; hubspot?: HubSpotPlatformSummary; languages?: Row[];
 } & Pick<ReviewPageProps, "locale" | "act" | "toast">) {
   const zh = locale === "zh";
   const delivery = language.status === "待交付";
@@ -9496,9 +9535,12 @@ function TaskConclusion({ language, final, locale, act, toast, initialNotes = ""
   const lock = useRef(false), active = useRef(true);
   useLayoutEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
   useDraftRisk(Boolean(notes.trim()) || busy);
+  const hubspotClose = useHubSpotDelivery(delivery ? hubspot : undefined, language, languages, locale);
   const changed = fileId !== target.fileId || revision !== target.revision;
   async function submit(decision: "revision" | "confirmed" | "delivery") {
     if (lock.current || changed || !active.current || (decision === "revision" && !notes.trim())) return;
+    const closePayload = decision === "delivery" ? hubspotClose.payload() : {};
+    if (!closePayload) return;
     if (decision !== "revision" && !window.confirm(decision === "delivery"
       ? (zh ? "确认客户已收到这版成片？" : "Confirm that the customer received this final?")
       : (zh ? "确认客户已通过这版成片？" : "Confirm that the customer approved this final?"))) return;
@@ -9508,7 +9550,7 @@ function TaskConclusion({ language, final, locale, act, toast, initialNotes = ""
     if (revision) payload.expectedRevision = revision;
     try {
       const saved = decision === "delivery"
-        ? await act("project.deliver", { ...payload, notes: notes.trim() })
+        ? await act("project.deliver", { ...payload, notes: notes.trim(), ...closePayload })
         : await act("sales.customer_feedback", { ...payload, languageProjectId: s(language.id), decision, comments: notes.trim() });
       if (active.current && saved) {
         setNotes("");
@@ -9527,6 +9569,7 @@ function TaskConclusion({ language, final, locale, act, toast, initialNotes = ""
       <textarea rows={3} value={notes} onChange={event => setNotes(event.target.value)}
         placeholder={delivery ? undefined : zh ? "退回修改时，请填写需要调整的内容" : "Describe the changes needed for a revision"} />
     </label>
+    {delivery && hubspotClose.render(busy)}
     {changed && <p role="alert">{zh ? "成片或任务状态已更新。" : "The final or task status has changed."} <button type="button"
       onClick={()=>setTarget({fileId, revision})}>{zh ? "已核对当前成片" : "I reviewed the current final"}</button></p>}
     <div className="sales-decision-row">{delivery ?
@@ -9579,7 +9622,7 @@ function ReviewActionDialog({ platform, languageId, kind, notes, locale, act, to
         <Status value={publisherTaskDisplayStatus(project.source_system, language.status, language.deseret_stage ?? project.deseret_stage)} locale={locale}/>
       </div>{final && signoffAvailable(platform, project, language, final) &&
         <TaskConclusion key={platform.account.email + ":" + platform.account.access + ":" + languageId + ":" + s(language.status)}
-          language={language} final={final} locale={locale} act={act} toast={toast} initialNotes={notes}/>}</div>}
+          language={language} final={final} locale={locale} act={act} toast={toast} initialNotes={notes} hubspot={platform.hubspot} languages={platform.languages}/>}</div>}
   </DialogSections></dialog>;
 }
 
@@ -23077,7 +23120,8 @@ function Workspace({
           />
         );
       case "projects":
-if (account.access === "project") return <ProjectManagementWorkspace platform={platform} locale={locale} search={search} initialClientId={projectClientFilter} onOpen={openProject} onBack={()=>navigate("projects")} onProjectDeleted={refresh} refreshPlatform={refreshPlatform} mutate={projectActResult} toast={toast} renderFile={file=><ProjectFileActions file={file} locale={locale}/>}/>;
+if (account.access === "project") return <ProjectManagementWorkspace platform={platform} locale={locale} search={search} initialClientId={projectClientFilter} onOpen={openProject} onBack={()=>navigate("projects")} onProjectDeleted={refresh} refreshPlatform={refreshPlatform} mutate={projectActResult} toast={toast} renderFile={file=><ProjectFileActions file={file} locale={locale}/>}
+          projectExtras={hubspotActive(platform.hubspot) ? project => <HubSpotProjectLinks summary={platform.hubspot} project={project} languages={platform.languages} locale={locale} refresh={refresh} accountEmail={platform.account.email} localize={message => localizedError(message, locale)} /> : undefined}/>;
         return account.access === "production" ? (
           <ProductionTasksPage
             key={`${editorListOwner}:${editorListRouteVersion}`}
@@ -23105,7 +23149,8 @@ if (account.access === "project") return <ProjectManagementWorkspace platform={p
           />
         );
       case "project-detail":
-        if (account.access === "project") return <ProjectManagementWorkspace platform={platform} locale={locale} selectedProjectId={selectedProjectId} selectedLanguageId={selectedLanguageId} onOpen={openProject} onBack={returnFromProject} onProjectDeleted={refresh} refreshPlatform={refreshPlatform} mutate={projectActResult} toast={toast} renderFile={file=><ProjectFileActions file={file} locale={locale}/>}/>;
+        if (account.access === "project") return <ProjectManagementWorkspace platform={platform} locale={locale} selectedProjectId={selectedProjectId} selectedLanguageId={selectedLanguageId} onOpen={openProject} onBack={returnFromProject} onProjectDeleted={refresh} refreshPlatform={refreshPlatform} mutate={projectActResult} toast={toast} renderFile={file=><ProjectFileActions file={file} locale={locale}/>}
+          projectExtras={hubspotActive(platform.hubspot) ? project => <HubSpotProjectLinks summary={platform.hubspot} project={project} languages={platform.languages} locale={locale} refresh={refresh} accountEmail={platform.account.email} localize={message => localizedError(message, locale)} /> : undefined}/>;
         if(account.access === "production") {
           const task=platform.languages.find(item=>item.id===selectedLanguageId&&item.project_id===selectedProjectId);
           const project=platform.projects.find(item=>item.id===selectedProjectId);

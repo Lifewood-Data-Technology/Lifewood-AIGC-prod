@@ -358,7 +358,7 @@ function render() {
   $("layer").innerHTML = ({brief: briefSheet, deliver: deliverSheet, diff: diffSheet, bind: bindSheet})[scene]?.() || "";
   document.body.style.overflow = modal ? "hidden" : "";
   positionSheet(); document.querySelectorAll("[data-p]").forEach(i => i.style.setProperty("--p", i.dataset.p));
-  if (key) { const n = document.querySelector(key); if (n && !n.disabled) { n.focus({preventScroll: true}); if (caret != null && n.setSelectionRange && n.type === "text") try { n.setSelectionRange(caret, caret); } catch {} } }
+  if (key) { const n = document.querySelector(key); if (n && !n.disabled) { n.focus({preventScroll: true}); if (caret != null && n.setSelectionRange && n.type === "text") try { n.setSelectionRange(caret, caret); } catch { /* storage or selection unavailable: keep the in-memory state */ } } }
 }
 function positionSheet() { document.documentElement.style.setProperty("--top", $("tools").getBoundingClientRect().bottom + "px"); }
 
@@ -378,14 +378,15 @@ function openScene(next) {
   if (next === "create" || next === "brief") { switchBrief(next); scene = "brief"; } else scene = next;
   choice = ""; Object.assign(bind, {fetch: "idle", ack: false, stale: false});
   render();
-  if ($("layer").firstChild) document.querySelector(".sheet h2")?.setAttribute("tabindex", "-1"), document.querySelector(".sheet h2")?.focus({preventScroll: true});
+  const heading = $("layer").firstChild ? document.querySelector(".sheet h2") : null;
+  if (heading) { heading.setAttribute("tabindex", "-1"); heading.focus({preventScroll: true}); }
 }
 function closeSheet() {
   openScene(scene === "bind" ? "admin" : ["deliver","brief"].includes(scene) ? "sales" : "queue");
   const back = opener && document.querySelector(opener); (back || document.querySelector("main h1"))?.focus?.({preventScroll: true}); opener = null;
 }
 function error(msg) { $("error").textContent = msg; $("error").scrollIntoView({block: "nearest"}); }
-function showFieldErrors(msg) { const kept = {...fieldErrors}; render(); fieldErrors = kept; error(msg); const first = Object.keys(kept)[0]; first && document.querySelector(`[name="${first}"]`)?.focus(); }
+function showFieldErrors(msg) { const kept = {...fieldErrors}; render(); fieldErrors = kept; error(msg); const first = Object.keys(kept)[0]; if (first) document.querySelector(`[name="${first}"]`)?.focus(); }
 
 function runSync() {
   if (sync.state === "loading") return;
@@ -434,14 +435,14 @@ document.addEventListener("click", e => {
   if (a.startsWith("row-")) { selected = Number(a.slice(4)); render(); return; }
   if (a.startsWith("filter-")) { filter = a.slice(7); render(); return; }
   if (a === "sync") { runSync(); return; }
-  if (a === "save") { let saved = false; try { sessionStorage.setItem(draftKey(), JSON.stringify({brief, subjectEdited})); saved = true; } catch {} notice(saved ? t("草稿已保存在本标签页。","Draft saved in this tab.") : t("此浏览器无法暂存草稿，请保持当前窗口打开。","This browser cannot store drafts. Keep this window open.")); return; }
+  if (a === "save") { let saved = false; try { sessionStorage.setItem(draftKey(), JSON.stringify({brief, subjectEdited})); saved = true; } catch { /* storage or selection unavailable: keep the in-memory state */ } notice(saved ? t("草稿已保存在本标签页。","Draft saved in this tab.") : t("此浏览器无法暂存草稿，请保持当前窗口打开。","This browser cannot store drafts. Keep this window open.")); return; }
   if (a === "submitBrief") {
     if (brief.service_type !== "video_generation") return;
     if (creating && (!brief.content.trim() || !map[brief.aigc_language] || !isoDate(brief.target_completion_date) || brief.target_completion_date < TODAY)) { error(t("请填写原始需求说明、可映射的制作语种，以及今天或之后的目标完成日期（YYYY-MM-DD）。","Enter a description, a mappable production language and a target date of today or later (YYYY-MM-DD).")); return; }
     if ((subjectEdited && !brief.subject.trim()) || (brief.planned_video_quantity !== "" && (+brief.planned_video_quantity < 0 || !Number.isSafeInteger(+brief.planned_video_quantity)))) { error(t("请核对项目名称与计划片数（非负整数）。","Check the project name and quantity (a whole number, 0 or more).")); return; }
     if ((brief.aigc_start_date && !isoDate(brief.aigc_start_date)) || (brief.target_completion_date && !isoDate(brief.target_completion_date))) { error(t("日期请按 YYYY-MM-DD 填写。","Enter dates as YYYY-MM-DD.")); return; }
     briefBusy = true; render();
-    setTimeout(() => { briefBusy = false; try { sessionStorage.removeItem(draftKey()); } catch {} if (creating) submittedNew = brief.subject || t("未命名需求","Untitled request"); closeSheet(); notice(creating ? t("需求已提交，等待 PM 受理。","Request submitted for intake.") : t("修订已提交，等待 PM 受理。","Revision submitted for intake.")); }, 500);
+    setTimeout(() => { briefBusy = false; try { sessionStorage.removeItem(draftKey()); } catch { /* storage or selection unavailable: keep the in-memory state */ } if (creating) submittedNew = brief.subject || t("未命名需求","Untitled request"); closeSheet(); notice(creating ? t("需求已提交，等待 PM 受理。","Request submitted for intake.") : t("修订已提交，等待 PM 受理。","Revision submitted for intake.")); }, 500);
     return;
   }
   if (a === "confirmDeliver") {
@@ -485,6 +486,6 @@ document.addEventListener("keydown", e => {
   }
 });
 window.addEventListener("resize", positionSheet);
-function restoreDraft() { try { const draft = JSON.parse(sessionStorage.getItem(draftKey())); if (draft) { for (const k of Object.keys(brief)) if (typeof draft.brief[k] === "string" && (creating || !["aigc_language","service_type"].includes(k))) brief[k] = draft.brief[k]; subjectEdited = draft.subjectEdited === true; } } catch {} }
+function restoreDraft() { try { const draft = JSON.parse(sessionStorage.getItem(draftKey())); if (draft) { for (const k of Object.keys(brief)) if (typeof draft.brief[k] === "string" && (creating || !["aigc_language","service_type"].includes(k))) brief[k] = draft.brief[k]; subjectEdited = draft.subjectEdited === true; } } catch { /* storage or selection unavailable: keep the in-memory state */ } }
 restoreDraft();
 render();
