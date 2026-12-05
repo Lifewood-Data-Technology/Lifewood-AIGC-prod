@@ -1,0 +1,475 @@
+# HubSpot Ticket 接入与受控修订
+
+Gate 2 评审稿 · 2026-12-05　基线 `feat/hubspot-integration @ cdb41b02bab30a94a1183e0cf237d4ed617c1203`。本文的接口、DDL、预算及验收断言供 Gate 3 实施。图库只使用人工合成的工单、人员代号、项目和公司。
+
+## 1　证据与基线差异
+
+联合方案记录 Portal 246959968 的 94 条 Ticket。视频 86、SEO 3、网站 2、其他 1、空服务 2。Completed 62、Draft 11、In Progress / Client Review / Rework 各 6、Not Started 2、Ready for Delivery 1。78 条历史交期、17 条有正文、0 条有片数、16 条缺语种。阶段活跃候选最多 21 条，仍须逐单校验服务和归属。属性依据用户提供的 hubspot-ticket-properties-schema.json，导出于 2026-12-05T06:35:27.538Z，SHA-256 为 `01cfa320ff2485864b56ed544bc85e054592ce89a5f13715a86cea03c9ca07a3`。条件必填来自 Gate 1 Chrome 勘察，Create 弹窗必填仍待确认。aigc_language 为单选，门户有自定义对象「关联项目」。Gate 5 评估它的 objectTypeId、主键、Ticket 关联方向/基数及最小只读权限，作为项目级锚点。上线前以人工核准的本地项目和语言任务作为绑定范围。
+
+对比 D:/lifewood-aigc-production-workbench 的当前工作副本（含未提交及非忽略新增），旧 HEAD 为 `eca82fa5545b1ee3df0fcbf7e4e8c655c253d6ed`，旧仓无 cdb41b0 对象。两侧按 git ls-files --cached --others --exclude-standard 取 app、db、lib、runtime、scripts、tests、package.json，CRLF→LF 后按内容比较。共存 360 项，290 同、70 异，旧仓独有 378、基线独有 131（两边测试树不同）。当前仓库根目录无 AGENTS.md，使用会话中用户提供的全局规则。
+
+| 文件 / 范围 | 实际核查（SHA-256 前 12 位，基线 / 旧工作副本） | 前置或本轮处置 |
+|---|---|---|
+| 2.5 / 3 · UI 与协作验收 | Claude（t7t）主导前端 UI 修改与 Chrome 视觉闭环，保持原生信息密度，覆盖加载、空态、错误、禁用、差异态、键盘焦点与多端布局 | 1440 / 1366 / 390 视口、中英及明暗实拍。Codex（t7s）主导后端、0014、隔离测试与压测；Gemini 总控复测，组织跨模块交叉复审，Claude 与 Codex 互审界面和后端契约 |
+| runtime/server.ts | cba74a104c5b / f7ec2e229b8f。基线有 publicIngress、trustedProxy 互斥及 Deseret 维护器启停 | 沿用现有可信入口及鉴权链，增加 worker 启停；整文件回移会丢失公网保护 |
+| lib/request-security.ts、runtime/trusted-proxy.ts | 分别同为 37969b842ff4、5c3482220500。trusted-proxy 虽在旧仓未跟踪，内容已合入 | 无需 cherry-pick |
+| lib/server-auth.ts、runtime/audit-request.ts | a1d5dc57aa50 / e2fc26d4c187，1afc3a89ee1a / b8e329d9bedc | 复用基线精确路由、身份剥离、响应审计 |
+| app/WorkbenchClient.tsx、PM 工作区、db/backend.ts | backend 726b833d974e / 9e4e2da62f5b；基线已有 Phase 1 签批、人员安排和规划并发 | 仅在基线增补专用动作；上传恢复、预览、制作工作区修正单独评估 |
+| db/business-deletion*、direct-upload*、runtime/wasabi.ts、db/mysql/config.ts、sql.ts、package.json、旧测试入口 | 两侧存在非迁移差异；基线有删除保护、直传及 prepared 限额 | 使用基线事务与权限；无必需前置拣选，不引入旧部署和测试脚本 |
+| migrations.mjs、schema-contract.json、verify-schema、cleanup-inventory | 基线注册到 0013，旧设计以 0008 收尾 | 从基线追加 0014、契约及清理登记 |
+| 已发布 0001–0013 | 0009 Deseret 接入、0010 归档、0011 状态修复、0012 来源追踪、0013 task-share-review。0013 发布摘要 9b34a55fe093a0658dc88462c259509507199fea9a31fff01d62b1f2f59f1457 | 冻结原字节、编号和摘要；禁引入旧 0008/0009 方案 |
+
+视觉锚点为 SalesProjectBriefModal（WorkbenchClient.tsx:3612）和 ProjectRequestsPage（5027）。工单信息、交付规格和文档作为现有弹窗分区；状态徽章、差异弹窗、附属来源标签嵌入 AIGC 工作台。纸底 #FAFAF7、主绿 #045538、深底 #15231E、墨色 #18342A、暖提示 #FFF0D4 / #744516。移动端单列，弹窗内容独立滚动。
+
+## 2　Ticket ↔ AIGC 字段与状态
+
+2539430644 是 hs_pipeline，工单 id 独立按字符串传输。只允许 Ticket，Portal、管线、内部服务值都精确匹配。初次发现 Draft、历史 Completed、其他管线均不建待办。已绑定单逐 ID 单独查，退 Draft、改非视频、归档或移管线则 paused_scope_mismatch，停出站。非视频留痕仅在有业务归属的既有链接下可见。未知阶段待核。
+
+| 外部输入 | 入站保存 / AIGC 落点 | 写回或保护 |
+|---|---|---|
+| id、archived、hs_merged_object_ids、hs_lastmodifieddate、hs_pipeline、hs_pipeline_stage | 主键、别名、改动时刻和阶段逐单验证；ID 不转 JS Number | 只写获准的目标阶段 |
+| subject、content | title；原始正文原样留存（区分 null、空串与缺字段）；requirements 保留来源 | 不上传拼装文案 |
+| Primary Company、hubspot_owner_id | 关联 ID + 已核准客户映射；owner ID 映到启用的本地销售；展示 Primary 标签。公司读取 403 时使用经验证 Workflow 的关联线索，再用可信映射复核 | 缺客户挂 missing_company；缺 owner 待认领。凭公司名/联系人文本不得创建归属 |
+| createdate、最近客户回复 | 时间信息只读；属性清单未给出最近回复的已确认内部名，缺失留空 | 不写 |
+| hs_ticket_priority、service_type | LOW/MEDIUM → standard，HIGH → high，URGENT → urgent；原值保留。严格检查 video_generation | standard 不足以反推 LOW/MEDIUM；原值优先 |
+| aigc_language | 单选→language_codes；异常多值/未知值留在 raw_snapshot，unmapped_language 只读，空语种待确认 | 本地多语须显式择主或省略此属性；禁止默认取第一个 |
+| aigc_video_duration、aigc_video_style | 按原始枚举入规格；Custom / Other 不推算 | 仅表列枚举，可保留外部原值 |
+| planned_video_quantity | 空串/null 与明确的 0 分别保存，均挂 missing_quantity，videos_json='[]'；负数、小数、超业务上限待核。PM 核定正整数后建逐片规格 | 不默认为 1，不把空序列化成 0 |
+| aigc_start_date、target_completion_date | schema 类型 datetime。保留原始时间和 external_due_date，按业务时区取日历日。历史日期放行并挂 past_due_date。缺失或无效则保留外部原值并挂 missing_due_date，停在 staging，不创建请求 | 界面显示外部原值；PM 必须显式核定有效排产日；只提交核定日期。时区及午夜往返在 Gate 5 校核 |
+| actual_completion_date、acceptance_status、acceptance_date | 两个日期为 datetime；保存原始时间与本地交付收据 | 仅在已获准的完成动作提交；可选日期空则省略 |
+| aigc_rework_required、rework_reason、rework_status、rework_notes、hold_reason | 保留外部布尔值、7 项多选原因、3 项状态、意见与选填挂起原因。布尔缺失与 false 分开 | 首版只读。销售修改意见保存在本地反馈；将来专项开启返修写回时，多选去重并按属性顺序用分号连接 |
+| 参考文档 / Note | 浏览器直传 Wasabi，单个需求文档 ≤25 MB，本地留 request_revision、object_key、checksum 与权限 | 默认仅本地时间线。单独获准启用 Note 后仅附 AIGC 受控深链及回执 ID，禁文件名、人名、签名 URL、正文和存储键 |
+
+**原文稀疏。** content 为空时按名称、服务、语种、时长、风格、片数、目标日期固定顺序拼摘要，缺值标待核定。PM 分开显示「原始 Ticket description」与「[系统按结构化字段拼装]」。提炼器标注 original_content / structured_fallback；原始快照和外部 Note 都不得用派生说明冒充客户原文。
+
+**同步摘要。** 固定版本、白名单键序、UTF-8 JSON、显式存在位；枚举保持大小写，多选去重按选项顺序归一，日期/数量规范化可比投影。原始值另存。SHA-256 仅计算规范原始业务属性，排除本地文案、抓取时间、版本计数；修改时间独立作并发证据。写后 GET 带 propertiesWithHistory；按 §3.3 核清写入次序后才以同一完整投影登记 last_outbound_hash；比较期望变更与未写字段，第三方附带差异进入 pending_review。回声匹配才标 ignored_echo。
+
+### 2.1　语言对照（25 个源值、20 个本地代码）
+
+| HubSpot 内部值 | 默认制作代码 | 受理规则 |
+|---|---|---|
+| English | en-US | 默认地区，PM 可核定具体地区 |
+| Chinese - Mandarin | zh-CN | 直接映射 |
+| Chinese - Cantonese | yue-HK | 直接映射 |
+| Japanese | ja-JP | 直接映射 |
+| Korean | ko-KR | 直接映射 |
+| Malay | ms-MY | 直接映射 |
+| Indonesian | id-ID | 直接映射 |
+| Thai | th-TH | 直接映射 |
+| Vietnamese | vi-VN | 直接映射 |
+| Filipino / Tagalog | — | unmapped_language，锁定远端原值，PM 核定实际制作语种 |
+| Burmese | — | unmapped_language，锁定远端原值，PM 核定实际制作语种 |
+| Khmer | — | unmapped_language，锁定远端原值，PM 核定实际制作语种 |
+| Lao | — | unmapped_language，锁定远端原值，PM 核定实际制作语种 |
+| Spanish | es-ES | 默认地区，PM 可核定具体地区 |
+| French | fr-FR | 直接映射 |
+| German | de-DE | 直接映射 |
+| Portuguese | pt-BR | 默认地区，PM 核实 |
+| Italian | it-IT | 直接映射 |
+| Dutch | — | unmapped_language，锁定远端原值，PM 核定实际制作语种 |
+| Polish | — | unmapped_language，锁定远端原值，PM 核定实际制作语种 |
+| Russian | — | unmapped_language，锁定远端原值，PM 核定实际制作语种 |
+| Arabic | ar | 地区未指定，PM 核实 |
+| Hindi | hi-IN | 直接映射 |
+| Turkish | — | unmapped_language，锁定远端原值，PM 核定实际制作语种 |
+| Other | — | unmapped_language，锁定远端原值，PM 核定实际制作语种 |
+
+English、Spanish、Arabic、Portuguese 四项均挂 `default_region_assumed`，Arabic 保留无地区代码 ar；本地明确核定后保留决策。外部属性始终使用原始无地区枚举。反向 en-US / en-GB → English；es-ES / es-419 → Spanish；ar-SA / ar → Arabic。保留本地已核准的地区，重拉不能重置。zh-TW 仅指繁体书写，不能据此猜出口语，须显式选口语或省略该属性。其他 13 个映射代码按表反查。用户补发口径优先于早期 English → en-GB。Indonesian 与 Vietnamese 均可映射；Filipino / Tagalog 是一个选项。hs_ticket_language_ai_tag 不参与制作语种映射。
+
+### 2.2　受控枚举及阶段
+
+- `acceptance_status`（5）　`Not Submitted`、`Under Review`、`Revision Required`、`Partially Accepted`、`Accepted`
+- `aigc_rework_required`（2）　`true`、`false`
+- `aigc_video_duration`（10）　`5s`、`10s`、`15s`、`30s`、`45s`、`60s`、`90s`、`120s`、`180s`、`Custom`
+- `aigc_video_style`（9）　`Corporate`、`Lifestyle`、`Medical`、`UGC`、`Social Media`、`Promotional`、`Educational`、`Other`、`Custom`
+- `hs_ticket_priority`（4）　`LOW`、`MEDIUM`、`HIGH`、`URGENT`
+- `rework_reason`（7）　`Client Requirement Change`、`Quality Issue`、`Content Error`、`Language / Localization Issue`、`Style Mismatch`、`Technical Issue`、`Other`
+- `rework_status`（3）　`Pending`、`In Rework`、`Rework Completed`
+- `service_type`（5）　`video_generation`、`website_development`、`hosting_and_website_care`、`seo_aeo_geo`、`other`
+
+**Policy B 已定案。** 入站识别全部九阶段。首版出站只在符合条件时从 submitted 外建 Not Started，以及在本地完成交付后写 Completed。以下“来源”指写前 GET 读到的远端阶段。
+
+| HubSpot 阶段 | ID | 入站识别与本地处理 | 首版出站契约 |
+|---|---|---|---|
+| Draft | 4324594375 | 首次发现跳过；已绑定退回 Draft 保留快照并暂停 | 不建 Draft；尝试关单转人工 |
+| Not Started | 4243065534 | 按 §3.1 校验接单条件 | 可选外建的唯一初始阶段；允许从此阶段直结 Completed |
+| In Progress | 4243065535 | 外部阶段只读徽章，保留快照 | 允许作为关单来源 |
+| Internal Review | 4243065536 | 外部阶段只读徽章，保留快照 | 不在关单来源白名单，转人工 |
+| Ready for Delivery | 4243065537 | 外部阶段只读徽章，保留快照 | 允许作为关单来源 |
+| Client Review | 4243065538 | 外部阶段只读徽章，保留快照 | 允许作为关单来源 |
+| Rework | 4247902939 | 展示外部返修徽章与原因，进入 pending_review 提示核对，暂停自动关单 | 首版不写；关单转人工 |
+| On Hold | 4243065540 | 展示「HubSpot 外部挂起」徽章，暂停该工单的自动关单及所有出站写入 | 首版不写；关单转人工 |
+| Completed | 4243065539 | 历史仅显式补绑；已绑定单核对回执，永不反推本地交付 | 仅作最终关单目标；已完成且证据一致则幂等，冲突转人工 |
+
+四个只读生产阶段均不设出站位。外部徽章不改变本地规划、QC、签批、返修或暂停状态。Rework / On Hold 的快照与阻断独立于出站开关，§4 的预留位不改变首版行为。
+
+## 3　事务边界、受理与写回
+
+**驱动契约。** cdb41b0 的 db/mysql/driver.ts:22–33 在每个交互事务开始时于同一池连接执行 `GET_LOCK(CONCAT(DATABASE(), ':lifewood-batch'),30)`，设置 SERIALIZABLE 后才 beginTransaction，finally 释放命名锁。Statement.bind（约 213 行）接受 null、string、有限 number，拒绝 Buffer。0014 的全部模板通过 `env.DB.transaction(async c => c.execute(SQL, binds))` 的原始 mysql2 连接执行，包括 FOR UPDATE、ON DUPLICATE KEY、BINARY(32) 摘要绑定。复合事务在同一回调依次 await；禁止回调内再调用会另开连接的 db.prepare/batch/guardedMutation。基线权限、审计与通知所需语句在此连接上执行固定等价文本。事务内不联网。
+
+Gate 3 在原 transaction/acquireBatchLock 上增加受限的锁等待参数，默认值仍为 30 秒。Webhook E01 选 2 秒（允许 2–3 秒），原锁名称、隔离级别及 finally 语义一致。超时返回 503 + Retry-After；禁止用 Promise.race 包装后台仍可能提交的 30 秒请求。进程内或数据库连接租约只负责选出一个 worker，不能替代全库锁。监测锁等待/持有时间，E01 事务只做有界回执登记。
+
+### 3.1　轮询、暂存、修订
+
+1. 定时/手动同步共享 lease_owner（每次新 UUID）、固定 windowStart/upper/after 与活跃链接游标。按页取远端快照在事务外进行，**每单一个短事务**：C01 校核连接身份、租约及模式，校验 scope、主/合并 ID 墓碑，按 L01 → L02 查链接，以对象身份、原始 hash 和本地版本幂等提交。整页每项都已持久处理或明确忽略后，**最后独立小事务**持 C01 核对旧游标、租约及数据库时钟，以 C06 推进；一单失败不推进，崩溃重读已提交项无副作用。重叠窗覆盖边界时刻，同毫秒满页按 ID 切片或报警保留水位。另按 L03 逐 ID 复核已绑定单，覆盖移管线、退 Draft、归档与合单。60 秒租期、20 秒续租、10 秒网络超时为初始配置。
+2. 首次发现的活跃视频单需要**可用本地客户、启用的销售归属、有效外部日历交期、至少一项受支持制作语种**。缺任一项仅写 link（staging）、alias 和缺项 flags，不写 request、revision 或待受理通知。PM 授权范围内的暂存记录单列，不能立项；暂存不开放给没有客户范围的销售。历史有效交期放行并标记，缺量挂旗但不阻塞其余条件齐全的入站。补齐后在一次单工单事务内写 B02、B04、L06、审计及通知；重复投递返回同一请求。已建请求若远端后来缺项，保留原业务版本进 pending_review，禁止用空值覆盖。
+3. 新创建模式为 `hubspot_intake`。B04 入站主体固定 `hubspot:ticket`，真实销售修订走单独的既有具名修订写入。Gate 3 必审 backend.ts:5741（pm_direct 仅限符合派单条件的负责人直建）、5784（分别复查销售归属、上传能力和创建模式）、5822（legacy-only 文档 CAS；HubSpot 单只在受控 submitted 修订内明确授权，不能泛化为所有非直建）、6211（pm_direct 专有文档集守卫；外部修订以快照、文档版本与 planning CAS 防分析漂移）。逐分支测试 legacy / pm_direct / hubspot_intake，回归现有人工表单与 rejected / needs_supplement 重提。
+4. 未受理、未发生本地或规划修改且无出站作业的外部变化可追加新修订。新增 sales.project_request.revise_submitted 限本人且 requests.create，带 revision、plan_version、recycle_revision。B03 根据变化字段对旧 planning_json 做最小合并，仅删除依赖已变输入的裁决/分析引用；规划内容变化才推进 plan_version。在同一修订事务内，B05 读取上一版有效文档，逐条用 B09 将元数据带入新版本。每条分配新 ID 与创建时间，保留原 object_key、校验值与上传者。每次须插入一行，否则回滚整次修订。已规划/受理、存在未确认写回、过期版本一律保留 base/local/remote，进入 pending_review。裁决时重取双方版本，冲突 409 保留输入。已立项的远端更新只记变更申请。正式立项继续走 project.request.accept，有效排期、片数、制作语种及分析裁决均须核定。
+5. 轮询、Webhook 后的读取和绑定复核均按 §2.2 保存有权记录的外部阶段快照。单纯阶段变化更新快照与徽章，不据此创建业务修订或推进制作。Rework 将符合准入的活动链接置 pending_review；On Hold 将外部挂起原因持久化到链接核查标记。缺少准入字段时保留 staging 及对应标记，不提前创建请求。每次入队、派发均检查当前快照、标记及待核状态。远端解除挂起后重新 GET 并复核范围、版本和待核原因，不回放挂起期间的动作。
+
+### 3.2　工单范围与历史绑定
+
+每个 Ticket 对应一个 (project_id, language_project_id)；明确选整项目时后者为 NULL。同一项目可有多个各自独立的单语 Ticket。未绑定项目时 __uq_scope 返回 SQL NULL；已绑定时对含 JSON null 的完整元组计算哈希，因此整项目占位最多一行。B07 锁项目，B08 验语言任务归属，L04 枚举该项目既有范围。整项目占位与任何语种范围互斥；两个不同语言任务可共存，同范围重复绑定返回 409。单 Ticket 限一个活动范围。变更范围需带原版本显式确认，再次验证客户和删除锁。
+
+补绑 lookup / confirm 均要求角色 project、projects.manage、`integrations.hubspot.bind` 及目标项目管理范围。能力仅授业务项目负责人/经理，Sales、system 永不授予。只读 lookup 验目标并写第一条审计；服务端签发 5 分钟 HMAC 票据，绑定 actor、projectId、languageProjectId 或整项目、外部 ID、远端 hash/mtime、本地版本、用途、nonce、到期时间。confirm 校验 HMAC/时限、重读远端、租约与权限，再以唯一范围及幂等收据原子补绑并写第二条审计。重放同一成功请求返回原收据，ID、范围或版本变化报 409。历史 Completed 进入 history_only，不进队列。
+
+成片签批沿用 signoffAuthority、当前文件及 workflow_revision、Deseret 出版方签批。sales.customer_feedback 的修改意见按原业务动作保存在本地。project.deliver 只聚合**此 Ticket 关联范围**内的必需成片；集合须非空，全部完成当前版本签批及交付。整项目占位才覆盖全项目。actual_completion_date 取使该范围完成的最后一份交付回执日期，acceptance_status 须为 Accepted。可选 acceptance_date 留空则省略，填写时须为有效日历日期且不早于回执日。Partially Accepted 进 pending_review，其他非确认值禁止关单。本地资格由这些证据决定，远端来源另按 §3.3 校验。
+
+### 3.3　远端写入与结果不确定
+
+首版阶段写回仅有两条路径。① 已提交（submitted）且获准外建的需求创建 Not Started，草稿与本地修订不生成阶段写回。外建要求 controlled_bidirectional、独立建单能力及可检索且可写的门户唯一属性 aigc_request_id，以本地请求稳定 ID 查重；该属性未就绪时关闭自动外建。② 已关联 Ticket 的 project.deliver 满足 §3.2 后，按 Bit 0 请求写 Completed。外建与 Bit 0 独立。Note 默认只记本地时间线，未来独立授权的 Note 能力只附受控深链与回执 ID，不能借此写阶段。
+
+**Completed 写前分支。** GET 确认对象、范围、版本后，仅允许远端 Not Started、In Progress、Ready for Delivery、Client Review 四个来源直接 PATCH Completed 及验收字段。首要验证路径为 `Not Started → Completed`。远端 Draft、Rework、On Hold、Internal Review 或未知阶段均停止写入，保留快照并进入 pending_review 人工核对；已暂停的链接保留原暂停原因，并在核对事项中登记关单冲突。远端已 Completed 且范围、验收字段及回执证据一致时返回幂等结果，零 PATCH；证据冲突或不足时进入 pending_review。门户明确因阶段规则拒绝直结则记录拒收依据并转人工，限流和结果未知按 §5 分流，严禁自动补写任何中间阶段。外部结果不回滚已完成的本地交付。
+
+入队和 J08 派发前都以 C01 重读连接。里程碑 PATCH 同时要求 `mode='controlled_bidirectional'`、对应 bit 已开启、当前版本已获准使用该目标，以及来源、范围、冲突和权限检查通过。调用者通过通用 patch、后台重试或手动同步均不得绕过这些条件。Gate 5 核查通过前，服务器只接受首版目标，不因预留位存在而启用 Rework / On Hold。将来经专项批准的 Rework 动作仍须校验来源 Client Review、至少一项 rework_reason、非空 rework_notes 与 Pending / In Rework 状态；获准的 On Hold 动作须验证活跃非终态，hold_reason 可选。两者均需显式业务意图，不从原销售反馈或本地暂停自动推导。
+
+每次 PATCH/Note 前 GET 主 Ticket，核验 portal、archived、hs_merged_object_ids、pipeline、service_type、当前 stage、mtime、范围与 expected_revision。主键变更先处理别名，拒绝任意外部重定向。写前短事务再检查租约、开关、回收/停用和版本，J08 先提交 dispatched_ms 才发 HTTP。PATCH 后 GET 时用 `propertiesWithHistory` 请求所写字段、阶段和关键范围字段，以写前历史基点、期望值、时间及可得 sourceType/sourceId 比较期间各版本；即使最终值相同也检查第三方插队。历史缺项、归属不可辨、同刻顺序不清或有未写字段漂移，即保留证据进 pending_review。仅完整证据吻合时更新 last_outbound_hash 并忽略回声。写操作收到能证明整次未生效的拒收回执时按 §5 J13 处理。超时、中断、5xx 或丢失响应时保留派发证据并只读对账。
+
+## 4　0014-hubspot-integration.sql 完整建表草案
+
+六张表采用 InnoDB 和 utf8mb4_0900_bin。模式、状态、动作和别名类型使用 VARCHAR(32)，索引按全值。长正文/原始 JSON 不入检索索引，保留 0001–0013 既有前缀索引。引用存在性、作用域和删除顺序由同库事务与 verify-schema 保证。业务 ID 按字符串绑定，哈希按 32 字节 Buffer 绑定。主键/别名索引哈希使用与 0001 相同的 UTF-8 JSON_ARRAY 序列化。
+
+```sql
+CREATE TABLE hubspot_connections (
+  id VARCHAR(255) NOT NULL PRIMARY KEY,
+  portal_id VARCHAR(255) NOT NULL,
+  pipeline_id VARCHAR(255) NOT NULL,
+  mode VARCHAR(32) NOT NULL,
+  outbound_milestones TINYINT UNSIGNED NOT NULL DEFAULT 1,
+  cursor_json LONGTEXT NOT NULL,
+  lease_owner VARCHAR(255) NULL,
+  lease_until_ms BIGINT NULL,
+  revision BIGINT NOT NULL DEFAULT 1,
+  singleton TINYINT NOT NULL DEFAULT 1,
+  UNIQUE KEY uq_hs_singleton (singleton),
+  CHECK (singleton=1),
+  CHECK (mode IN ('off','readonly_poll','controlled_bidirectional')),
+  CHECK (outbound_milestones BETWEEN 0 AND 7),
+  CHECK (JSON_VALID(cursor_json) AND revision>0),
+  CHECK ((lease_owner IS NULL) = (lease_until_ms IS NULL))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+--> statement-breakpoint
+CREATE TABLE hubspot_object_links (
+  id VARCHAR(255) NOT NULL PRIMARY KEY,
+  connection_id VARCHAR(255) NOT NULL,
+  external_object_type VARCHAR(32) NOT NULL DEFAULT 'ticket',
+  external_object_id VARCHAR(255) NULL,
+  hs_merged_object_ids LONGTEXT NOT NULL DEFAULT ('[]'),
+  client_id VARCHAR(255) NULL,
+  request_id VARCHAR(255) NULL,
+  project_id VARCHAR(255) NULL,
+  language_project_id VARCHAR(255) NULL,
+  head_sequence_no BIGINT NULL,
+  binding_mode VARCHAR(32) NOT NULL,
+  sync_state VARCHAR(32) NOT NULL,
+  external_due_date VARCHAR(255) NULL,
+  raw_snapshot_json LONGTEXT NOT NULL,
+  conflict_snapshot_json LONGTEXT NULL,
+  intake_flags_json LONGTEXT NOT NULL,
+  inbound_sync_hash BINARY(32) NULL,
+  last_outbound_hash BINARY(32) NULL,
+  remote_modified_ms BIGINT NULL,
+  base_request_revision BIGINT NULL,
+  base_plan_version BIGINT NULL,
+  revision BIGINT NOT NULL DEFAULT 1,
+  __uq_scope BINARY(32) GENERATED ALWAYS AS
+    (IF(project_id IS NULL,NULL,UNHEX(SHA2(CAST(JSON_ARRAY(connection_id,project_id,language_project_id) AS CHAR CHARACTER SET utf8mb4),256)))) STORED,
+  __uq_origin BINARY(32) GENERATED ALWAYS AS
+    (IF(binding_mode='aigc_origin',UNHEX(SHA2(CAST(JSON_ARRAY(connection_id,request_id) AS CHAR CHARACTER SET utf8mb4),256)),NULL)) STORED,
+  UNIQUE KEY uq_hs_scope (__uq_scope),
+  UNIQUE KEY uq_hs_origin (__uq_origin),
+  UNIQUE KEY uq_hs_request (request_id),
+  KEY ix_hs_project_scope (project_id,language_project_id),
+  KEY ix_hs_head (head_sequence_no),
+  KEY ix_hs_links (connection_id,sync_state,id),
+  KEY ix_hs_customer (client_id),
+  CHECK (external_object_type='ticket' AND revision>0),
+  CHECK (external_object_id IS NOT NULL OR (binding_mode='aigc_origin' AND request_id IS NOT NULL)),
+  CHECK (language_project_id IS NULL OR project_id IS NOT NULL),
+  CHECK (head_sequence_no IS NULL OR head_sequence_no>0),
+  CHECK (sync_state<>'staging' OR (request_id IS NULL AND project_id IS NULL)),
+  CHECK (binding_mode<>'aigc_origin' OR request_id IS NOT NULL),
+  CHECK (binding_mode IN ('auto_intake','manual_bind','aigc_origin')),
+  CHECK (sync_state IN ('synced','pending_review','paused_scope_mismatch','outbox_pending','error','history_only','paused_recycled','staging')),
+  CHECK (JSON_VALID(raw_snapshot_json) AND JSON_VALID(intake_flags_json) AND JSON_VALID(hs_merged_object_ids)),
+  CHECK (conflict_snapshot_json IS NULL OR JSON_VALID(conflict_snapshot_json)),
+  CHECK (sync_state<>'history_only' OR (binding_mode='manual_bind' AND project_id IS NOT NULL))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+--> statement-breakpoint
+CREATE TABLE hubspot_object_aliases (
+  id VARCHAR(255) NOT NULL PRIMARY KEY,
+  connection_id VARCHAR(255) NOT NULL,
+  external_object_type VARCHAR(32) NOT NULL,
+  external_object_id VARCHAR(255) NOT NULL,
+  link_id VARCHAR(255) NOT NULL,
+  alias_kind VARCHAR(32) NOT NULL,
+  __uq_alias BINARY(32) GENERATED ALWAYS AS
+    (UNHEX(SHA2(CAST(JSON_ARRAY(connection_id,external_object_type,external_object_id) AS CHAR CHARACTER SET utf8mb4),256))) STORED,
+  __uq_primary BINARY(32) GENERATED ALWAYS AS
+    (IF(alias_kind='primary',UNHEX(SHA2(CAST(JSON_ARRAY(link_id) AS CHAR CHARACTER SET utf8mb4),256)),NULL)) STORED,
+  UNIQUE KEY uq_hs_alias (__uq_alias),
+  UNIQUE KEY uq_hs_primary (__uq_primary),
+  KEY ix_hs_alias_link (link_id,alias_kind),
+  CHECK (alias_kind IN ('primary','merged') AND external_object_type='ticket' AND CHAR_LENGTH(external_object_id)>0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+--> statement-breakpoint
+CREATE TABLE hubspot_sync_jobs (
+  sequence_no BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  link_id VARCHAR(255) NOT NULL,
+  idempotency_key VARCHAR(255) NOT NULL,
+  operation VARCHAR(32) NOT NULL,
+  payload_json LONGTEXT NOT NULL,
+  expected_revision BIGINT NOT NULL,
+  state VARCHAR(32) NOT NULL DEFAULT 'pending',
+  attempts BIGINT NOT NULL DEFAULT 0,
+  next_ms BIGINT NOT NULL,
+  lease_owner VARCHAR(255) NULL,
+  lease_until_ms BIGINT NULL,
+  dispatched_ms BIGINT NULL,
+  remote_object_id VARCHAR(255) NULL,
+  result_code VARCHAR(64) NULL,
+  CHECK (dispatched_ms IS NULL OR dispatched_ms>=0),
+  CHECK (remote_object_id IS NULL OR (dispatched_ms IS NOT NULL AND CHAR_LENGTH(remote_object_id)>0)),
+  CHECK (result_code IS NULL OR CHAR_LENGTH(result_code)>0),
+  CHECK (state NOT IN ('uncertain','applied','not_applied') OR (dispatched_ms IS NOT NULL AND result_code IS NOT NULL)),
+  CHECK (state NOT IN ('pending','retry','blocked','superseded') OR dispatched_ms IS NULL),
+  __uq_job BINARY(32) GENERATED ALWAYS AS
+    (UNHEX(SHA2(CAST(JSON_ARRAY(link_id,idempotency_key) AS CHAR CHARACTER SET utf8mb4),256))) STORED,
+  UNIQUE KEY uq_hs_job (__uq_job),
+  KEY ix_hs_job_due (state,next_ms,sequence_no),
+  KEY ix_hs_job_order (link_id,sequence_no),
+  CHECK (operation IN ('create','patch','note')),
+  CHECK (state IN ('pending','running','retry','applied','superseded','uncertain','blocked','not_applied')),
+  CHECK ((state='running') = (lease_owner IS NOT NULL) AND (lease_owner IS NULL) = (lease_until_ms IS NULL)),
+  CHECK (expected_revision>0 AND attempts>=0 AND JSON_VALID(payload_json))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+--> statement-breakpoint
+CREATE TABLE hubspot_webhook_events (
+  id VARCHAR(255) NOT NULL PRIMARY KEY,
+  connection_id VARCHAR(255) NOT NULL,
+  external_object_id VARCHAR(255) NOT NULL,
+  event_key VARCHAR(255) NOT NULL,
+  payload_hash BINARY(32) NOT NULL,
+  received_ms BIGINT NOT NULL,
+  next_ms BIGINT NOT NULL,
+  attempts BIGINT NOT NULL DEFAULT 0,
+  state VARCHAR(32) NOT NULL,
+  __uq_delivery BINARY(32) GENERATED ALWAYS AS
+    (UNHEX(SHA2(CAST(JSON_ARRAY(connection_id,event_key) AS CHAR CHARACTER SET utf8mb4),256))) STORED,
+  UNIQUE KEY uq_hs_delivery (__uq_delivery),
+  KEY ix_hs_event_due (connection_id,state,next_ms),
+  KEY ix_hs_event_ticket (connection_id,external_object_id),
+  CHECK (attempts>=0 AND state IN ('received','applied','ignored_echo','ignored_scope','ignored_tombstone','conflict','failed'))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+--> statement-breakpoint
+CREATE TABLE hubspot_deleted_tombstones (
+  external_object_type VARCHAR(32) NOT NULL,
+  external_object_id VARCHAR(255) NOT NULL,
+  deleted_at VARCHAR(255) NOT NULL,
+  PRIMARY KEY (external_object_type,external_object_id),
+  CHECK (external_object_type='ticket' AND CHAR_LENGTH(external_object_id)>0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+```
+
+**连接里程碑位。** outbound_milestones 为三位掩码：Bit 0（值 1）Completed，Bit 1（值 2）Rework，Bit 2（值 4）On Hold。默认值 1 仅开启 Completed 位；0 关闭全部里程碑写回。In Progress、Internal Review、Ready for Delivery、Client Review 永不分配写回位。C02 依赖列默认值，以 readonly_poll 建立连接。
+
+C01 每次按 singleton 读取并与启动配置的 portal_id / pipeline_id 严格对照。身份不符停机隔离连接；有链接、墓碑或历史收据时禁止原地切换门户。别名为主键/合并 ID 的权威索引；hs_merged_object_ids 只作远端快照。一次事务中先检查所有新旧 alias 的墓碑、L01 和 L02，再将旧 primary 降为 merged、插入或提升新 primary、更新链接快照。冲突必须回滚全组，标记相关链接待核，不能覆盖别名所属 link。自动建单尚未取得远端 ID 时可无 primary，此后每个有外部 ID 的 link 恰有一个 primary 且 ID 对应；恢复演练校验此不变量。
+
+`uq_hs_request` 对所有非空 request_id 排重，覆盖 auto_intake 与 aigc_origin 跨模式竞争。暂存或历史补绑可有多条 request_id 为 NULL 的记录。
+
+迁移器按五个 statement-breakpoint 切为六次 DDL。Gate 3 从 83 表验证至 89 表，保留 76 个原触发器；核查原迁移摘要、6 表生成列和索引、CHECK、引用孤儿、scope 所属、primary/merged 唯一性、head 是否为同 link 的首个未解决作业。verify-schema 按 project_id 分组，任何已绑定项目同时含 language_project_id 为 NULL 的整项目占位和非 NULL 的语种绑定均报错。另检查 head_sequence_no 非空且 sync_state 为 synced 的链接。两项须零命中，异常列出项目或链接 ID 并阻断放行。半途失败比对真实定义后恢复；备份包含触发器，回退先停 worker 并保留新增元数据。
+
+回收、项目/客户停用先将 link 置 paused_recycled，J06 取消尚未发出的工作、J09 隔离已发未定工作；恢复时逐 ID GET 并重验范围/版本。永久删除在业务删除锁及同一事务内办理：若存在已发未定结果则暂停删除、先调和；A03 枚举所有主/合并 ID，逐一 T02 写墓碑及 E05 清回执，然后 J07 → A04 → L08 清作业、别名和链接，再删业务记录。入站始终先查整组墓碑。墓碑仅存外部类型、ID、删除时间。专项业务管理员要重导入时必须显式选本地目标和外部 ID，执行 §3.2 两步授权及审计，记录操作者、原因、时间、旧删除时间、整个别名集合和结果。confirm 事务校核整组未变、按 T03 的原删除时间 CAS 清除，并原子执行已有准入/历史补绑规则。失败全回滚；轮询、普通认领及系统管理员均无此覆写能力。
+
+## 5　固定 SQL 登记与运行红线
+
+模板均为绑定参数的固定文本，按实际最终 execute 文本去重计数。**53 条**由连接 C 7、链接 L 11、别名 A 4、作业 J 13、事件 E 5、墓碑 T 3、业务 B 9、数据库时钟 K 1 构成。六段 DDL 由迁移连接执行。已有审计、权限、通知及驱动 query 的锁/事务控制与新 execute 模板分别统计；所有常驻热语句均参与运行放行测量。批量 ID、语言与多选参数逐项复用固定模板，不展开动态 IN 或字段列表。
+
+```sql
+-- A01
+INSERT INTO hubspot_object_aliases(id,connection_id,external_object_type,external_object_id,link_id,alias_kind) VALUES(?,?,'ticket',?,?,?);
+-- A02
+UPDATE hubspot_object_aliases SET alias_kind=? WHERE id=? AND link_id=? AND alias_kind=?;
+-- A03
+SELECT id,external_object_id,alias_kind FROM hubspot_object_aliases WHERE link_id=? ORDER BY external_object_id FOR UPDATE;
+-- A04
+DELETE FROM hubspot_object_aliases WHERE link_id=?;
+-- B01
+SELECT * FROM project_requests WHERE id=? AND deleted_at IS NULL FOR UPDATE;
+-- B02
+INSERT INTO project_requests(id,client_id,sales_email,title,title_zh,title_en,language_codes,videos_json,requirements,due_date,status,creation_mode,pm_email,created_at,updated_at,revision) VALUES(?,?,?,?,?,?,?,?,?,?,'submitted','hubspot_intake',?,?,?,1);
+-- B03
+UPDATE project_requests SET title=?,title_zh=?,title_en=?,language_codes=?,videos_json=?,requirements=?,due_date=?,planning_json=?,revision=revision+1,plan_version=plan_version+?,updated_at=? WHERE id=? AND status='submitted' AND revision=? AND plan_version=? AND recycle_revision=? AND deleted_at IS NULL;
+-- B04
+INSERT INTO project_request_revisions(id,request_id,revision_number,title,title_zh,title_en,language_codes,videos_json,requirements,due_date,submitted_by,change_notes,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,'hubspot:ticket',?,?);
+-- B05
+SELECT * FROM project_request_documents WHERE request_id=? AND request_revision=? AND deleted_at IS NULL ORDER BY created_at,id;
+-- B06
+SELECT * FROM clients WHERE id=? AND deleted_at IS NULL AND status<>'Disabled' FOR UPDATE;
+-- B07
+SELECT * FROM projects WHERE id=? AND deleted_at IS NULL FOR UPDATE;
+-- B08
+SELECT id FROM language_projects WHERE id=? AND project_id=? FOR UPDATE;
+-- B09
+INSERT INTO project_request_documents(id,request_id,request_revision,original_name,mime_type,size_bytes,checksum_sha256,object_key,uploaded_by,created_at) SELECT ?,request_id,?,original_name,mime_type,size_bytes,checksum_sha256,object_key,uploaded_by,? FROM project_request_documents WHERE id=? AND request_id=? AND request_revision=? AND deleted_at IS NULL;
+-- C01
+SELECT * FROM hubspot_connections WHERE singleton=1 FOR UPDATE;
+-- C02
+INSERT INTO hubspot_connections(id,portal_id,pipeline_id,mode,cursor_json) VALUES(?,?,?,'readonly_poll',?);
+-- C03
+UPDATE hubspot_connections SET mode=?,outbound_milestones=?,revision=revision+1,lease_owner=NULL,lease_until_ms=NULL WHERE id=? AND revision=?;
+-- C04
+UPDATE hubspot_connections SET lease_owner=?,lease_until_ms=? WHERE id=? AND mode<>'off' AND (lease_owner IS NULL OR lease_until_ms<=?);
+-- C05
+UPDATE hubspot_connections SET lease_until_ms=? WHERE id=? AND lease_owner=? AND lease_until_ms>?;
+-- C06
+UPDATE hubspot_connections SET cursor_json=? WHERE id=? AND lease_owner=? AND lease_until_ms>?;
+-- C07
+UPDATE hubspot_connections SET lease_owner=NULL,lease_until_ms=NULL WHERE id=? AND lease_owner=?;
+-- E01
+INSERT INTO hubspot_webhook_events(id,connection_id,external_object_id,event_key,payload_hash,received_ms,next_ms,state) VALUES(?,?,?,?,?,?,?,'received');
+-- E02
+SELECT payload_hash,state FROM hubspot_webhook_events WHERE __uq_delivery=UNHEX(SHA2(CAST(JSON_ARRAY(?,?) AS CHAR CHARACTER SET utf8mb4),256));
+-- E03
+SELECT * FROM hubspot_webhook_events WHERE connection_id=? AND state='received' AND next_ms<=? ORDER BY next_ms,id LIMIT 25;
+-- E04
+UPDATE hubspot_webhook_events SET state=?,attempts=attempts+1,next_ms=? WHERE id=? AND state='received';
+-- E05
+DELETE FROM hubspot_webhook_events WHERE connection_id=? AND external_object_id=?;
+-- J01
+INSERT INTO hubspot_sync_jobs(link_id,idempotency_key,operation,payload_json,expected_revision,next_ms) VALUES(?,?,?,?,?,?);
+-- J02
+SELECT * FROM hubspot_sync_jobs WHERE __uq_job=UNHEX(SHA2(CAST(JSON_ARRAY(?,?) AS CHAR CHARACTER SET utf8mb4),256));
+-- J03
+SELECT j.* FROM hubspot_object_links l STRAIGHT_JOIN hubspot_sync_jobs j FORCE INDEX (PRIMARY) ON j.sequence_no=l.head_sequence_no AND j.link_id=l.id WHERE l.connection_id=? AND l.head_sequence_no IS NOT NULL AND l.sync_state NOT IN ('paused_scope_mismatch','paused_recycled','history_only','staging') AND ((j.state IN ('pending','retry') AND j.next_ms<=?) OR (j.state='running' AND j.lease_until_ms<=?)) ORDER BY j.next_ms,j.sequence_no LIMIT 1 FOR UPDATE;
+-- J04
+UPDATE hubspot_sync_jobs SET state=IF(dispatched_ms IS NULL,'running','uncertain'),lease_owner=IF(dispatched_ms IS NULL,?,NULL),lease_until_ms=IF(dispatched_ms IS NULL,?,NULL),result_code=CASE WHEN dispatched_ms IS NULL THEN NULL WHEN operation='patch' THEN 'PATCH_READBACK' ELSE 'REMOTE_OUTCOME_UNKNOWN' END,attempts=attempts+1 WHERE sequence_no=? AND ((state IN ('pending','retry') AND next_ms<=?) OR (state='running' AND lease_until_ms<=?));
+-- J05
+UPDATE hubspot_sync_jobs SET state=?,result_code=?,remote_object_id=COALESCE(?,remote_object_id),next_ms=?,lease_owner=NULL,lease_until_ms=NULL WHERE sequence_no=? AND state='running' AND lease_owner=? AND lease_until_ms>?;
+-- J06
+UPDATE hubspot_sync_jobs SET state='superseded',result_code='SUPERSEDED_BEFORE_SEND',lease_owner=NULL,lease_until_ms=NULL WHERE link_id=? AND dispatched_ms IS NULL AND state IN ('pending','retry','blocked','running');
+-- J07
+DELETE FROM hubspot_sync_jobs WHERE link_id=? AND state IN ('applied','superseded','not_applied');
+-- J08
+UPDATE hubspot_sync_jobs SET dispatched_ms=?,remote_object_id=? WHERE sequence_no=? AND state='running' AND lease_owner=? AND lease_until_ms>? AND dispatched_ms IS NULL;
+-- J09
+UPDATE hubspot_sync_jobs SET state='uncertain',result_code='RECONCILE_DISPATCH',lease_owner=NULL,lease_until_ms=NULL WHERE link_id=? AND state='running' AND dispatched_ms IS NOT NULL;
+-- J10
+SELECT * FROM hubspot_sync_jobs WHERE link_id=? AND state='uncertain' ORDER BY sequence_no FOR UPDATE;
+-- J11
+UPDATE hubspot_sync_jobs SET state=?,remote_object_id=COALESCE(?,remote_object_id),result_code=? WHERE sequence_no=? AND link_id=? AND state='uncertain' AND dispatched_ms=? AND result_code<=>?;
+-- J12
+SELECT sequence_no FROM hubspot_sync_jobs WHERE link_id=? AND sequence_no>? AND state NOT IN ('applied','superseded','not_applied') ORDER BY sequence_no LIMIT 1;
+-- J13
+UPDATE hubspot_sync_jobs SET state=?,dispatched_ms=NULL,remote_object_id=NULL,result_code=?,next_ms=?,lease_owner=NULL,lease_until_ms=NULL WHERE sequence_no=? AND state='running' AND lease_owner=? AND lease_until_ms>? AND dispatched_ms=?;
+-- K01
+SELECT FLOOR(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000) AS now_ms;
+-- L01
+SELECT link_id,alias_kind FROM hubspot_object_aliases WHERE __uq_alias=UNHEX(SHA2(CAST(JSON_ARRAY(?,?,?) AS CHAR CHARACTER SET utf8mb4),256)) FOR UPDATE;
+-- L02
+SELECT * FROM hubspot_object_links WHERE id=? FOR UPDATE;
+-- L03
+SELECT * FROM hubspot_object_links WHERE connection_id=? AND id>? AND sync_state<>'history_only' ORDER BY id LIMIT 50;
+-- L04
+SELECT id,request_id,language_project_id FROM hubspot_object_links WHERE project_id=? ORDER BY id FOR UPDATE;
+-- L05
+INSERT INTO hubspot_object_links(id,connection_id,external_object_id,client_id,request_id,project_id,language_project_id,binding_mode,sync_state,external_due_date,raw_snapshot_json,intake_flags_json,inbound_sync_hash,remote_modified_ms,base_request_revision,base_plan_version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);
+-- L06
+UPDATE hubspot_object_links SET external_object_id=?,hs_merged_object_ids=?,client_id=?,request_id=?,project_id=?,language_project_id=?,sync_state=?,external_due_date=?,raw_snapshot_json=?,conflict_snapshot_json=?,intake_flags_json=?,inbound_sync_hash=?,last_outbound_hash=?,remote_modified_ms=?,base_request_revision=?,base_plan_version=?,revision=revision+1 WHERE id=? AND revision=?;
+-- L07
+SELECT id FROM hubspot_object_links WHERE client_id=? OR request_id=? OR project_id=? ORDER BY id FOR UPDATE;
+-- L08
+DELETE FROM hubspot_object_links WHERE id=? AND revision=?;
+-- L09
+SELECT l.* FROM hubspot_object_links l JOIN project_requests r ON r.id=l.request_id JOIN clients c ON c.id=r.client_id WHERE l.id=? AND r.deleted_at IS NULL AND c.status<>'Disabled' AND EXISTS (SELECT 1 FROM clients c1 WHERE c1.id=r.client_id AND c1.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM business_deletion_locks d1 WHERE d1.scope_id=CONCAT('customer:',c1.id))) AND (NULLIF(r.project_id,'') IS NULL OR EXISTS (SELECT 1 FROM projects p WHERE p.id=r.project_id AND p.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM business_deletion_locks d2 WHERE d2.scope_id=CONCAT('project:',p.id)) AND EXISTS (SELECT 1 FROM clients c2 WHERE c2.id=p.client_id AND c2.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM business_deletion_locks d3 WHERE d3.scope_id=CONCAT('customer:',c2.id))))) AND r.sales_email=? AND c.owner_email=?;
+-- L10
+SELECT l.* FROM hubspot_object_links l JOIN project_requests r ON r.id=l.request_id JOIN clients c ON c.id=r.client_id WHERE l.id=? AND r.deleted_at IS NULL AND c.status<>'Disabled' AND EXISTS (SELECT 1 FROM clients c1 WHERE c1.id=r.client_id AND c1.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM business_deletion_locks d1 WHERE d1.scope_id=CONCAT('customer:',c1.id))) AND (NULLIF(r.project_id,'') IS NULL OR EXISTS (SELECT 1 FROM projects p WHERE p.id=r.project_id AND p.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM business_deletion_locks d2 WHERE d2.scope_id=CONCAT('project:',p.id)) AND EXISTS (SELECT 1 FROM clients c2 WHERE c2.id=p.client_id AND c2.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM business_deletion_locks d3 WHERE d3.scope_id=CONCAT('customer:',c2.id))))) AND (r.pm_email=? OR r.pm_email IS NULL);
+-- L11
+UPDATE hubspot_object_links SET head_sequence_no=?,sync_state=? WHERE id=? AND head_sequence_no<=>?;
+-- T01
+SELECT deleted_at FROM hubspot_deleted_tombstones WHERE external_object_type='ticket' AND external_object_id=? FOR UPDATE;
+-- T02
+INSERT INTO hubspot_deleted_tombstones(external_object_type,external_object_id,deleted_at) VALUES('ticket',?,?) ON DUPLICATE KEY UPDATE deleted_at=deleted_at;
+-- T03
+DELETE FROM hubspot_deleted_tombstones WHERE external_object_type='ticket' AND external_object_id=? AND deleted_at=?;
+```
+
+- C01 检查配置身份后才允许 C03–C07。L01 使用 __uq_alias 的等值唯一索引及字符串绑定，命中后 L02 锁 link。Gate 3 用 EXPLAIN 验证 primary / merged / 未命中均走点查。L09、L10 列出构建期静态展开的两个授权模板，代码须复用 db/business-visibility.ts 的 visibleRequestSql 及 backend.ts:2969/2978/3008 的角色分支，并结合 accessibleProjectRequest 的客户有效、销售所有权约束。SQL 中 CONCAT 与驱动 PIPES_AS_CONCAT 下的连接表达式等价。PM 可见本人及未认领的可见请求；独立 staging/历史链接须先检查目标客户/项目的管理范围。权限、回收锁、版本在写事务内重验。
+- C03 在一个带 revision 的 CAS 中更新 mode 和 outbound_milestones，推进版本并使旧连接租约失效。仅后端管理动作可改位，须有两名独立审核人的批准，记录变更前后 mode/掩码、理由、双方身份、执行结果及时间，和配置变更同事务审计。拒绝 0–7 之外的值；首版拒绝置 Bit 1 / Bit 2。Gate 5 专项批准后按位独立放行。关闭位时冻结该目标未发作业；在途作业按 §5 保留派发证据并只读对账，重新开位不批量补发。首版 UI 不提供配置控件。
+- J01 与业务事件同事务，J02 处理同键重投。新队列从空 head CAS 至首个 sequence；每次终结或取消后，以原 head 为下界执行 J12 找下一未解决项，L11 对旧值执行 NULL 安全 CAS。批量 J06 后若旧 head 仍为未定结果，保留原 head；无后续才置 NULL。J03 按非空 head 点查队首，排除暂停、回收、仅历史与暂存四种状态。L06 在 L02 锁内依据当前 head 合并入站状态；存在 head 时保留冲突或暂停原因，正常活跃链接使用 outbox_pending。L11 的 sync_state 参数取自 L02 锁内确认的业务状态，入队或清空 head 时与指针一起更新，只有无 head 且已完成同步才可记 synced。队首被发现仅代表可处理；pending_review 禁止发送，未发的冲突作业以 J05 置 blocked 待裁决，已发作业走只读核对。blocked/uncertain 挡住后续事件。队首指针维护不递增业务 revision，避免令其自身作业失效。enqueue 时 expected_revision 使用落库后的业务版本。
+- J04 回收已过期 running 时按 dispatched_ms 分流：未发送可重新领租约；已发送 create/Note 直接 uncertain；已发送 PATCH → uncertain/PATCH_READBACK，只准 GET 对账。J04 后必须按 J02 读回并验证仍为 running 且 lease_owner 为本次 token。J08 于发起 HTTP **之前独立提交**，且写入零行即停止发送。J05 仅当前有效租约可写。已派发作业用 J05 记有证据的 applied 或结果未知的 uncertain，并保留 dispatched_ms。提交派发标记后崩溃同样进入不确定路径。J06 只 supersede 未标记的任务；在途任务由 J09 转 uncertain。降级、删除与停用执行同一组规则。多个作业同时入队时执行连接 → link → job 的一致锁序。
+- J13 专用于当前派发尝试收到 HubSpot 明确拒收、且能证明整次写操作未生效的响应。应用在绑定参数前同时校验目标状态与拒收证据：429 限流可置 retry，401/403 鉴权拒绝、400/422 明确的字段预校验失败可置 blocked。只接受上述响应，须能与本次操作对应；批次部分成功、未知错误体或仅有状态码均不足为据。用 K01 当前时间、原租约 token 和原 dispatched_ms 做 CAS，影响一行时同事务审计原派发标记、结果码与拒收依据。影响零行则丢弃迟到回执，由当前租约或过期回收流程处理。超时、中断、5xx、响应丢失均保留标记，转 uncertain 并只读对账。
+- J10 供受权业务管理员/调和 worker 枚举不确定项。人工核对先只读匹配唯一 aigc_request_id、Note 回执或 PATCH 的属性历史，收集证据；在锁定 link、重新校验权限后 J11 以 sequence、link、dispatched_ms、旧 result_code CAS，限定终态 applied 或 not_applied，登记远端 ID、结果码及原子审计。只有证明原请求未生效且不会迟到才可 not_applied；查不到/超时本身不构成证明。需要重做时另建具新核对收据的作业、再作写前 GET；旧 dispatched 标记永久保留。无法辨别的保持 uncertain，禁止自动重发。确认成功/缺失后才前移 head。历史外部内容有争议留 pending_review。
+- B03 接收从锁定快照派生的新规划 JSON 及服务端确定的 0/1 增量；未经改变的规划字段原样传入。staging 的入站提升须确保 link.request_id 仍为空、revision 一致，B02/B04 与 L06 同事务。历史补绑不调用 B02。各 CAS 失配全事务回滚；幂等重复与业务变更分别返回。
+
+**预算验收。** 旧 39/73/16 仅为上一稿软参考。本稿登记新增文本 53 条，不能据此推定已有工作集或空余容量。db/mysql/config.ts 的 128 是 mysql2 每连接 LRU 上限。Gate 3 在隔离 MySQL 固定 instances、pool，记录冷/热循环、全连接并发、批量别名/删除、权限分支及驱动转换后的 execute 指纹。三项同时成立方可放行：实测活跃模板 **≤112/连接**（至少 16 条余量），服务器 **Prepared_stmt_count ≤ instances × pool × 128**，**零 1461**。独占测试库记录全局计数基线和峰值，不减去其他客户端来制造通过结果。超限收敛模板/池后复测。
+
+## 6　Webhook 入站与签名
+
+沿用单一 HTTP 路径：runtime/server.ts 既有 publicRequestContext 验证同机代理、HTTPS origin、代理令牌和来源，再构造标准 Request、去除代理头。只在可信 publicIngress 启用且本请求已通过该入口时开放精确 POST /api/integrations/hubspot/webhook；用既有请求上下文传递服务端布尔值，LAN/test-proxy/直达路由均拒绝，不采信客户端自报 ingress 标记。server.ts 不读正文，不增加第二个处理器。lib/server-auth.ts:17 的 isPublicApi 精确放行该 POST，:33–34 清除 x-lifewood-actor-*。runtime/audit-request.ts:66 因无 actor 跳过用户变更审计。路由内复用 deseret-book/_service.ts:15–30 的有界 reader，逐 chunk 计字节，上限 1 MiB（含无长度头），超限 cancel 返回 413，finally releaseLock。拒绝压缩、错误 MIME 和签名字段的重复值；入口使用现有 rawHeaders 重复字段检查机制。rawBody 仅消费一次，先就原始字节验签，再 fatal UTF-8 解码与 JSON.parse；禁止 request.json、重序列化签名或记录 body。
+
+| 签名模式 | 验证依据 | 部署边界 |
+|---|---|---|
+| v3（唯一默认） | 单一 X-HubSpot-Signature-v3 及毫秒时间戳；绝对偏差 ≤300 秒。method + URI + 原始 body + 原样时间戳，HMAC-SHA256 后 Base64，同长度恒时比较 | 直接取可信标准化 request.url，仅按官方表单次解码 %3A/%2F/%3F/%40/%21/%24/%27/%28/%29/%2A/%2C/%3B。保持参数顺序、重复项和加号，不从 Host/Forwarded 再造 URL。允许伴随旧版头但只验证 v3，失败不回退 |
+| Workflow v2（显式切换） | X-HubSpot-Signature-Version: v2 与 X-HubSpot-Signature；SHA256(secret + method + 完整原始 URI + rawBody) 以十六进制恒时比较 | 仅在专用单确认投递模式、稳定事件身份及回查策略后启用。v2 无签名时戳，禁止借用 v3 的 300 秒保证；稳定回执去重及最新对象 GET 必需 |
+| v1、缺失或矛盾 | 401/403，无业务写入 | 保留只读轮询 |
+
+旧 Webhooks 入口目前重定向到 Journal；验签细节以官方认证指南为准。[原 Webhooks 入口](https://developers.hubspot.com/docs/guides/api/app-management/webhooks#signature-validation) · [Validating Requests](https://developers.hubspot.com/docs/apps/developer-platform/build-apps/authentication/request-validation)
+
+签后校验 portal/app、Ticket 类型、稳定事件身份、数目及大小；仅按固定主机 GET，拒绝任意 URL。事件身份包括门户、订阅/Workflow 执行、对象和变更标识。E01 回执唯一冲突用 E02 核稳定属性 hash（排除投递次数），同值幂等，不同值隔离；全部持久才 2xx，繁忙/存储失败 503 可重投。无稳定键仅作轮询提示。机器日志仅记 requestId、耗时、数量、结果码。凭据仅在服务端注入。CRM 默认只读 Tickets，可选 Primary company 只读；无 files、automation、contacts、deals.write 或 companies.write。Wasabi 字节由浏览器直传直读，应用只处理授权和元数据，无正文中转或回读。
+
+## 7　接口、授权与降级
+
+| 拟议接口或动作 | 输入、守卫 | 结果 |
+|---|---|---|
+| POST /api/integrations/hubspot/sync | 有业务范围 Sales/PM，CSRF/Origin、会话、速率限制；服务端确定管线，调用者无任意对象 ID 扫描能力 | 202 runId，进行中合并为同 run；完成摘要仅返回有权集合中的新增/更新/待核数 |
+| revise_submitted、sales.customer_feedback、本地项目暂停 | 复用原动作的角色、范围、版本与幂等校验。返修意见由销售反馈保存，暂停由现有项目状态处理 | 默认策略下，返修与本地暂停各产生 0 条 HubSpot 作业，submitted 修订不改变外部阶段 |
+| project.deliver | 按 §3.2 核对范围签批、Accepted 与交付回执。绑定 Ticket 的关单请求另按 §3.3 校验连接策略及远端来源 | 返回本地交付收据及独立的同步结果；外部拒收或冲突进入核对，本地交付保留 |
+| GET /api/integrations/hubspot/links/:id/diff | 可见需求与项目绑定；返回白名单 base / local / remote、版本、hash、可用裁决 | 200，私有 no-store；排除内部 token、无关远端属性 |
+| POST 同路径 /resolve | 明确选择 keep_local / accept_remote，带 baseHash、remoteHash、expectedRevision、expectedPlanVersion、linkRevision 和收据 | 200 裁决版本；已建项目另建变更申请；幂等重投返回原收据 |
+| POST /api/integrations/hubspot/bind/lookup、/confirm | projects.manage + integrations.hubspot.bind + 项目管理范围，projectId、语言任务或整项目、Ticket ID；前者只读查远端，后者带短效确认票据并复核双方 | 200 只读详情 / 绑定结果，冲突 409；历史绑定永不触发同步任务 |
+| POST /api/integrations/hubspot/webhook | 上节机器签名；与用户会话无关 | 2xx 持久接收，异步 GET，不向外返回本地项目数据 |
+
+| 身份 | Gate 3 隔离 / readonly_poll | controlled_bidirectional 专项开启之后 |
+|---|---|---|
+| Sales（client） | requests.create、本人的客户/请求；草稿、submitted 修订、本人范围同步；按原规则反馈/交付 | 本人获准的外建或最终交付事件可入 outbox，返修意见仅留本地；不得裁决 PM 规划或补绑 |
+| PM（project） | projects.manage、本人可管理的队列、核定、受理及冲突裁决 | 允许其业务范围内的裁决；交付仍须原有签批资格 |
+| Admin | system 只看配置、游标健康及匿名计数，禁止业务正文。图库中的 Admin 指**另有专项补绑授权的业务项目管理员**；必须同时具备 projects.manage、integrations.hubspot.bind 与项目管理范围 | lookup / confirm 每次重验业务授权；任一权限不足即隐藏入口并拒绝访问；system 无业务例外 |
+| Editor（production） | 原制作任务，无集成查询或绑定权限 | 同左 |
+| QC（quality） | 原质检任务，无集成查询或绑定权限 | 同左 |
+
+**首版 UI 契约（仅本次 HubSpot 接入）。** 移除独立跨系统「更新交付阶段（返修 / 完成 / 挂起）」弹窗。销售返修沿用 sales.customer_feedback，直接记录修改意见，零出站入队；本地暂停沿用原项目状态。将「同步结单至 HubSpot」收拢至 project.deliver 已关联 Ticket 的交付区，仅展示只读交付回执日、已确认的 Accepted 验收状态与可选验收日。队列用只读外部阶段徽章，Rework 提示核对，On Hold 显示「HubSpot 外部挂起」。连接状态栏只读展示实际模式；默认掩码在受控双向下显示「当前写回策略：仅最终交付写回 Completed」。只读或关闭时如实标明写回停用。四个内部工序不提供同步按钮，里程碑配置没有前端入口。保留差异核对及待核详情。
+
+对未认证返 401，角色禁用 403，越出本人范围 404，版本、合并、占用冲突 409，字段错误 422。按 authorityGuard + guardedMutation 的语义在同一原生事务内执行等价断言复查账号、能力、项目归属、客户状态和回收锁；UI 隐藏不构成授权。历史原文仅按业务范围访问，日志保留关联 ID 与结果码。
+
+已派发写请求按 §5 白名单使用 J13。确认整次未生效的 429 → retry，next_ms 计入 Retry-After（秒数或 HTTP-date）及抖动；确认未生效的 401/403 或 400/422 字段预校验拒收 → blocked，记录结果码并处理权限或字段问题。J13 只接受 retry、blocked。其他含糊的写响应、超时、连接中断、5xx 和响应丢失一律保留 dispatched_ms，进入 uncertain，只读对账。只读请求的瞬态失败可限次指数退避（1 秒起至 15 分钟，8 次后人工处理）。401/403 关闭受影响能力并告警，读权限不足暂停游标，Note 权限不足只阻断该 Note。合并碰撞、墓碑、归档一律停止发送。管理员降回 readonly_poll 时使连接租约失效，未发送作业冻结，重新开写逐笔复核；已在途作业记录 uncertain 并对账，不批量补发历史单。
+
+
+## 8　Gate 2.5–5 验收与放行
+
+| 门 | 重点验收 | 通过证据 |
+|---|---|---|
+| 3 · 驱动与迁移 | 隔离 MySQL 8.4.13 从带数据 0013 升 0014；核 89 表、原 76 触发器、6 表定义、无孤儿、生成列、完整索引、备份/恢复。验证原生 Buffer 绑定、单单短事务，页中断后重读及最后独立推进；人为占库级锁，E01 在 2–3 秒等待后返回 503，稍后重投 | 原迁移字节不变，重复/并发无双入库；保存 EXPLAIN、锁等待与预算三条红线的实测报告 |
+| 3 · 作用域和删除 | 同项目两种语言分别绑定、重复语种、两个 NULL 整项目、范围重叠、跨项目语言 ID、两个链接争抢一个 merged ID；回收/停用、恢复、删除后迟到事件、墓碑显式覆写与双步审计 | 无串单关单、别名冲突回滚、一主多别名一致；未经批准的重导入无业务写入 |
+| 3 · 暂存和修订 | 四个准入条件各缺一项及联合缺失；历史有效日期、0/null 片数、25→20 及四种地区标签；补齐重投；三种 creation_mode 的四个代码分支、文档沿用、规划字段级失效、并发裁决 | staging 不创建业务单；一次提升一次修订，真实 due_date、固定入站主体；未改规划与手工规则保留 |
+| 3 · 投递与签批 | 在 claim、J08 提交前后、HTTP 发出后和回执前注入崩溃；降级时在途、过期 PATCH 读历史、create/Note uncertain 人工裁决、并发第三方改回相同值。本地返修缺 comments；Completed 缺签批、非目标 scope、部分验收、非法来源和回执日期被篡改 | J06 仅取消未发作业，队首无越过；propertiesWithHistory 有证据才抑制回声，未知结果不重发；仅 Accepted 且同范围签批完成关单 |
+| 3 · 默认策略与入站九态 | 隔离环境逐态读取快照。outbound_milestones=1 下调用 sales.customer_feedback(revision) 与本地暂停；入站 Rework / On Hold 后尝试关单及处理旧队首 | 两个本地动作各入队 0 条 HubSpot 作业。外部返修仅展徽章、提示核对，外部挂起仅展徽章、暂停该单所有出站。两者均阻断自动关单，外部阶段不改本地业务状态 |
+| 3 · 直结与开关 | 隔离验证 Not Started → Completed 及其余三个允许来源，各直接一次 PATCH。重投已一致的 Completed、已完成但冲突、非法来源、门户因阶段规则拒收。覆盖只读模式、掩码 0 / 1、非法掩码、未授权改位与 J08 前关位 | 有完整本地收据、全范围签批及 Accepted 才发。已完成且一致零 PATCH，冲突转人工；无中间阶段写入。关闭位、只读连接或未批准预留位均零派发。C03 保留双审审计与旧 revision 拒绝证据 |
+| 3 · 拒收与队首 | J08 后分别送入明确 429、鉴权或字段预校验拒收、无结论的 4xx、5xx、断连和丢失回执。重放过期 token、旧派发时间。入站 L06 改变活跃状态与暂停状态，加入 blocked/uncertain 队首、两链接争抢同一请求以及多个空请求 | 明确拒收按 J13 退回或阻断，迟到回执影响零行，未知结果保留标记；活动队首仍可发现，四种排除状态不领取，冲突不发送、后项不越序。非空请求唯一，verify-schema 两项不变量零违例 |
+| 3 · 入站权限和界面 | v3 URI、±300s、重放、v2 开关、单次读体、1 MiB、伪 actor、LAN/test-proxy 拒绝；五角色视图，PM 未认领可见性、移交项目/禁用客户、补绑票据过期与替换 ID。明暗/中英/三个视口，草稿、不可写字段与显式裁决 | 无未授权读取/立项，机器身份不进入用户审计；外部 Note 默认零，服务端文件字节零；归档测试、截图及 typecheck/lint/build/test 结果 |
+| 4 · 独立复核 | Opus 核锁、租约、权限、生命周期、SQL 和 UI，Gemini 独立构建/隔离回归 | 记录被审 revision、缺陷修复及复测证据 |
+| 5 · 专用 Ticket | 验 Create 必填、时区、Workflow 签名、主公司、授权范围；评估门户自定义对象「关联项目」的 ID、基数、可读能力及与项目级锚点的吻合度。验证唯一 aigc_request_id 上线前外建关闭；授权后只读→专用单受控双向，验证写入历史和回滚 | 比对本地/远端回执、范围、Note 隐私与读写开关；业务用户确认后再扩大范围 |
+| 5 · 直结与预留位 | 专用 Ticket 首先验证 Not Started → Completed，保存回执及 propertiesWithHistory。启用 Bit 1 或 Bit 2 前，逐条盘点门户 65 条 Workflow 对 hs_pipeline_stage 的触发、重入及后续写阶段规则；查明 2026-11-21 与 2026-12-01sourceType=INTEGRATION 写入方的 sourceId、归属及碰撞规则 | 留存触发器清单、写入方与阶段归属、碰撞处理和专用单验证记录。任一写入方或依赖未查明，两位均保持关闭；证据齐全后按 C03 双审、按位启用。直结被拒保持人工核对，不以补写中间阶段通过验收 |
+
+Gate 2 已定案的六项为专项补绑能力及 5 分钟双审计票据、四个默认语种映射、基于工单范围签批和 Accepted 的闭环、唯一 aigc_request_id、默认本地 Note、三项实测 SQL 红线。后续门控验证实现与门户配置。
+
