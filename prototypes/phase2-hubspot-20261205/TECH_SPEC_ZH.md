@@ -76,7 +76,7 @@ Gate 2 评审稿 · 2026-12-05　基线 `feat/hubspot-integration @ cdb41b02bab3
 | Turkish | — | unmapped_language，锁定远端原值，PM 核定实际制作语种 |
 | Other | — | unmapped_language，锁定远端原值，PM 核定实际制作语种 |
 
-English、Spanish、Arabic、Portuguese 四项均挂 `default_region_assumed`。2026-12-07 勘误：Arabic 已改为默认 ar-SA，`sameHubSpotLanguage` 把历史任务的 ar 视为匹配，前端可选语种为 18 个本地代码，ar 仅作历史只读标签；本地明确核定后保留决策。外部属性始终使用原始无地区枚举。反向 en-US / en-GB → English；es-ES / es-419 → Spanish；ar-SA / ar → Arabic。保留本地已核准的地区，重拉不能重置。zh-TW 仅指繁体书写，不能据此猜出口语，须显式选口语或省略该属性。其他 13 个映射代码按表反查。用户补发口径优先于早期 English → en-GB。Indonesian 与 Vietnamese 均可映射；Filipino / Tagalog 是一个选项。hs_ticket_language_ai_tag 不参与制作语种映射。
+English、Spanish、Arabic、Portuguese 四项均挂 `default_region_assumed`。2026-12-07 勘误：Arabic 已改为默认 ar-SA，`sameHubSpotLanguage` 把历史任务的 ar 视为匹配，前端可选语种为 19 个本地代码（16 个 HubSpot 映射代码，加前端补充的 en-GB、zh-TW、es-419），ar 仅作历史只读标签；本地明确核定后保留决策。外部属性始终使用原始无地区枚举。反向 en-US / en-GB → English；es-ES / es-419 → Spanish；ar-SA / ar → Arabic。保留本地已核准的地区，重拉不能重置。zh-TW 仅指繁体书写，不能据此猜出口语，须显式选口语或省略该属性。其他 13 个映射代码按表反查。用户补发口径优先于早期 English → en-GB。Indonesian 与 Vietnamese 均可映射；Filipino / Tagalog 是一个选项。hs_ticket_language_ai_tag 不参与制作语种映射。
 
 ### 2.2　受控枚举及阶段
 
