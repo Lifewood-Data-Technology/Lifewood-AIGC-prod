@@ -18,8 +18,8 @@ test("lifecycle skips historical schemas, rejects partial migration, and cleans 
   const prepared:string[]=[];
   const c={async query(text:string){
     assert.match(text,/FROM information_schema\.TABLES\s+WHERE TABLE_SCHEMA=DATABASE\(\)/);
-    assert.match(text,/TABLE_NAME IN \('hubspot_connections','hubspot_object_links'\)/);
-    return [kinds.map(kind=>({kind}))];
+    assert.match(text,/TABLE_NAME IN \('hubspot_connections','hubspot_object_links','hubspot_project_links'\)/);
+    return [kinds.map((kind,i)=>({name:["hubspot_connections","hubspot_object_links","hubspot_project_links"][i],kind}))];
   },async execute(statement:string){
     prepared.push(statement);
     if(statement===sql.C01)return [[{mode:"off"}]];

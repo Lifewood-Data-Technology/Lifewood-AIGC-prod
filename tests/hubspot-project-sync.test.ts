@@ -1,0 +1,328 @@
+// D-SYNC-1 slices S2–S5 (spec §9.11): existing-ticket gate, task Tickets, Project completion and Deseret Projects.
+import test from "node:test";
+import assert from "node:assert/strict";
+import type {PoolConnection} from "mysql2/promise";
+import {hubspotSql as sql} from "../db/hubspot-sql.ts";
+import {hubspotProjectSql as psql} from "../db/hubspot-project-sql.ts";
+import type {HubSpotConfig} from "../db/hubspot-integration.ts";
+import type {HubSpotProject} from "../db/hubspot-project.ts";
+import {dispatchHubSpotProjectOps,enqueueHubSpotProjectWork,projectCompletion} from "../runtime/hubspot-project-jobs.ts";
+import {HubSpotRejectedWrite,taskTicket,type HubSpotTransport} from "../runtime/hubspot-jobs.ts";
+import {releaseExistingTickets} from "../db/hubspot-api-project.ts";
+import {hubspotProjectPipelineId,hubspotProjectStageIds,hubspotStageIds} from "../lib/hubspot-contract.ts";
+
+type Row=Record<string,unknown>;
+const now=Date.parse("2026-12-10T00:00:00.000Z");
+const config:HubSpotConfig={portalId:"700",pipelineId:"31",timeZone:"Asia/Shanghai",companyClients:{"22":"client"},ownerEmails:{"91":"sales@example.test","95":"pm@example.test"},
+  integrationSourceId:"source",intakeUnit:"project",projectPipelineId:hubspotProjectPipelineId,createEnabled:true,uniqueRequestPropertyVerified:true,
+  projectCompleteEnabled:true,deseretProjectEnabled:true,uniqueProjectPropertyVerified:true,deseretCompanyId:"30",deseretDealId:"40"};
+const projectSnapshot=(stage:keyof typeof hubspotProjectStageIds,extra:Row={})=>JSON.stringify({id:"5001",portalId:"700",archived:false,primaryCompanyId:"22",ticketIds:["9001"],
+  properties:{hs_name:"Dental",hs_pipeline:hubspotProjectPipelineId,hs_pipeline_stage:hubspotProjectStageIds[stage],...extra}});
+const closedTicket=(id:string,day="2026-12-08")=>{
+  const hash=Buffer.alloc(32,id.length);
+  return {id,connection_id:"conn",project_id:"p1",language_project_id:"t-"+id,external_object_id:"90"+id,sync_state:"synced",head_sequence_no:null,last_outbound_hash:hash,inbound_sync_hash:hash,
+    raw_snapshot_json:JSON.stringify({properties:{hs_pipeline_stage:hubspotStageIds.Completed,actual_completion_date:day+"T00:00:00.000Z"}})};
+};
+interface State {
+  disabledClients?:string[];
+  mode:string;projectLinks:Row[];tasks:Row[];ticketLinks:Row[];projects:Row[];deseret:string[];audits:string[];enqueued:unknown[][];locks:string[];
+}
+function fakeDb(patch:Partial<State>={}) {
+  const state:State={mode:"controlled_bidirectional",projectLinks:[],tasks:[],ticketLinks:[],deseret:[],audits:[],enqueued:[],locks:[],
+    projects:[{id:"p1",client_id:"client",name:"Dental",status:"进行中",due_date:"2026-12-31",project_owner_email:"pm@example.test",deleted_at:null}],...patch};
+  const link=(id:unknown)=>state.projectLinks.find(l=>l.id===id);
+  const c={async query(){return [[]]},async execute(statement:string,args:unknown[]=[]) {
+    const ok=(n=1)=>[{affectedRows:n,insertId:1}];
+    if(statement===sql.C01) return [[{id:"conn",mode:state.mode,portal_id:"700",pipeline_id:"31",lease_owner:"lease",lease_until_ms:now+60000,revision:1,outbound_milestones:1}]];
+    if(statement===sql.K01) return [[{now_ms:now}]];
+    if(statement.startsWith("SELECT * FROM projects WHERE id=? AND deleted_at IS NULL AND status NOT IN")) return [state.projects.filter(p=>p.id===args[0] && !["已暂停","已终止"].includes(String(p.status)) && !state.locks.includes(String(p.id)))];
+    if(statement===sql.B07) return [state.projects.filter(p=>p.id===args[0])];
+    if(statement===sql.B06) return [state.disabledClients?.includes(String(args[0])) ? [] : [{id:args[0],status:"Active"}]];
+    if(statement===psql.P06) return [state.projectLinks.filter(l=>l.id===args[0]).map(l=>({...l}))];
+    if(statement===psql.P14) return [state.projectLinks.filter(l=>l.project_id===args[0]).map(l=>({...l}))];
+    if(statement===psql.P16) return [state.projectLinks.filter(l=>l.project_id && l.external_project_id).map(l=>({...l}))];
+    if(statement===psql.P17) return [state.tasks.filter(t=>t.project_id===args[0] && !["已终止","已暂停","已交付","已归档"].includes(String(t.status)) && !state.ticketLinks.some(l=>l.project_id===t.project_id && (l.language_project_id===t.id || l.language_project_id==null))).map(t=>({id:t.id}))];
+    if(statement===psql.P21) return [state.projectLinks.filter(l=>(["pending","retry"].includes(String(l.op_state)) && Number(l.op_next_ms)<=now) || l.op_state==="uncertain").map(l=>({...l}))];
+    if(statement===psql.P26) return [state.deseret.filter(id=>!state.projectLinks.some(l=>l.project_id===id)).map(id=>({id}))];
+    if(statement===psql.P29) return [state.tasks.filter(t=>t.id===args[0] && t.project_id===args[1])];
+    if(statement===psql.P30 || statement.startsWith("SELECT id,status FROM language_projects WHERE project_id=?")) return [state.tasks.filter(t=>t.project_id===args[0] && t.status!=="已终止")];
+    if(statement===psql.P32) return [state.ticketLinks.filter(l=>l.project_id===args[0] && l.external_object_id).map(l=>({external_object_id:l.external_object_id}))];
+    if(statement===psql.P21R) return [state.projectLinks.filter(l=>l.op_state==="uncertain").map(l=>({...l}))];
+    if(statement===psql.P38) {const l=link(args[1]);if(l&&l.op_state==="uncertain")l.op_next_ms=args[0];return ok();}
+    if(statement===psql.P37) return ok(0);
+    if(statement.startsWith("SELECT id FROM hubspot_project_links WHERE connection_id=? AND op='project_create' AND op_state='blocked'")) return [[]];
+    // Delivery proof of a task without a Ticket (db/hubspot-delivery.ts): delivered tasks carry a signed delivery date.
+    if(statement.startsWith("SELECT lp.id,lp.status,")) return [state.tasks.filter(t=>t.project_id===args[0] && t.status!=="已终止" && (args[1]==null || t.id===args[1]))
+      .map(t=>({id:t.id,status:t.status,locked:0,signed_at:t.signed_at??"2026-12-06T02:00:00.000Z"}))];
+    if(statement===psql.P35) return [state.projectLinks.filter(l=>l.external_project_id && l.sync_state==="synced" && state.tasks.some(t=>t.project_id===l.project_id && !["已终止","已暂停","已交付","已归档"].includes(String(t.status)) && !state.ticketLinks.some(x=>x.project_id===t.project_id && (x.language_project_id===t.id || x.language_project_id==null)))).map(l=>({...l}))];
+    if(statement===psql.P36) return [state.projectLinks.filter(l=>l.project_id && l.external_project_id && String(l.id)>String(args[1])).map(l=>({...l}))];
+    if(statement===psql.P34) {const l=link(args[1]);if(!l||l.revision!==args[2])return ok(0);Object.assign(l,{released_ticket_ids:args[0],revision:Number(l.revision)+1});return ok();}
+    if(statement===sql.L04) return [state.ticketLinks.filter(l=>l.project_id===args[0]).map(l=>({id:l.id,language_project_id:l.language_project_id}))];
+    if(statement===sql.L02) return [state.ticketLinks.filter(l=>l.id===args[0])];
+    if(statement===psql.P12) {state.projectLinks.push({id:args[0],connection_id:args[1],external_project_id:null,origin:"aigc_origin",client_id:args[2],project_id:args[3],sync_state:"outbox_pending",
+      raw_snapshot_json:"{}",intake_flags_json:"[]",conflict_snapshot_json:null,op:"project_create",op_state:"pending",op_payload_json:args[4],op_next_ms:args[5],op_attempts:0,op_dispatched_ms:null,revision:1});return ok();}
+    if(statement===psql.P13) {const l=link(args[3]);if(!l||l.revision!==args[4])return ok(0);Object.assign(l,{intake_flags_json:args[0],sync_state:args[1],conflict_snapshot_json:args[2],revision:Number(l.revision)+1});return ok();}
+    if(statement===psql.P18) {const l=link(args[2]);if(!l||!["pending","retry"].includes(String(l.op_state))||l.op_dispatched_ms!=null)return ok(0);Object.assign(l,{op_state:"running",op_lease_owner:args[0],op_lease_until_ms:args[1],op_attempts:Number(l.op_attempts)+1});return ok();}
+    if(statement===psql.P19) {const l=link(args[1]);if(!l||l.op_lease_owner!==args[2]||l.op_dispatched_ms!=null)return ok(0);l.op_dispatched_ms=args[0];return ok();}
+    if(statement===psql.P20) {const l=link(args[3]);if(!l||l.op_state!=="running"||l.op_lease_owner!==args[4])return ok(0);Object.assign(l,{op_state:args[0],op_result_code:args[1],op_next_ms:args[2],op_lease_owner:null,op_lease_until_ms:null});return ok();}
+    if(statement===psql.P22) return ok(0);
+    if(statement===psql.P23) {const l=link(args[3]);if(!l||l.revision!==args[4])return ok(0);Object.assign(l,{op:args[0],op_state:"pending",op_payload_json:args[1],op_next_ms:args[2],op_attempts:0,op_dispatched_ms:null,op_result_code:null,revision:Number(l.revision)+1});return ok();}
+    if(statement===psql.P24) {const l=link(args[6]);if(!l||l.revision!==args[7])return ok(0);Object.assign(l,{external_project_id:args[0],sync_state:args[1],raw_snapshot_json:args[2],inbound_sync_hash:args[3],last_outbound_hash:args[4],remote_modified_ms:args[5],revision:Number(l.revision)+1});return ok();}
+    if(statement===psql.P25) {const l=link(args[2]);if(!l||l.op_state!=="uncertain"||l.op_dispatched_ms!==args[3])return ok(0);Object.assign(l,{op_state:args[0],op_result_code:args[1]});return ok();}
+    if(statement.startsWith("UPDATE hubspot_project_links SET op_state=?,op_result_code=?,op_next_ms=?,op_dispatched_ms=NULL")) {
+      const l=link(args[3]);if(!l||l.op_lease_owner!==args[4]||l.op_dispatched_ms!==args[5])return ok(0);
+      Object.assign(l,{op_state:args[0],op_result_code:args[1],op_next_ms:args[2],op_dispatched_ms:null,op_lease_owner:null,op_lease_until_ms:null});return ok();}
+    // Task Ticket enqueue (S3) goes through the 0014 queue; record the intent only.
+    if(statement===psql.P15) return [[]];
+    if(statement===sql.L05) {state.ticketLinks.push({id:args[0],connection_id:args[1],external_object_id:null,client_id:args[3],request_id:null,project_id:args[5],language_project_id:args[6],
+      binding_mode:"aigc_origin",sync_state:"synced",intake_flags_json:"[]",raw_snapshot_json:"{}",revision:1,head_sequence_no:null});return ok();}
+    if(statement===sql.J02) return [[]];
+    if(statement===sql.J01) {state.enqueued.push(args);return ok();}
+    if(statement===sql.L11) return ok();
+    if(statement.includes("INTO audit_logs")) {state.audits.push(String(args[0]));return ok();}
+    throw Error("Unexpected SQL "+statement.slice(0,90));
+  }} as unknown as PoolConnection;
+  return {state,c,db:{transaction:<T>(fn:(conn:PoolConnection)=>Promise<T>)=>fn(c)}};
+}
+const memberSnapshot=JSON.stringify({...JSON.parse(projectSnapshot("Execution")),ticketIds:["9001","901","902","903"]});
+const acceptedLink=(extra:Row={}):Row=>({id:"pl",connection_id:"conn",external_project_id:"5001",origin:"hubspot",client_id:"client",project_id:"p1",sync_state:"synced",
+  raw_snapshot_json:projectSnapshot("Execution"),intake_flags_json:"[]",conflict_snapshot_json:null,op:null,op_state:null,op_payload_json:null,op_attempts:0,op_dispatched_ms:null,revision:2,...extra});
+function remoteProject(stage:keyof typeof hubspotProjectStageIds,extra:Partial<HubSpotProject>={},props:Row={}):HubSpotProject {
+  return {id:"5001",portalId:"700",archived:false,primaryCompanyId:"22",ticketIds:["9001","901","902","903"],...extra,properties:{hs_name:"Dental",hs_pipeline:hubspotProjectPipelineId,
+    hs_pipeline_stage:hubspotProjectStageIds[stage],hs_lastmodifieddate:"2026-12-09T00:00:00.000Z",...props as Record<string,string>}};
+}
+const completedRemote=(sourceId="source",at=now+1000)=>remoteProject("Completed",{propertiesWithHistory:{hs_pipeline_stage:[
+  {value:hubspotProjectStageIds.Execution,timestamp:"2026-12-01T00:00:00.000Z",sourceType:"CRM_UI",sourceId:"u"},
+  {value:hubspotProjectStageIds.Completed,timestamp:new Date(at).toISOString(),sourceType:"INTEGRATION",sourceId}],
+  actual_completion_date:[{value:"2026-12-08",timestamp:new Date(at).toISOString(),sourceType:"INTEGRATION",sourceId}]}},{actual_completion_date:"2026-12-08"});
+function transport(overrides:Partial<HubSpotTransport>={}):HubSpotTransport&{calls:string[]} {
+  const calls:string[]=[];
+  return {calls,async page(){throw Error("unused")},async read(){throw Error("unused")},async complete(){throw Error("unused")},
+    async readProject(id){calls.push("GET "+id);return remoteProject("Execution")},
+    async patchProject(id,properties){calls.push("PATCH "+id+" "+JSON.stringify(properties))},
+    async findProjectByAigcId(id){calls.push("FIND "+id);return []},
+    async createProject(properties,_signal,company,deal){calls.push("POST "+JSON.stringify(properties)+" "+company+" "+deal);return {id:"6001"}},...overrides};
+}
+
+test("S4 completion waits for every live task and every Ticket closed by this application",async()=>{
+  const done=[{id:"t-1",project_id:"p1",status:"已交付"},{id:"t-2",project_id:"p1",status:"已归档"},{id:"t-3",project_id:"p1",status:"已终止"}];
+  const ready=fakeDb({tasks:done,ticketLinks:[closedTicket("1","2026-12-05"),closedTicket("2","2026-12-08"),{...closedTicket("3","2027-01-09"),sync_state:"pending_review"}]});
+  // The terminated task's Ticket is not required and does not set the date.
+  const released=acceptedLink({released_ticket_ids:JSON.stringify(["9001","902","903"]),raw_snapshot_json:memberSnapshot});
+  assert.deepEqual(await projectCompletion(ready.c,released as never,"Asia/Shanghai"),{ready:true,actualCompletionDate:"2026-12-08"});
+  // An open manual Ticket of the Project that is neither linked nor released blocks completion (§9.12, round 2).
+  assert.deepEqual(await projectCompletion(ready.c,acceptedLink({raw_snapshot_json:memberSnapshot}) as never,"Asia/Shanghai"),{ready:false,reason:"tickets_pending"});
+  // A Ticket no longer associated with the Project proves nothing (round 4).
+  assert.equal((await projectCompletion(ready.c,released as never,"Asia/Shanghai",["9001","902","903"])).ready,true,"901 gone: its task falls back to its own delivery proof");
+  // A task delivered before any Ticket existed does not block completion (§9.11).
+  // Its own signed delivery date counts when it is later than every Ticket.
+  assert.deepEqual(await projectCompletion(fakeDb({tasks:[{...done[0]},{...done[1],signed_at:"2026-12-09T03:00:00.000Z"},done[2]],ticketLinks:[closedTicket("1")]}).c,released as never,"Asia/Shanghai"),{ready:true,actualCompletionDate:"2026-12-09"});
+  const cases:[string,Partial<State>][]=[
+    ["open task",{tasks:[...done,{id:"t-4",project_id:"p1",status:"制作中"}],ticketLinks:[closedTicket("1")]}],
+    ["no Ticket",{tasks:done,ticketLinks:[]}],
+    ["Ticket not completed",{tasks:done,ticketLinks:[{...closedTicket("1"),raw_snapshot_json:JSON.stringify({properties:{hs_pipeline_stage:hubspotStageIds["Client Review"]}})}]}],
+    ["Ticket still queued",{tasks:done,ticketLinks:[{...closedTicket("1"),head_sequence_no:4}]}],
+    ["Ticket under review",{tasks:done,ticketLinks:[{...closedTicket("1"),sync_state:"pending_review"}]}],
+  ];
+  for(const [name,patch] of cases) assert.equal((await projectCompletion(fakeDb(patch).c,released as never,"Asia/Shanghai")).ready,false,name);
+});
+
+test("each cycle queues task Tickets only after the existing-ticket gate is released, and Deseret Projects only when configured",async()=>{
+  const tasks=[{id:"t-1",project_id:"p1",status:"制作中"},{id:"t-2",project_id:"p1",status:"已终止"},{id:"t-3",project_id:"p1",status:"制作中"}];
+  const gated=fakeDb({projectLinks:[acceptedLink({intake_flags_json:JSON.stringify(["existing_tickets_pending"])})],tasks});
+  assert.deepEqual(await enqueueHubSpotProjectWork({db:gated.db,config,transport:transport()},"lease"),{deseret:0,tickets:0,completions:0});
+  const released=fakeDb({projectLinks:[acceptedLink()],tasks,ticketLinks:[{...closedTicket("3"),external_object_id:"9001"}]});
+  assert.equal((await enqueueHubSpotProjectWork({db:released.db,config,transport:transport()},"lease")).tickets,1);
+  assert.deepEqual(released.state.enqueued.map(args=>args[1]),["create:task:t-1"]);
+  // A manual Ticket added to the HubSpot Project later closes the gate again until it is linked or released.
+  const later=fakeDb({projectLinks:[acceptedLink({raw_snapshot_json:JSON.stringify({...JSON.parse(projectSnapshot("Execution")),ticketIds:["9001","9077"]})})],tasks,ticketLinks:[{...closedTicket("3"),external_object_id:"9001"}]});
+  assert.equal((await enqueueHubSpotProjectWork({db:later.db,config,transport:transport()},"lease")).tickets,0);
+  later.state.projectLinks[0].released_ticket_ids=JSON.stringify(["9077"]);
+  assert.equal((await enqueueHubSpotProjectWork({db:later.db,config,transport:transport()},"lease")).tickets,1);
+  // A paused project, read-only mode or disabled creation queue nothing.
+  for(const variant of [{projects:[{id:"p1",client_id:"client",status:"已暂停"}]},{mode:"readonly_poll"}] as Partial<State>[]) {
+    const f=fakeDb({projectLinks:[acceptedLink()],tasks,...variant});
+    assert.equal((await enqueueHubSpotProjectWork({db:f.db,config,transport:transport()},"lease")).tickets,0);
+  }
+  const off=fakeDb({projectLinks:[acceptedLink()],tasks});
+  assert.equal((await enqueueHubSpotProjectWork({db:off.db,config:{...config,createEnabled:false},transport:transport()},"lease")).tickets,0);
+  const deseret=fakeDb({deseret:["p1"]});
+  const deseretConfig={...config,deseretClientId:"client"};
+  assert.equal((await enqueueHubSpotProjectWork({db:fakeDb({deseret:["p1"]}).db,config,transport:transport()},"lease")).deseret,0,"needs the Deseret customer");
+  assert.equal((await enqueueHubSpotProjectWork({db:deseret.db,config:deseretConfig,transport:transport()},"lease")).deseret,1);
+  assert.equal(deseret.state.projectLinks[0].op,"project_create");
+  for(const variant of [{deseretDealId:undefined},{uniqueProjectPropertyVerified:false},{deseretProjectEnabled:false},{deseretClientId:"other"}]) {
+    const f=fakeDb({deseret:["p1"]});
+    assert.equal((await enqueueHubSpotProjectWork({db:f.db,config:{...config,deseretClientId:"client",...variant},transport:transport()},"lease")).deseret,0);
+  }
+});
+
+test("completion is queued once ready, and a task added after completion goes to review without reopening",async()=>{
+  const tasks=[{id:"t-1",project_id:"p1",status:"已交付"}];
+  const f=fakeDb({projectLinks:[acceptedLink({released_ticket_ids:JSON.stringify(["9001","902","903"]),raw_snapshot_json:memberSnapshot})],tasks,ticketLinks:[closedTicket("1")]});
+  assert.equal((await enqueueHubSpotProjectWork({db:f.db,config,transport:transport()},"lease")).completions,1);
+  assert.deepEqual([f.state.projectLinks[0].op,f.state.projectLinks[0].op_state,JSON.parse(String(f.state.projectLinks[0].op_payload_json))],["project_complete","pending",{actualCompletionDate:"2026-12-08",companyId:"22"}]);
+  assert.equal((await enqueueHubSpotProjectWork({db:f.db,config,transport:transport()},"lease")).completions,0,"a pending write is never queued twice");
+  const after=fakeDb({projectLinks:[acceptedLink({raw_snapshot_json:projectSnapshot("Completed"),op:"project_complete",op_state:"applied"})],
+    tasks:[...tasks,{id:"t-2",project_id:"p1",status:"制作中"}],ticketLinks:[closedTicket("1")]});
+  await enqueueHubSpotProjectWork({db:after.db,config,transport:transport()},"lease");
+  assert.equal(after.state.projectLinks[0].sync_state,"pending_review");
+  assert.ok(JSON.parse(String(after.state.projectLinks[0].intake_flags_json)).includes("task_added_after_completion"));
+  assert.equal(after.state.projectLinks[0].op_state,"applied");
+});
+
+const readyCompletion=(remote:Partial<HubSpotTransport>={},link:Row={})=>{
+  const f=fakeDb({projectLinks:[acceptedLink({op:"project_complete",op_state:"pending",op_next_ms:now,op_payload_json:JSON.stringify({actualCompletionDate:"2026-12-08",companyId:"22"}),released_ticket_ids:JSON.stringify(["9001","902","903"]),raw_snapshot_json:memberSnapshot,...link})],
+    tasks:[{id:"t-1",project_id:"p1",status:"已交付"}],ticketLinks:[closedTicket("1")]});
+  const t=transport(remote);
+  return {f,t,run:()=>dispatchHubSpotProjectOps({db:f.db,config,transport:t},"lease")};
+};
+test("Project completion PATCHes once from an active stage and is proven by the integration's own history",async()=>{
+  let reads=0;
+  const {f,t,run}=readyCompletion({async readProject(id){t.calls.push("GET "+id);return reads++===0?remoteProject("Execution"):completedRemote()}});
+  assert.equal(await run(),1);
+  assert.deepEqual(t.calls.map(c=>c.split(" ")[0]),["GET","PATCH","GET"]);
+  assert.match(t.calls[1],/"hs_pipeline_stage":"d742ec1d-2e4d-4e7f-81e7-d33314c0074e","actual_completion_date":"2026-12-08"/);
+  const l=f.state.projectLinks[0];
+  assert.deepEqual([l.op_state,l.op_result_code],["applied","APPLIED_VERIFIED"]);
+  assert.ok(Buffer.isBuffer(l.last_outbound_hash) && (l.last_outbound_hash as Buffer).equals(l.inbound_sync_hash as Buffer));
+  assert.ok(f.state.audits.includes("hubspot.project_written"));
+});
+test("an already completed Project needs no PATCH, and On Hold or Cancelled stops for review",async()=>{
+  const done=readyCompletion({async readProject(id){done.t.calls.push("GET "+id);return completedRemote()}});
+  await done.run();
+  assert.deepEqual(done.t.calls,["GET 5001"]);assert.equal(done.f.state.projectLinks[0].op_result_code,"ALREADY_COMPLETED");
+  for(const stage of ["On Hold","Cancelled"] as const) {
+    const held=readyCompletion({async readProject(){return remoteProject(stage)}});
+    await held.run();
+    const l=held.f.state.projectLinks[0];
+    assert.deepEqual([l.op_state,l.op_result_code,l.sync_state],["blocked","REMOTE_STAGE_CHANGED","pending_review"]);
+    assert.ok(!held.t.calls.some(c=>c.startsWith("PATCH")));
+  }
+});
+test("an unknown completion outcome is never resent and is reconciled read-only",async()=>{
+  let reads=0;
+  const {f,t,run}=readyCompletion({async readProject(id){t.calls.push("GET "+id);if(reads++===0)return remoteProject("Execution");throw Object.assign(Error("timeout"),{status:504})},
+    async patchProject(id){t.calls.push("PATCH "+id);throw Object.assign(Error("socket hang up"),{status:0})}});
+  await run();
+  const l=f.state.projectLinks[0];
+  assert.deepEqual([l.op_state,l.op_result_code],["uncertain","REMOTE_OUTCOME_UNKNOWN"]);
+  // Next cycle: only GET; proven by history after the recorded dispatch time.
+  t.readProject=async id=>{t.calls.push("GET "+id);return completedRemote("source",Number(l.op_dispatched_ms)+5)};
+  await run();
+  assert.equal(t.calls.filter(c=>c.startsWith("PATCH")).length,1);
+  assert.deepEqual([l.op_state,l.op_result_code],["applied","APPLIED_RECONCILED"]);
+  // A completion written by someone else does not prove ours.
+  const other=readyCompletion();
+  other.f.state.projectLinks[0].op_state="uncertain";other.f.state.projectLinks[0].op_dispatched_ms=now;
+  other.t.readProject=async()=>completedRemote("someone-else");
+  await other.run();
+  assert.equal(other.f.state.projectLinks[0].op_state,"uncertain");
+});
+test("a confirmed 429 clears the dispatch marker for a retry; a scope change blocks before any write",async()=>{
+  const limited=readyCompletion({async patchProject(){throw new HubSpotRejectedWrite(429,"RATE_LIMITS","corr-1","2")}});
+  await limited.run();
+  const l=limited.f.state.projectLinks[0];
+  assert.deepEqual([l.op_state,l.op_result_code,l.op_dispatched_ms],["retry","HTTP_429",null]);
+  const reopened=readyCompletion({},{});
+  reopened.f.state.tasks.push({id:"t-9",project_id:"p1",status:"制作中"});
+  await reopened.run();
+  assert.deepEqual([reopened.f.state.projectLinks[0].op_state,reopened.f.state.projectLinks[0].op_result_code],["blocked","COMPLETION_CHANGED"]);
+  assert.ok(!reopened.t.calls.some(c=>c.startsWith("PATCH")));
+});
+
+test("S5 creates one Deseret Project with company and deal, or claims an existing one by aigc_project_id",async()=>{
+  const queued=()=>fakeDb({projectLinks:[{id:"pl",connection_id:"conn",external_project_id:null,origin:"aigc_origin",client_id:"client",project_id:"p1",sync_state:"outbox_pending",
+    raw_snapshot_json:"{}",intake_flags_json:"[]",conflict_snapshot_json:null,op:"project_create",op_state:"pending",op_payload_json:JSON.stringify({projectId:"p1"}),op_next_ms:now,op_attempts:0,op_dispatched_ms:null,revision:1}]});
+  const f=queued();let finds=0;
+  const created=remoteProject("Execution",{id:"6001",primaryCompanyId:"30",ticketIds:[],dealIds:["40"]},{aigc_project_id:"p1"});
+  const t=transport({async findProjectByAigcId(id){t.calls.push("FIND "+id);return finds++===0?[]:[created]}});
+  await dispatchHubSpotProjectOps({db:f.db,config,transport:t},"lease");
+  assert.deepEqual(t.calls.map(c=>c.split(" ")[0]),["FIND","POST","FIND"]);
+  const body=JSON.parse(t.calls[1].slice(5,t.calls[1].lastIndexOf("}")+1));
+  assert.deepEqual(body,{hs_name:"Dental",hs_pipeline:hubspotProjectPipelineId,hs_pipeline_stage:hubspotProjectStageIds.Execution,hubspot_owner_id:"95",
+    hs_target_due_date:"2026-12-31T00:00:00.000Z",business_line:"AIGC",aigc_project_id:"p1"});
+  assert.match(t.calls[1],/ 30 40$/);
+  const l=f.state.projectLinks[0];
+  assert.deepEqual([l.external_project_id,l.sync_state,l.op_state],["6001","synced","applied"]);
+  assert.equal(JSON.parse(String(l.raw_snapshot_json)).primaryCompanyId,"30");
+  // A retry after a lost response finds the Project and claims it without a second POST.
+  const g=queued(),u=transport({async findProjectByAigcId(id){u.calls.push("FIND "+id);return [created]}});
+  await dispatchHubSpotProjectOps({db:g.db,config,transport:u},"lease");
+  assert.deepEqual(u.calls,["FIND p1"]);assert.equal(g.state.projectLinks[0].external_project_id,"6001");
+  // Without a PM owner mapping nothing is sent.
+  const h=queued(),v=transport();
+  await dispatchHubSpotProjectOps({db:h.db,config:{...config,ownerEmails:{"91":"sales@example.test"}},transport:v},"lease");
+  assert.deepEqual([h.state.projectLinks[0].op_state,h.state.projectLinks[0].op_result_code],["blocked","CREATE_OWNER_UNMAPPED"]);
+  assert.ok(!v.calls.some(c=>c.startsWith("POST")));
+});
+
+test("a task Ticket carries the language task key, PM owner, mapped duration and the Project's Primary company",async()=>{
+  const f=fakeDb({projectLinks:[acceptedLink({released_ticket_ids:JSON.stringify(["9001"])})],tasks:[{id:"t-1",project_id:"p1",status:"制作中",language:"英语（美国）",language_code:"en-US",due_date:"2026-12-20",video_name:"Clinic intro",duration_seconds:45}]});
+  const link={id:"tl",project_id:"p1",language_project_id:"t-1",client_id:"client"};
+  assert.deepEqual(await taskTicket(f.c,config,link as never),{companyId:"22",externalProjectId:"5001",properties:{aigc_request_id:"task:t-1",subject:"Dental · Clinic intro · 英语（美国）",
+    hubspot_owner_id:"95",service_type:"video_generation",hs_pipeline:"31",hs_pipeline_stage:"4243065534",target_completion_date:"2026-12-20T00:00:00.000Z",aigc_language:"English",aigc_video_duration:"45s"}});
+  f.state.tasks[0].duration_seconds=37;
+  assert.equal(((await taskTicket(f.c,config,link as never)) as {properties:Row}).properties.aigc_video_duration,"Custom");
+  assert.deepEqual(await taskTicket(f.c,{...config,ownerEmails:{}},link as never),{blocked:"CREATE_OWNER_UNMAPPED"});
+  // A company outside the mapping (or a moved Project) is never used for a new Ticket.
+  assert.deepEqual(await taskTicket(f.c,{...config,companyClients:{}},link as never),{blocked:"CREATE_COMPANY_UNKNOWN"});
+  f.state.projectLinks[0].released_ticket_ids="[]";
+  assert.deepEqual(await taskTicket(f.c,config,link as never),{blocked:"EXISTING_TICKETS_PENDING"});
+  f.state.projectLinks[0].released_ticket_ids=JSON.stringify(["9001"]);
+  f.state.projectLinks[0].sync_state="pending_review";
+  assert.deepEqual(await taskTicket(f.c,config,link as never),{blocked:"CREATE_PROJECT_UNLINKED"});
+});
+
+test("releasing the existing-ticket gate needs the project's PM and the current revision, and is idempotent",async()=>{
+  const link=acceptedLink({released_ticket_ids:"[]"});
+  const f=fakeDb({projectLinks:[link]});
+  const base=f.c.execute.bind(f.c);
+  (f.c as unknown as Record<string,unknown>).execute=async(statement:string,args:unknown[]=[])=>{
+    if(statement.startsWith("SELECT * FROM projects WHERE id=?") && statement.length<60) return [[{id:"p1",client_id:"client",status:"进行中",project_owner_email:"pm@example.test",revision:1}]];
+    if(statement===sql.B06) return [[{id:"client",owner_email:"sales@example.test",revision:1}]];
+    if(statement.startsWith("SELECT id,revision,video_id,status FROM language_projects")) return [[]];
+    if(statement.startsWith("SELECT scope_id FROM business_deletion_locks")) return [[]];
+    if(statement.startsWith("SELECT")&&statement.includes("accounts")) return [[{email:"pm@example.test",access_group:"project",status:"active",must_change_password:0,allowed:1,permission_key:"x"}]];
+    return base(statement,args as never);
+  };
+  const actor={email:"pm@example.test",role:"project" as const,guards:[]};
+  await assert.rejects(releaseExistingTickets(actor,"pl",{revision:1},f.db),/changed|409|Reload/i);
+  const result=await releaseExistingTickets(actor,"pl",{revision:2},f.db);
+  assert.deepEqual(result,{linkId:"pl",revision:3,released:["9001"]});
+  assert.deepEqual(JSON.parse(String(f.state.projectLinks[0].released_ticket_ids)),["9001"]);
+  assert.deepEqual(await releaseExistingTickets(actor,"pl",{revision:1},f.db),{linkId:"pl",revision:3,released:[]});
+  await assert.rejects(releaseExistingTickets({...actor,role:"client"},"pl",{revision:3},f.db),/business authorization/i);
+  await assert.rejects(releaseExistingTickets(actor,"pl",{revision:"3"},f.db));
+  await assert.rejects(releaseExistingTickets({...actor,email:"other@example.test"},"pl",{revision:3},f.db));
+});
+
+test("round 3: a manual Ticket seen just before writing blocks completion, and a cancelled Project gets no new Ticket",async()=>{
+  // Completion: the live read before PATCH shows a new, unlinked Ticket 9555.
+  const {f,t,run}=readyCompletion({async readProject(id){t.calls.push("GET "+id);return remoteProject("Execution",{ticketIds:["9001","9555"]})}});
+  await run();
+  assert.ok(!t.calls.some(c=>c.startsWith("PATCH")),"no completion write");
+  assert.deepEqual([f.state.projectLinks[0].op_state,f.state.projectLinks[0].op_result_code],["blocked","COMPLETION_CHANGED"]);
+  // Task Ticket: queued while Execution, the Project is Cancelled (or moved) by dispatch time.
+  const g=fakeDb({projectLinks:[acceptedLink({released_ticket_ids:JSON.stringify(["9001"])})],tasks:[{id:"t-1",project_id:"p1",status:"制作中",language_code:"en-US",due_date:"2026-12-20",video_name:"V",duration_seconds:45}]});
+  const link={id:"tl",project_id:"p1",language_project_id:"t-1",client_id:"client"};
+  for(const live of [remoteProject("Cancelled"),remoteProject("Execution",{},{hs_pipeline:"2504432326"}),remoteProject("Execution",{primaryCompanyId:"77"})])
+    assert.deepEqual(await taskTicket(g.c,config,link as never,live),{blocked:"CREATE_PROJECT_CHANGED"});
+  assert.ok("properties" in await taskTicket(g.c,config,link as never,remoteProject("Execution",{ticketIds:["9001"]})));
+});
+
+test("round 4: a moved Ticket is outside its link's scope, and a disabled customer never gets a Project written",async()=>{
+  const {ticketInLinkScope}=await import("../db/hubspot-integration.ts");
+  const f=fakeDb({projectLinks:[acceptedLink()]});
+  const link={client_id:"client",project_id:"p1"};
+  assert.equal(await ticketInLinkScope(f.c,config,link as never,{primaryCompanyId:"22",projectIds:["5001"]}),true);
+  assert.equal(await ticketInLinkScope(f.c,config,link as never,{primaryCompanyId:"22",projectIds:["5009"]}),false,"moved to another Project");
+  assert.equal(await ticketInLinkScope(f.c,config,link as never,{primaryCompanyId:"22"}),false,"association unknown");
+  assert.equal(await ticketInLinkScope(f.c,config,link as never,{primaryCompanyId:"77",projectIds:["5001"]}),false,"another company");
+  const g=fakeDb({disabledClients:["client"],projectLinks:[{id:"pl",connection_id:"conn",external_project_id:null,origin:"aigc_origin",client_id:"client",project_id:"p1",sync_state:"outbox_pending",
+    raw_snapshot_json:"{}",intake_flags_json:"[]",conflict_snapshot_json:null,op:"project_create",op_state:"pending",op_payload_json:JSON.stringify({projectId:"p1"}),op_next_ms:now,op_attempts:0,op_dispatched_ms:null,revision:1}]});
+  const t=transport();
+  await dispatchHubSpotProjectOps({db:g.db,config,transport:t},"lease");
+  assert.deepEqual([g.state.projectLinks[0].op_state,g.state.projectLinks[0].op_result_code],["blocked","LOCAL_SCOPE_CHANGED"]);
+  assert.ok(!t.calls.some(c=>c.startsWith("POST")));
+});

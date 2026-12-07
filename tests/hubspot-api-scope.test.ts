@@ -7,6 +7,7 @@ import { bindTicket } from "../db/hubspot-api-bind";
 import { hubSpotPlatformSummary } from "../db/hubspot-platform";
 import { actorFor, visibleLink, type Actor } from "../db/hubspot-api-access";
 import { hubspotSql as sql } from "../db/hubspot-sql";
+import { hubspotProjectSql as psql } from "../db/hubspot-project-sql";
 import type { HubSpotConfig, HubSpotTicket } from "../db/hubspot-integration";
 
 const actor:Actor={role:"project",email:"pm@example.test",guards:[{sql:"business_grant",values:[]},{sql:"binding_grant",values:[]}]};
@@ -56,6 +57,9 @@ function fixture(mode="readonly_poll") {
     if(query===sql.R02) return [state.receipts.filter(r=>r.action===args[0] && r.actor===args[1] && r.subject===args[2]).map(r=>({details_json:r.details}))];
     if(query===sql.R01) {state.receipts.push({action:String(args[1]),actor:String(args[2]),subject:String(args[3]),details:String(args[4])});return [{affectedRows:1}];}
     if(query.startsWith("INSERT INTO audit_logs")) {state.logs.push({action:String(args[0]),actor:String(args[1]),subject:String(args[2]),details:String(args[3])});return [{affectedRows:1}];}
+    // D-SYNC-1: no HubSpot Project is bound to these projects.
+    if(query===psql.P14) return [[]];
+    if(query.startsWith("SELECT status FROM language_projects")) return [[{status:"制作中"}]];
     throw Error("Unexpected SQL in binding scope test");
   };
   const c={execute:access} as unknown as PoolConnection;

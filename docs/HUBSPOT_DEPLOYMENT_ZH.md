@@ -44,6 +44,23 @@
 4. 运行 `verify-schema`/`verify-triggers`、HubSpot 不变量与 EXPLAIN/压力验收。当前 0014 完整库应为 88 业务表、加两张迁移账本共 90 表、76 个触发器；包括 action receipts 唯一索引、别名点查、整项目/语种作用域互斥、队首状态不变量。活跃模板每连接 <=112、Prepared_stmt_count <= instances×pool×128、零 1461。以工具实际账本校验为准，不仅数表。
 5. 授权迁移实际目标后重复同一流程。启动应用但关闭公网路由和写回；确认 healthy 后启 readonly_poll、检查 staging/冲突和游标，再授权放行 Webhook。双向写回另行验收，不因迁移成功自动开启。
 
+### 3.1 0014 → 0015 → 0016（D-SYNC-1，按 Project 受理）
+
+规格见 TECH_SPEC §9。两个迁移都只新增，不改写 0014 数据：
+- 0015 新增 `hubspot_project_links` 表和连接表的 Project 游标；
+- 0016 放宽 aigc_origin 约束、重建 `__uq_origin`，并给 Project 链接加单槽发件箱、存量工单放行清单和基线版本。
+
+迁移后的完整库共 91 张表（89 张业务表加 2 张迁移账本），触发器仍是 76 个。2026-12-07 已在独立 MySQL 8.4.13 上从 0013 演练到 0016，校验、压力和备份恢复比对均通过。
+
+上线开关按以下顺序逐项打开。每一步都要用户单独授权，并在测试单上验证后再开下一步：
+1. 迁移到 0016，保持 `HUBSPOT_INTAKE_UNIT=ticket`，确认现有行为不变。
+2. 改为 `HUBSPOT_INTAKE_UNIT=project`，只读运行：核对 Project 入站、staging、已受理关联和存量工单清单。
+3. 管理员建好 Ticket 唯一属性 `aigc_request_id`、加开 `crm.objects.tickets.write`，连接切到 controlled_bidirectional（C03 双审），设 `HUBSPOT_CREATE_ENABLED=1`、`HUBSPOT_UNIQUE_REQUEST_ID_VERIFIED=1`，并在 `HUBSPOT_OWNER_EMAILS` 中加入 PM 的 owner 映射。此时开始自动建 Ticket 和结单。
+4. 加开 `crm.objects.projects.write`，设 `HUBSPOT_PROJECT_COMPLETE_ENABLED=1`，开始写 Project 完成。
+5. 业务确认 Deseret 方案后，建 Project 唯一属性 `aigc_project_id`，配置 `HUBSPOT_DESERET_COMPANY_ID`、`HUBSPOT_DESERET_DEAL_ID`，再设 `HUBSPOT_UNIQUE_PROJECT_ID_VERIFIED=1`、`HUBSPOT_DESERET_PROJECT_ENABLED=1`。
+
+回退：把对应开关改回 0 并重启即可停止新的写入。已派发、结果不确定的写入只做只读对账，不重发。Project 写入停用后不会自动补发。
+
 ## 4. 独立停用与回退
 
 仅 `HUBSPOT_ENABLED=0` 会停止同步运行时，公网路由仍会验签、读取 DB 并写入回执；路由 pipeline 省略时还有 `2539430644` 兜底，因此**始终显式配置 pipeline，不能通过删除配置表示停用**。

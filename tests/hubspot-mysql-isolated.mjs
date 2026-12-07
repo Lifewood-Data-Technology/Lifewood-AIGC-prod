@@ -21,11 +21,13 @@ async function rehearsal({c,assertOwned,loopback,nativeDump,nativeImport}) {
   await assertOwned(c);
   const suffix=randomBytes(8).toString('hex');
   const db='hs_src_'+suffix, target='hs_dst_'+suffix, user='hs_dml_'+suffix, password=randomBytes(32).toString('hex');
-  const old='0013', latest='0014';
+  const old='0013', latest='0016';
   for(const schema of [db,target]) await c.query('CREATE DATABASE '+schema+' CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin');
   await c.query('USE '+db);
-  const migrations=await readMigrations(), base=migrations.filter(m=>m.version<=old), delta=migrations.at(-1);
-  assert.equal(delta.version,latest);
+  const migrations=await readMigrations(), base=migrations.filter(m=>m.version<=old), delta=migrations.find(m=>m.version==='0014'), projectIntake=migrations.find(m=>m.version==='0015'), aigcOrigin=migrations.at(-1);
+  assert.equal(aigcOrigin.version,latest);
+  assert.equal(projectIntake.statements.length,2);
+  assert.equal(aigcOrigin.statements.length,4);
   assert.equal(base.at(-1).digest,'9b34a55fe093a0658dc88462c259509507199fea9a31fff01d62b1f2f59f1457');
   assert.equal(delta.statements.length,7);
   await c.query('CREATE TABLE _lifewood_migrations(version VARCHAR(40) PRIMARY KEY,sha256 CHAR(64) NOT NULL,completed BOOLEAN NOT NULL) ENGINE=InnoDB');
@@ -47,7 +49,7 @@ async function rehearsal({c,assertOwned,loopback,nativeDump,nativeImport}) {
   await runMigrations(c);await runMigrations(c);
   const now=await tableSnapshot(c);
   for(const name of Object.keys(legacy.tables)) assert.deepEqual(now[name],counts[name],name);
-  assert.equal(Object.keys(now).length,90);
+  assert.equal(Object.keys(now).length,91);
   assert.deepEqual(await triggers(c),oldTriggers);
 
   await c.query("CREATE USER '"+user+"'@'%' IDENTIFIED BY ?",[password]);
@@ -136,7 +138,7 @@ async function rehearsal({c,assertOwned,loopback,nativeDump,nativeImport}) {
   assert.deepEqual(await tableSnapshot(c),source);
   const [history]=await c.query('SELECT version,sha256,completed FROM _lifewood_migrations ORDER BY version');
   assert.deepEqual(history.map(row=>[row.version,row.sha256,row.completed]),migrations.map(m=>[m.version,m.digest,1]));
-  return {mysql:'8.4.13',from:old,to:latest,tables:90,businessTables:88,triggers:76,ddlParts:7,migrations:history,lockWaitMs:waitMs,
+  return {mysql:'8.4.13',from:old,to:latest,tables:91,businessTables:89,triggers:76,ddlParts:7,migrations:history,lockWaitMs:waitMs,
     pressure,plans,dumpBytes:dump.length,dumpSha256:sha(dump),sourceTargetMatched:true};
 }
 

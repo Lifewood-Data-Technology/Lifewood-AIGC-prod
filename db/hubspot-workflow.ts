@@ -3,7 +3,8 @@ import { hubspotSql as sql } from "./hubspot-sql";
 import { carryHubSpotDocuments,hsRows,hsWrite,one,updateHubSpotLink,enqueueHubSpotCompletion,enqueueHubSpotNote,type HubSpotConfig,type HubSpotDatabase } from "./hubspot-integration";
 import { recheck, type Actor } from "./hubspot-api-access";
 import { validCalendarDate } from "../lib/employee-workflow";
-import { hubspotStageName,canCloseHubSpotStage,mapHubSpotLanguage,sameHubSpotLanguage } from "../lib/hubspot-contract";
+import { hubspotStageName,canCloseHubSpotStage,mapHubSpotLanguage,sameHubSpotLanguage,hubspotProjectStageName } from "../lib/hubspot-contract";
+import { hubspotProjectSql as psql } from "./hubspot-project-sql";
 import { readHubSpotDeliveryProof } from "./hubspot-delivery";
 import { PublicError } from "../lib/security-controls";
 
@@ -43,8 +44,25 @@ export async function reviseSubmittedHubSpot(db:HubSpotDatabase,email:string,gua
   });
 }
 
+/** D-SYNC-1 §9.4: accepting a Project-sourced request binds the HubSpot Project to the new AIGC project, one to one.
+ * Returns false when the request did not come from a HubSpot Project. */
+async function acceptHubSpotProject(c:PoolConnection,requestId:string,projectId:string) {
+  const [link]=await hsRows(c,psql.P08,requestId);
+  if(!link)return false;
+  const stage=hubspotProjectStageName(JSON.parse(link.raw_snapshot_json).properties?.hs_pipeline_stage);
+  if(link.sync_state!=="synced" || link.project_id || !(stage==="Planning" || stage==="Execution"))
+    throw new PublicError("Resolve the HubSpot Project intake before accepting.",409);
+  if((await hsRows(c,"SELECT id FROM hubspot_project_links WHERE project_id=? FOR UPDATE",projectId)).length)
+    throw new PublicError("This project is already linked to a HubSpot Project.",409);
+  one(await hsWrite(c,psql.P09,projectId,link.id,link.revision));
+  // §9.11 (S2): existing HubSpot Tickets gate automatic creation dynamically (pendingProjectTickets); nothing to store here.
+  await c.execute("INSERT INTO audit_logs(action,actor_email,subject,details,created_at) VALUES(?,?,?,?,?)",
+    ["hubspot.project_accepted","hubspot:project",link.id,JSON.stringify({requestId,projectId,externalProjectId:link.external_project_id}),new Date().toISOString()]);
+  return true;
+}
 export async function acceptedHubSpotScope(c:PoolConnection,requestId:string,projectId:string,mode:unknown,choice:string|undefined,explicitTask:string|undefined,confirmedQuantity:number) {
   const [ref]=await hsRows(c,sql.L07,null,requestId,null);
+  if(!ref && mode==="hubspot_intake" && await acceptHubSpotProject(c,requestId,projectId))return;
   if(!ref && mode!=="hubspot_intake")return;
   const [link]=ref?await hsRows(c,sql.L02,ref.id):[];
   if(!link || !["synced","outbox_pending"].includes(link.sync_state))throw new PublicError("Resolve Ticket intake before accepting.",409);
@@ -75,7 +93,8 @@ export async function recordHubSpotDelivery(c:PoolConnection,config:HubSpotConfi
   for(const scope of await hsRows(c,sql.L04,projectId)){
     if(scope.language_project_id && scope.language_project_id!==taskId)continue;
     const [link]=await hsRows(c,sql.L02,scope.id);
-    if(!link || !["synced","outbox_pending"].includes(link.sync_state))continue;
+    // An AIGC Ticket not yet created has no remote stage; its queued job is withdrawn for the delivered task (§9.13).
+    if(!link || !link.external_object_id || !["synced","outbox_pending"].includes(link.sync_state))continue;
     // An unfinished scope (other language tasks still open) never blocks the local delivery.
     const proof=await readHubSpotDeliveryProof(c,projectId,scope.language_project_id);
     if(!proof)continue;

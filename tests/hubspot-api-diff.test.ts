@@ -47,6 +47,7 @@ function scenario(established=false) {
       return [{affectedRows:1}];
     }
     if(q.startsWith("INSERT INTO audit_logs")) return [{affectedRows:1}];
+    if(q.includes("FROM hubspot_project_links WHERE project_id=?")) return [[]];
     throw Error("Unexpected SQL in diff test");
   }} as unknown as PoolConnection;
   const service={db:{transaction:<T>(fn:(c:PoolConnection)=>Promise<T>)=>fn(c)},

@@ -5,6 +5,20 @@ import {verifyReviewDefinitions} from './verify-review-schema.mjs';
 export function schemaForVersion(version=currentSchemaVersion) {
  if (!migrationNames.some(name => name.slice(0, 4) === version)) throw Error('Unknown schema version');
  const schema=structuredClone(snapshot);
+ if (version < '0016' && schema.tables.hubspot_project_links) {
+  const links=schema.tables.hubspot_object_links, projects=schema.tables.hubspot_project_links;
+  delete links.checkConstraints.ck_hs_origin_target; delete links.checkConstraints.ck_hs_origin_owner;
+  links.checkConstraints.hubspot_object_links_chk_2={name:'hubspot_object_links_chk_2',value:"external_object_id IS NOT NULL OR (binding_mode='aigc_origin' AND request_id IS NOT NULL)"};
+  links.checkConstraints.hubspot_object_links_chk_6={name:'hubspot_object_links_chk_6',value:"binding_mode<>'aigc_origin' OR request_id IS NOT NULL"};
+  links.mysqlGenerated.__uq_origin="IF(binding_mode='aigc_origin',UNHEX(SHA2(CAST(JSON_ARRAY(connection_id,request_id) AS CHAR CHARACTER SET utf8mb4),256)),NULL)";
+  for (const name of Object.keys(projects.columns)) if (name.startsWith('op') || ['released_ticket_ids','base_request_revision','base_plan_version'].includes(name)) delete projects.columns[name];
+  for (const name of Object.keys(projects.checkConstraints)) if (name.startsWith('ck_hs_project_op') || name==='ck_hs_project_released') delete projects.checkConstraints[name];
+ }
+ if (version < '0015' && schema.tables.hubspot_connections) {
+  delete schema.tables.hubspot_project_links;
+  delete schema.tables.hubspot_connections.columns.project_cursor_json;
+  delete schema.tables.hubspot_connections.checkConstraints.ck_hs_project_cursor;
+ }
  if (version < '0014') for (const name of Object.keys(schema.tables)) if (name.startsWith('hubspot_')) delete schema.tables[name];
  if (version < '0013') {
   for (const name of ['share_review_releases','share_review_comments','share_review_receipts']) delete schema.tables[name];
@@ -73,7 +87,7 @@ export async function verifySchema(c, version=currentSchemaVersion){
   for(const index of expectedIndexes)if(!indexes.some(i=>i.INDEX_NAME===index.name&&Boolean(i.NON_UNIQUE)===!index.isUnique))throw Error('Missing index: '+index.name);
   if(indexes.length!==expectedIndexes.length+Number(Object.values(source.columns).some(c=>c.primaryKey)))throw Error('Unexpected indexes: '+source.name);
  }
- if (version >= '0014') await verifyHubSpotRelationships(c);
+ if (version >= '0014') await verifyHubSpotRelationships(c, version);
  if (version >= '0013') await verifyReviewDefinitions(c, snapshot.tables);
  const [checks]=await c.query("SELECT CONSTRAINT_NAME,ENFORCED FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA=DATABASE() AND CONSTRAINT_TYPE='CHECK'");
  for(const table of Object.values(snapshot.tables))for(const check of Object.values(table.checkConstraints))if(!checks.some(c=>c.CONSTRAINT_NAME===check.name&&c.ENFORCED==='YES'))throw Error('Missing enforced check: '+check.name);

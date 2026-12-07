@@ -48,6 +48,9 @@ test("local HTTP Ticket transport checks tenant, caps search, handles optional c
     else if(url.pathname.endsWith("/search"))res.end('{"results":[{"id":"123"}]}');
     else if(url.pathname.endsWith("/companies")){
       res.statusCode=primaryDenied?403:200;res.end(JSON.stringify({results:[{toObjectId:"999",associationTypes:[{category:"HUBSPOT_DEFINED",label:"Primary"}]}]}));
+    } else if(url.pathname.endsWith("/associations/0-970")){
+      // D-SYNC-1: a Ticket read also reads its HubSpot Project associations.
+      res.end('{"results":[]}');
     } else if(req.method==="PATCH"){
       res.statusCode=status;res.end(JSON.stringify({status:"error",errorType:"RATE_LIMIT",correlationId:"synthetic-attempt"}));
     } else {

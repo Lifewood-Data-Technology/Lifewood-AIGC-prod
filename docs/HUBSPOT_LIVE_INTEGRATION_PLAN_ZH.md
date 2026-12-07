@@ -6,11 +6,11 @@
 
 ## 1. 结论
 
-1. **鉴权：只读阶段（P1–P2）直接用现有的、已生效的只读 key，不新建应用。** 它是 `pat-na2` 开头的私有应用 access token，2026-12-06 00:05（UTC+8；UTC 为 12-05 16:05）已用它完成过只读冷同步，从不写入。到写回和 Webhook 阶段（P3–P4）再二选一：
+1. **鉴权：只读阶段（P1–P2）直接用现有的、已生效的只读 key，不新建应用。** 它是旧版私有应用 **App ID 65259733**（由 hbcore-two LW 账号创建）的 access token，以 `pat-na2` 开头，2026-12-06 00:05（UTC+8；UTC 为 12-05 16:05）已用它完成过只读冷同步，从不写入。到写回和 Webhook 阶段（P3–P4）再二选一：
    - **方案 a：** 在这个现有应用上加写权限，并配置 Webhook 订阅。前提是 HubSpot 仍允许修改现有应用的设置（官方未写明，待核实）。
    - **方案 b：** 新建一个项目制私有应用（private / static），只用于写回。
    - **对比：** a 改动最少；b 的权限可以细分到读和写，写入方身份也是独立的，便于在属性历史里核对 sourceId。另外，自 2026-10-26 起不能再新建旧版私有应用；现有的照常可用，但 2027 年 9 月前要迁移到项目制。所以选 a 的话，迁移仍要另外排期。
-   - **P1 已查（12-07）：** 旧版 token 信息接口返回 404，它不是旧版私有应用；权限清单需管理员截图确认后再定 a 或 b。
+   - **P1 复查（12-07）：** 第一次调用旧版 token 信息接口返回 404，原因是请求缺少 `Authorization: Bearer` 头；补上后返回 App ID 65259733，确认是**旧版私有应用**。权限共 8 项，全部只读：`oauth`、`crm.objects.deals.read`、`crm.schemas.deals.read`、`crm.objects.owners.read`、`crm.objects.tickets.read`、`crm.schemas.tickets.read`、`crm.objects.projects.read`、`crm.schemas.projects.read`。第一步写入采用方案 a：在这个应用上加开 `crm.objects.tickets.write`、`crm.objects.projects.write`、`crm.objects.companies.read`。
 2. **变更通知：轮询是唯一事实来源；Webhook 改用应用订阅（v3 签名），Workflow「发送 Webhook」只作备选。** 这一条推翻了 12-05 的方案（当时定的是 Workflow Webhook），理由见 §3。
 3. **测试环境：只读阶段直接连正式 Portal；写回只在正式 Portal 用一张专用测试单验证。** 沙盒复制后阶段 ID 会变，而代码写死了正式 Portal 的阶段 ID，所以沙盒验证不了写回。
 4. **顺序：** 管理员准备 → 本地只读核验 → 只读轮询（12-07 实际在新加坡生产机执行，见 P2 进展） → （可选）Webhook → 测试单写回 Completed → 小范围生产放行。Rework 和 On Hold 写回位、外建 Ticket、Note 都不在本轮范围。
@@ -29,20 +29,20 @@
 | `aigc_request_id` | 404，尚未创建。外建保持关闭，符合预期 |
 | 工单数 | 本管线 **94 条**：Completed 62、Draft 11、In Progress / Client Review / Rework 各 6、Not Started 2、Ready for Delivery 1；视频类 86。**与 Spec §1 完全一致**。12-06 00:06（UTC+8）记录的 57 条，原因是当时的脚本对全门户 751 条工单不加过滤、只翻了前 500 条，再在本地计数（Antigravity 记录第 2010 行原始输出：totalTickets 500、管线内 57、视频类 52），不是数据变化；12-07 两次实测均为 94 / 751。整个门户共 751 条工单（其他管线的工单事件也会推到应用 Webhook，需在本地过滤） |
 | 属性变更历史 | 能读取。样本工单的阶段变更来源是 CRM_UI |
-| **key 的类型和权限** | 旧版私有应用的 token 信息接口返回 404，**说明它不是旧版私有应用**，应是新开发者平台应用或 Service Key。新平台的查询接口需要该应用的 client_id 和 client_secret，所以**实际权限清单要请管理员确认**。目前已实测能读：工单、管线、属性、关联标签、工单与公司的关联 |
+| **key 的类型和权限** | **旧版私有应用 App ID 65259733**，由 hbcore-two LW 账号创建。`POST /oauth/v2/private-apps/get/access-token-info` 需同时带 `Authorization: Bearer` 头和请求体 `tokenKey`；首次调用缺少该头而返回 404，曾被误判为“不是旧版私有应用”，同日复查已更正。权限 8 项全部只读（见 §1 第 1 条）；没有公司读取，这解释了直接读公司对象返回 403 |
 
-**补充核验（同日，只读 1 个请求）：** `GET /account-info/v3/api-usage/daily/private-apps` 返回私有应用每日上限 **625,000**，这是 Professional 的标准额度（Enterprise 为 1,000,000）。门户界面也显示「Upgrade to Enterprise」，因此账户**大概率是 Professional，没有 standard sandbox**。这个 key 的调用计入私有应用用量，说明它是私有应用而不是 Service Key；结合旧版 token 信息接口返回 404，**很可能是新开发者平台的项目制私有应用**。另外，当日全账户私有应用已调用 1,575 次（本次核验约 20 次），说明门户里还有其他私有应用在持续调用，与 §6 第 6 项“未知写入方”有关，需要管理员一并查清。
+**补充核验（同日，只读 1 个请求）：** `GET /account-info/v3/api-usage/daily/private-apps` 返回私有应用每日上限 **625,000**，这是 Professional 的标准额度（Enterprise 为 1,000,000）。门户界面也显示「Upgrade to Enterprise」，因此账户**大概率是 Professional，没有 standard sandbox**。这个 key 的调用计入私有应用用量，说明它是私有应用而不是 Service Key；随后的 token 信息接口复查确认它是旧版私有应用 App ID 65259733。另外，当日全账户私有应用已调用 1,575 次（本次核验约 20 次），说明门户里还有其他私有应用在持续调用，与 §6 第 6 项“未知写入方”有关，需要管理员一并查清。
 
 **对方案的影响：**
 
 - 只读阶段的前提已全部满足，可以进入 P2（测试服只读轮询）。
-- 如果这个 key 属于新平台应用，那么方案 a（在同一应用上加写权限和 Webhook 订阅）在新平台上可行，也不存在 2027 年 9 月的旧应用迁移问题。如果它是 Service Key，因为 Service Key 不支持 Webhook，Webhook 和写回需要走方案 b。
+- 这个 key 属于旧版私有应用，方案 a 在同一应用上加写权限和 Webhook 订阅，不需要新建应用。旧版私有应用须在 2027 年 9 月前迁移到项目制，这项迁移另行排期（见 §8）。
 
 ## 2. 鉴权方式对比
 
 | 方式 | 现状 | 本项目取舍 |
 |---|---|---|
-| 现有私有应用 token（`pat-na2`，已生效、只读） | 12-06 00:05（UTC+8）已用于只读冷同步。能读工单、deals、owners、notes 和工单与公司的关联（12-05 上午曾返回 403，权限调整后 12-06 起为 200）；直接读公司对象和 automation 仍返回 403（12-07 复现） | **P1–P2 直接使用。** 写回或 Webhook 阶段如果走方案 a，需要管理员在这个应用上加权限 |
+| 现有旧版私有应用 token（App ID 65259733，`pat-na2`，已生效、只读） | 12-06 00:05（UTC+8）已用于只读冷同步。能读工单、deals、owners、notes 和工单与公司的关联（12-05 上午曾返回 403，权限调整后 12-06 起为 200）；直接读公司对象和 automation 仍返回 403（12-07 复现） | **P1–P2 直接使用。** 写回或 Webhook 阶段如果走方案 a，需要管理员在这个应用上加权限 |
 | 项目制私有应用（static token） | 新应用的唯一途径。用 HubSpot CLI 创建和上传（`hs project create` / `hs project upload`），在 Portal 里安装后，从应用设置取 token；可声明 Webhook 订阅 | 写回阶段的方案 b；也是 2027 年 9 月前迁移的目标形态 |
 | 旧版私有应用的新建 | 2026-10-26 起不能新建；现有的继续可用；2027 年 9 月前须迁移 | 只影响“新建”，不影响现有 key |
 | Service Keys（公开测试版） | 设置 → 集成 → Service Keys；不支持 Webhook；需要 Developer Tools 权限 | 不采用：之后要接 Webhook |
@@ -86,7 +86,7 @@
 
 ### P1 本地只读核验（零写入）
 
-**已于 2026-12-07 完成，结果见上方「P1 只读核验结果」。** 核对项：Portal 归属、token 类型、`account-info`、9 个阶段 ID、Primary 关联标签、属性历史，全部通过。唯一待办：key 的权限清单需管理员截图确认（新平台查询接口需要 client secret）。
+**已于 2026-12-07 完成，结果见上方「P1 只读核验结果」。** 核对项：Portal 归属、token 类型、`account-info`、9 个阶段 ID、Primary 关联标签、属性历史，全部通过。key 的类型与权限已于同日复查确认：旧版私有应用 App ID 65259733，8 项只读权限。
 
 ### P2 只读轮询（不需要公网入口）
 
@@ -142,7 +142,7 @@
 ## 6. 需要 HubSpot 管理员做的事（中文版）
 
 1. **确认订阅等级：** 我们根据 API 额度推断账户是 Professional、没有沙盒，请确认；同时告诉我们 Service Hub、Data Hub 各是什么版本（「Account & Billing → Products & Add-ons」）。我方的只读账号没有权限查看这一页、Integrations 设置和 Development，所以第 1、2 项需要管理员查。
-2. **确认现有只读 key 是什么：** 它是项目制应用（新开发者平台）还是 Service Key？告诉我们名称和 App ID，以及它当前被授予的权限清单（截图即可）。P1 已确认它不是旧版私有应用，而新平台的查询接口需要 client secret，所以我们这边查不到权限。只读阶段不需要新建应用，也不需要加权限。
+2. **现有只读 key（已查清，无需处理）：** 它是旧版私有应用 App ID 65259733，由 hbcore-two LW 账号创建，8 项权限全部只读。12-07 已用 token 信息接口确认。只读阶段不需要新建应用，也不需要加权限。
 3. **写回阶段才需要（现在先了解）：** 在现有应用上加写权限、配置 Webhook 订阅，并交付 client secret（方案 a）；或者安装我们提供的项目制私有应用（方案 b，创建和上传需要 Developer Tools 权限）。凭证一律通过密码管理器分享，不走聊天或邮件正文。
 4. **截一张新建工单表单的必填项。** 管线的 9 个阶段 ID 已由 P1 通过 API 核对一致，不需要再确认。
 5. **盘点会被测试触发的 Workflow：** 在 65 条 Workflow 里，找出由该管线工单阶段变化（尤其是进入 Completed）触发、会对外发邮件或问卷、或会改写阶段的条目。给测试单加排除条件，例如测试公司或测试标记属性。确认无法排除对外发送时，P4 暂停。
@@ -158,7 +158,7 @@
 We are preparing a staged, read-first integration between the Lifewood AIGC Workbench and HubSpot Portal 246959968 (Ticket pipeline 2539430644). Nothing will be written to HubSpot until a later, separately approved step on one dedicated test ticket. Could you please:
 
 1. Confirm the subscription tiers. From the API limits we infer Professional with no sandbox; please confirm, and tell us the Service Hub and Data Hub editions (Account & Billing → Products & Add-ons). Our view-only user cannot open that page, the Integrations settings or Development, so items 1 and 2 need an administrator.
-2. Tell us what the existing read-only access token we already use (pat-na2…) is — a project-based app on the new developer platform, or a Service Key — with its name, App ID and the list of scopes granted (a screenshot is fine). It is not a legacy private app (the legacy token-info endpoint returns 404), and the new introspection endpoint needs the app's client secret, so we cannot read the scopes ourselves. No new app or extra scope is needed for the read-only phases.
+2. No action needed on the existing read-only access token (pat-na2…): it belongs to legacy private app App ID 65259733, created by the hbcore-two LW user, with eight read-only scopes, as confirmed through the token-info endpoint on 2026-12-07. No new app or extra scope is needed for the read-only phases.
 3. Later, for the write-back phase only: either add `crm.objects.tickets.write` and a webhook subscription to that existing app and share its client secret, or install a project-based private app we will supply. Please share any credential through a password manager, not chat or email.
 4. Send a screenshot of the required fields on the Create ticket form. (The nine stage IDs of pipeline 2539430644 were already verified through the API.)
 5. List the workflows triggered by stage changes in this pipeline — especially entering Completed — that email customers, send surveys or change the stage again, and exclude our test ticket from them (for example by a test company or a test flag property).
@@ -176,7 +176,7 @@ Not needed yet: the unique property `aigc_request_id`, any workflow webhook, or 
 | 项目制应用 Webhook 实际使用的签名版本和密钥 | P3 用测试单实测，代码默认只接受 v3 |
 | `account-info` 接口在 static token 下需要什么权限 | P1 实测；不通时改用其他方式核对 Portal |
 | 新平台 Webhook 的重投与超时规则 | 官方新页面未写明；P3 实测，入口按 5 秒内返回设计 |
-| 现有 key 属于哪个应用、实际权限 | P1 已查：不是旧版私有应用；权限清单待管理员截图确认（新平台查询接口需要 client secret） |
+| 现有 key 属于哪个应用、实际权限 | 已查清（12-07 复查）：旧版私有应用 App ID 65259733，8 项只读权限；早先“不是旧版私有应用”的结论是请求缺少鉴权头造成的误判 |
 | 现有应用能否加写权限、能否配置 Webhook | 官方未写明；决定写回阶段选方案 a 还是 b |
 | **接口迁移（新增待办）** | v4 关联接口 2027-03-30 停止支持；v1–v3 接口与 Legacy 应用 2027 年 9 月不再支持。HubSpot 将在 2027 年 3 月发布按日期版本化接口（DBV）的逐接口替换文档。需要单独排期，把 `runtime/hubspot-transport.ts` 迁到日期版本接口，并在 2027-03-30 前完成关联接口的迁移 |
 | 阶段 ID 写死在代码中 | 正式 Portal 可用；如果之后要用沙盒验证写回，需要先把阶段 ID 改成可配置 |

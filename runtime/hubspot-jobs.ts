@@ -2,18 +2,29 @@ import { randomUUID } from "node:crypto";
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { hubspotSql as sql } from "../db/hubspot-sql.ts";
 import { readHubSpotDeliveryProof } from "../db/hubspot-delivery.ts";
-import { canCloseHubSpotStage, hashHubSpotProperties, hubspotLanguageForCode, hubspotPropertyNames, hubspotStageName } from "../lib/hubspot-contract.ts";
-import { advanceHubSpotHead,calendarDay,changedInputs,completionProperties,dateInstant,hsAudit,hsConnection,hsNow,hsRows,hsWrite,lockTicketAliases,one,operationAllowed,ownedConnection,persistTicketAliases,requestSnapshot,resumeQueuedJobsAfterReview,safeTicket,ticketIds,updateHubSpotLink,validHubSpotId,type HubSpotCompletion,type HubSpotConfig,type HubSpotDatabase,type HubSpotTicket } from "../db/hubspot-integration.ts";
+import type { HubSpotProject } from "../db/hubspot-project.ts";
+import { canCloseHubSpotStage, hashHubSpotProperties, hubspotLanguageForCode, hubspotProjectStageName, hubspotPropertyNames, hubspotStageName } from "../lib/hubspot-contract.ts";
+import { hubspotProjectSql as psql } from "../db/hubspot-project-sql.ts";
+import { pendingProjectTickets } from "../db/hubspot-project.ts";
+import { advanceHubSpotHead,companyForClient,isTaskOrigin,calendarDay,changedInputs,completionProperties,dateInstant,hsAudit,hsConnection,hsNow,hsRows,hsWrite,lockTicketAliases,one,operationAllowed,ownedConnection,persistTicketAliases,requestSnapshot,resumeQueuedJobsAfterReview,safeTicket,ticketIds,updateHubSpotLink,validHubSpotId,type HubSpotCompletion,type HubSpotConfig,type HubSpotDatabase,type HubSpotTicket } from "../db/hubspot-integration.ts";
 
 export interface HubSpotTransport {
   page(input:{windowStart:number;upper:number;after:string|null},signal:AbortSignal):Promise<{ids:string[];after:string|null}>;
   read(id:string,signal:AbortSignal):Promise<HubSpotTicket>;
   complete(id:string,properties:Record<string,string>,signal:AbortSignal):Promise<void>;
   prepareCreate?(signal:AbortSignal):Promise<void>;
-  create?(properties:Record<string,string>,signal:AbortSignal,primaryCompanyId:string):Promise<{id:string}>;
+  create?(properties:Record<string,string>,signal:AbortSignal,primaryCompanyId:string,projectId?:string):Promise<{id:string}>;
   findByRequestId?(requestId:string,signal:AbortSignal):Promise<HubSpotTicket[]>;
   note?(ticketId:string,receiptId:string,deepLink:string,signal:AbortSignal):Promise<{id:string}>;
   findNoteReceipt?(ticketId:string,receiptId:string,signal:AbortSignal):Promise<string[]>;
+  /** D-SYNC-1 §9.3: Project search window and single-Project read with Primary company and Ticket associations. */
+  projectPage?(input:{windowStart:number;upper:number;after:string|null},signal:AbortSignal):Promise<{ids:string[];after:string|null}>;
+  readProject?(id:string,signal:AbortSignal):Promise<HubSpotProject>;
+  /** D-SYNC-1 §9.11 Project writes: unique-key lookup, Deseret creation and completion. */
+  findProjectByAigcId?(aigcProjectId:string,signal:AbortSignal):Promise<HubSpotProject[]>;
+  prepareProjectCreate?(signal:AbortSignal):Promise<void>;
+  createProject?(properties:Record<string,string>,signal:AbortSignal,companyId:string,dealId:string):Promise<{id:string}>;
+  patchProject?(id:string,properties:Record<string,string>,signal:AbortSignal):Promise<void>;
 }
 export interface HubSpotWorkerOptions {db:HubSpotDatabase;config:HubSpotConfig;transport:HubSpotTransport}
 export class HubSpotRejectedWrite extends Error {
@@ -73,10 +84,53 @@ async function liveScope(c:PoolConnection,link:RowDataPacket) {
   }
   return true;
 }
+export { companyForClient };
+async function companyMatches(_c:PoolConnection,config:HubSpotConfig,link:RowDataPacket,companyId:string) {
+  return companyForClient(config,companyId,link.client_id);
+}
+/** The unique Ticket key of a language task. Kept apart from request IDs, which use the same property (review #15). */
+export const taskOriginKey=(languageProjectId:unknown)=>"task:"+String(languageProjectId);
+/** The HubSpot owner of a task Ticket: the project's PM, mapped exactly once. */
+function pmOwnerId(config:HubSpotConfig,email:unknown) {
+  const owners=Object.keys(config.ownerEmails).filter(id=>config.ownerEmails[id]===email);
+  return owners.length===1 && validHubSpotId(owners[0]) ? owners[0] : null;
+}
+const durations=new Set([5,10,15,30,45,60,90,120,180]);
+/** Properties of the Ticket AIGC creates for one language task (§9.5). */
+export async function taskTicket(c:PoolConnection,config:HubSpotConfig,link:RowDataPacket,live?:HubSpotProject):Promise<{blocked:string}|{properties:Record<string,string>;companyId:string;externalProjectId:string}> {
+  const [task]=await hsRows(c,psql.P29,link.language_project_id,link.project_id),[project]=await hsRows(c,sql.B07,link.project_id),[projectLink]=await hsRows(c,psql.P14,link.project_id);
+  // Round-2 review #11: a task delivered (or a project paused) after queueing gets no new Ticket.
+  if(!task || !project || ["已终止","已暂停","已交付","已归档"].includes(String(task.status)) || ["已暂停","已终止"].includes(String(project.status))) return {blocked:"CREATE_TASK_UNAVAILABLE"};
+  if(!projectLink?.external_project_id || projectLink.sync_state!=="synced") return {blocked:"CREATE_PROJECT_UNLINKED"};
+  const companyId=JSON.parse(projectLink.raw_snapshot_json).primaryCompanyId;
+  if(!validHubSpotId(companyId) || !companyForClient(config,companyId,project.client_id) || project.client_id!==link.client_id) return {blocked:"CREATE_COMPANY_UNKNOWN"};
+  // Round-2 review #2/#3: the gate and the company are checked against the Project read live just before sending.
+  const liveStage=live ? hubspotProjectStageName(live.properties.hs_pipeline_stage) : null;
+  if(live && (live.id!==String(projectLink.external_project_id) || live.archived || live.primaryCompanyId!==companyId ||
+    live.properties.hs_pipeline!==(config.projectPipelineId ?? "") || !(liveStage==="Planning" || liveStage==="Execution" || liveStage==="Review"))) return {blocked:"CREATE_PROJECT_CHANGED"};
+  if((await pendingProjectTickets(c,projectLink,live?.ticketIds)).length) return {blocked:"EXISTING_TICKETS_PENDING"};
+  const owner=pmOwnerId(config,project.project_owner_email);
+  if(!owner) return {blocked:"CREATE_OWNER_UNMAPPED"};
+  const language=hubspotLanguageForCode(String(task.language_code));
+  const seconds=task.duration_seconds==null ? null : Number(task.duration_seconds);
+  const properties:Record<string,string>={aigc_request_id:taskOriginKey(task.id),subject:[project.name,task.video_name,task.language||task.language_code].filter(Boolean).join(" · ").slice(0,255),
+    hubspot_owner_id:owner,service_type:"video_generation",hs_pipeline:config.pipelineId,hs_pipeline_stage:"4243065534",target_completion_date:String(task.due_date)+"T00:00:00.000Z"};
+  if(language) properties.aigc_language=language;
+  if(seconds!=null && Number.isFinite(seconds) && seconds>0) properties.aigc_video_duration=durations.has(seconds) ? seconds+"s" : "Custom";
+  return {properties,companyId,externalProjectId:String(projectLink.external_project_id)};
+}
 async function assertRemoteIdentity(c:PoolConnection,conn:RowDataPacket,link:RowDataPacket,ticket:HubSpotTicket,config:HubSpotConfig,creating=false) {
   if(ticket.portalId!==config.portalId || ticket.archived || ticket.properties.hs_pipeline!==config.pipelineId || ticket.properties.service_type!=="video_generation" ||
-    (!creating && ticket.id!==link.external_object_id) || !ticket.primaryCompanyId || !Object.hasOwn(config.companyClients,ticket.primaryCompanyId) || config.companyClients[ticket.primaryCompanyId]!==link.client_id) return false;
-  if(creating) {
+    (!creating && ticket.id!==link.external_object_id) || !ticket.primaryCompanyId || !(await companyMatches(c,config,link,ticket.primaryCompanyId))) return false;
+  // Round-2 review #5: a Ticket of a project bound to a HubSpot Project must still belong to that Project.
+  if(link.project_id) {
+    const [projectLink]=await hsRows(c,psql.P14,link.project_id);
+    if(projectLink?.external_project_id && !(Array.isArray(ticket.projectIds) && ticket.projectIds.includes(String(projectLink.external_project_id)))) return false;
+  }
+  if(creating && isTaskOrigin(link)) {
+    const [project]=await hsRows(c,sql.B07,link.project_id);
+    if(!project || ticket.properties.aigc_request_id!==taskOriginKey(link.language_project_id) || ticket.properties.hubspot_owner_id!==pmOwnerId(config,project.project_owner_email)) return false;
+  } else if(creating) {
     const [r]=await hsRows(c,sql.B01,link.request_id),owner=ticket.properties.hubspot_owner_id;
     if(!r || r.client_id!==link.client_id || !owner || !Object.hasOwn(config.ownerEmails,owner) || config.ownerEmails[owner]!==r.sales_email) return false;
     const [client]=await hsRows(c,sql.B06,link.client_id);
@@ -119,9 +173,14 @@ export async function dispatchHubSpotHead(options:HubSpotWorkerOptions,owner:str
   if(!claimed) return false;
   if(claimed.done) return true;
   const {job,link}=claimed,payload=JSON.parse(job.payload_json),op=job.operation as string;
-  let before:HubSpotTicket|undefined,created:HubSpotTicket|undefined,lookupMatch=false;
+  let before:HubSpotTicket|undefined,created:HubSpotTicket|undefined,lookupMatch=false,liveProject:HubSpotProject|undefined;
   let readError=false;
   try {
+    if(op==="create" && isTaskOrigin(link)) {
+      const [projectLink]=await db.transaction(c=>hsRows(c,"SELECT external_project_id FROM hubspot_project_links WHERE project_id=?",link.project_id));
+      if(!projectLink?.external_project_id || !transport.readProject) throw Error("HubSpot Project unavailable");
+      liveProject=await transport.readProject(String(projectLink.external_project_id),deadline());
+    }
     if(op==="create") {
       if(transport.findByRequestId) {
         await transport.prepareCreate?.(deadline());
@@ -150,7 +209,31 @@ export async function dispatchHubSpotHead(options:HubSpotWorkerOptions,owner:str
     if(readError) return stop(Number(j.attempts)>=8?"blocked":"retry","PREFLIGHT_READ_FAILED");
     let properties:Record<string,string>={};
     let primaryCompanyId:string|null=null;
-    if(op==="create") {
+    let projectExternalId:string|undefined;
+    if(op==="create" && isTaskOrigin(l) && lookupMatch && created) {
+      // Round-3 #9: the exact Ticket found by its unique task key is claimed before any gate counts it as pending.
+      if(!(await assertRemoteIdentity(c,conn,l,created,config,true))) return stop("blocked","CREATE_ID_CONFLICT");
+      await recordEcho(c,l,created);
+      return stop("superseded","ALREADY_CREATED");
+    }
+    if(op==="create" && isTaskOrigin(l)) {
+      if(!transport.create || !transport.findByRequestId) return stop("blocked","CREATE_UNAVAILABLE");
+      const spec=await taskTicket(c,config,l,liveProject);
+      if("blocked" in spec && ["EXISTING_TICKETS_PENDING","CREATE_TASK_UNAVAILABLE"].includes(spec.blocked) && !lookupMatch) {
+        // Never sent: withdraw the queued link so the task can take an existing Ticket by binding.
+        await stop("superseded",spec.blocked);
+        const [fresh]=await hsRows(c,sql.L02,l.id);
+        if(fresh && fresh.head_sequence_no==null && !fresh.external_object_id) {await hsWrite(c,sql.J07,fresh.id);one(await hsWrite(c,sql.L08,fresh.id,fresh.revision))}
+        return null;
+      }
+      if("blocked" in spec) return stop("blocked",spec.blocked);
+      if(lookupMatch && created) {
+        if(!(await assertRemoteIdentity(c,conn,l,created,config,true))) return stop("blocked","CREATE_ID_CONFLICT");
+        await recordEcho(c,l,created);
+        return stop("superseded","ALREADY_CREATED");
+      }
+      properties=spec.properties;primaryCompanyId=spec.companyId;projectExternalId=spec.externalProjectId;
+    } else if(op==="create") {
       const [r]=await hsRows(c,sql.B01,l.request_id);
       if(!r || r.status!=="submitted" || r.revision!==payload.requestRevision || r.client_id!==l.client_id || !transport.create || !transport.findByRequestId) return stop("blocked","CREATE_UNAVAILABLE");
       const [client]=await hsRows(c,sql.B06,l.client_id);
@@ -186,13 +269,13 @@ export async function dispatchHubSpotHead(options:HubSpotWorkerOptions,owner:str
       } else if(op!=="note" || !unchanged || !transport.note || !/^[a-f\d-]{36}$/i.test(payload.receiptId)) return stop("blocked","NOTE_UNAVAILABLE");
     }
     one(await hsWrite(c,sql.J08,now,l.external_object_id,j.sequence_no,token,now));
-    return {at:now,properties,primaryCompanyId};
+    return {at:now,properties,primaryCompanyId,projectExternalId};
   });
   if(!decision) return true;
   let observed:HubSpotTicket|undefined,resultId:string|null=null,applied=false,rejected:HubSpotRejectedWrite|undefined;
   try {
     if(op==="patch") await transport.complete(link.external_object_id,decision.properties,deadline());
-    else if(op==="create") resultId=(await transport.create!(decision.properties,deadline(),decision.primaryCompanyId!)).id;
+    else if(op==="create") resultId=(await transport.create!(decision.properties,deadline(),decision.primaryCompanyId!,decision.projectExternalId)).id;
     else resultId=(await transport.note!(link.external_object_id,payload.receiptId,new URL("/?project="+encodeURIComponent(link.project_id||"")+"&receipt="+payload.receiptId,config.workbenchOrigin).href,deadline())).id;
   } catch(e) {if(e instanceof HubSpotRejectedWrite) rejected=e}
   if(!rejected) try {

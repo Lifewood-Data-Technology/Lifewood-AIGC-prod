@@ -1,4 +1,4 @@
-import { hubspotPropertyNames } from "../lib/hubspot-contract";
+import { hubspotAssociationTypes, hubspotProjectPipelineId, hubspotProjectPropertyNames, hubspotPropertyNames } from "../lib/hubspot-contract";
 import type { HubSpotConfig, HubSpotTicket } from "../db/hubspot-integration";
 import { HubSpotRejectedWrite, type HubSpotTransport } from "./hubspot-sync";
 
@@ -9,16 +9,29 @@ function mappings(raw: string | undefined): Record<string,string> {
     throw Error("Invalid HubSpot ownership mapping");
   return data as Record<string,string>;
 }
+function optionalId(value:string|undefined,label:string) {
+  if(!value) return undefined;
+  if(!/^[1-9]\d{0,254}$/.test(value)) throw Error("Invalid HubSpot Deseret "+label+" ID");
+  return value;
+}
 export function readHubSpotConfig(values: Readonly<Record<string,string|undefined>> = process.env): HubSpotConfig | null {
   if (values.HUBSPOT_ENABLED !== "1") return null;
   const portalId = values.HUBSPOT_PORTAL_ID, pipelineId = values.HUBSPOT_PIPELINE_ID;
   if (!portalId || !pipelineId || !/^\d+$/.test(portalId) || !/^\d+$/.test(pipelineId)) throw Error("Invalid HubSpot connection identity");
   const timeZone = values.HUBSPOT_TIME_ZONE || "Asia/Singapore";
   new Intl.DateTimeFormat("en", {timeZone});
+  const intakeUnit = values.HUBSPOT_INTAKE_UNIT || "ticket";
+  if (intakeUnit !== "ticket" && intakeUnit !== "project") throw Error("Invalid HubSpot intake unit");
+  const projectPipelineId = values.HUBSPOT_PROJECT_PIPELINE_ID || hubspotProjectPipelineId;
+  if (!/^[\w-]{1,64}$/.test(projectPipelineId)) throw Error("Invalid HubSpot Project pipeline");
   return {portalId,pipelineId,timeZone,companyClients:mappings(values.HUBSPOT_COMPANY_CLIENTS),
     ownerEmails:mappings(values.HUBSPOT_OWNER_EMAILS),integrationSourceId:values.HUBSPOT_SOURCE_ID,
     createEnabled:values.HUBSPOT_CREATE_ENABLED === "1",uniqueRequestPropertyVerified:values.HUBSPOT_UNIQUE_REQUEST_ID_VERIFIED === "1",
-    noteEnabled:values.HUBSPOT_NOTE_ENABLED === "1",workbenchOrigin:values.LIFEWOOD_PUBLIC_ORIGIN};
+    noteEnabled:values.HUBSPOT_NOTE_ENABLED === "1",workbenchOrigin:values.LIFEWOOD_PUBLIC_ORIGIN,intakeUnit,projectPipelineId,
+    projectCompleteEnabled:values.HUBSPOT_PROJECT_COMPLETE_ENABLED === "1",deseretProjectEnabled:values.HUBSPOT_DESERET_PROJECT_ENABLED === "1",
+    uniqueProjectPropertyVerified:values.HUBSPOT_UNIQUE_PROJECT_ID_VERIFIED === "1",
+    deseretCompanyId:optionalId(values.HUBSPOT_DESERET_COMPANY_ID,"company"),deseretDealId:optionalId(values.HUBSPOT_DESERET_DEAL_ID,"deal"),
+    deseretClientId:values.LIFEWOOD_DESERET_INTEGRATION_CLIENT_ID || undefined};
 }
 
 type PropertyBag = Record<string,string|null>;
@@ -87,8 +100,59 @@ export function createHubSpotTransport(config:HubSpotConfig, token:string, send:
         if(after!==undefined) visited.add(String(after));
       } while(after!==undefined);
     }
-    return {id:raw.id,portalId:config.portalId,archived:raw.archived===true,properties:raw.properties,
+    // D-SYNC-1 review round 2 (#5): the Projects a Ticket belongs to, so a moved Ticket is never closed for the old one.
+    // Unknown (fixture or permission gap) stays undefined and fails closed wherever a Project is required.
+    let projectIds:string[]|undefined;
+    if(!raw.archived) {
+      try {projectIds=(await associated("tickets",raw.id,"0-970",signal)).map(row=>decimal(String(row.toObjectId)))}
+      catch(error) {if(![403,404].includes(Number((error as {status?:number}).status))) throw error}
+    }
+    return {id:raw.id,portalId:config.portalId,archived:raw.archived===true,properties:raw.properties,...(projectIds?{projectIds}:{}),
       propertiesWithHistory:raw.propertiesWithHistory ?? {},primaryCompanyId};
+  }
+  /** Every page of one v4 association list. Cursor loops and oversized lists stop the read. */
+  async function associated(fromType:string,id:string,toType:string,signal:AbortSignal) {
+    type Association = {toObjectId:string|number;associationTypes:{category:string;typeId:number;label:string|null}[]};
+    const rows:Association[]=[],visited=new Set<string>();
+    let after:string|number|undefined;
+    do {
+      let page:Page<Association>;
+      try {page=await request("/crm/v4/objects/"+fromType+"/"+decimal(id)+"/associations/"+toType+"?limit=100"+(after===undefined?"":"&after="+encodeURIComponent(after)),signal)}
+      // Only the object itself proves absence; a 404 on an association list is an unavailable read (status 502).
+      catch(error) {if((error as {status?:number}).status===404 && toType!=="0-970") throw Object.assign(Error("HubSpot association unavailable"),{status:502}); throw error}
+      rows.push(...page.results);
+      after=page.paging?.next?.after;
+      if(after!==undefined && visited.has(String(after))) throw Error("Repeated association cursor");
+      if(after!==undefined) visited.add(String(after));
+      if(rows.length>1000) throw Error("Too many HubSpot associations");
+    } while(after!==undefined);
+    return rows;
+  }
+  const projectRoot="/crm/v3/objects/0-970";
+  const projectFields=[...hubspotProjectPropertyNames,"hs_lastmodifieddate","aigc_project_id"];
+  async function readProject(id:string,signal:AbortSignal) {
+    await checkIdentity(signal);
+    const path=projectRoot+"/"+decimal(id)+"?"+new URLSearchParams({properties:projectFields.join(","),propertiesWithHistory:"hs_pipeline_stage,actual_completion_date"});
+    let raw:Result;
+    try {raw=await request<Result>(path,signal);}
+    catch (error) {if((error as {status?:number}).status!==404) throw error; raw=await request<Result>(path+"&archived=true",signal);}
+    let primaryCompanyId:string|null=null;
+    const ticketIds:string[]=[],dealIds:string[]=[];
+    if(!raw.archived) {
+      for(const row of await associated("0-970",raw.id,"companies",signal))
+        if(row.associationTypes.some(type=>type.category==="HUBSPOT_DEFINED" && type.typeId===hubspotAssociationTypes.projectPrimaryCompany)) {
+          if(primaryCompanyId && primaryCompanyId!==String(row.toObjectId)) throw Error("Ambiguous primary company");
+          primaryCompanyId=decimal(String(row.toObjectId));
+        }
+      for(const row of await associated("0-970",raw.id,"deals",signal))
+        if(row.associationTypes.some(type=>type.category==="HUBSPOT_DEFINED" && type.typeId===hubspotAssociationTypes.projectToDeal)) dealIds.push(decimal(String(row.toObjectId)));
+      for(const row of await associated("0-970",raw.id,"tickets",signal)) {
+        const ticketId=decimal(String(row.toObjectId));
+        if(!ticketIds.includes(ticketId)) ticketIds.push(ticketId);
+      }
+    }
+    return {id:decimal(raw.id),portalId:config.portalId,archived:raw.archived===true,properties:raw.properties,primaryCompanyId,ticketIds,dealIds,
+      propertiesWithHistory:raw.propertiesWithHistory ?? {}};
   }
   let primaryAssociationType:number|undefined;
   async function prepareCreate(signal:AbortSignal) {
@@ -103,6 +167,15 @@ export function createHubSpotTransport(config:HubSpotConfig, token:string, send:
   }
   return {
     read,
+    readProject,
+    async projectPage({windowStart,upper,after},signal){
+      await checkIdentity(signal);
+      const page=await request<Page<{id:string}>>(projectRoot+"/search",signal,"POST",{
+        filterGroups:[{filters:[{propertyName:"hs_pipeline",operator:"EQ",value:config.projectPipelineId},
+          {propertyName:"hs_lastmodifieddate",operator:"BETWEEN",value:String(windowStart),highValue:String(upper)}]}],
+        sorts:["hs_lastmodifieddate"],properties:["hs_pipeline_stage"],limit:50,...(after===null?{}:{after})});
+      return {ids:page.results.map(row=>decimal(row.id)),after:page.paging?.next?String(page.paging.next.after):null};
+    },
     prepareCreate,
     async page({windowStart,upper,after},signal){
       await checkIdentity(signal);
@@ -122,11 +195,38 @@ export function createHubSpotTransport(config:HubSpotConfig, token:string, send:
         {propertyName:"aigc_request_id",operator:"EQ",value:requestId}]}],limit:2});
       return Promise.all(page.results.map(row=>read(row.id,signal)));
     },
-    async create(properties,signal,primaryCompanyId) {
+    async create(properties,signal,primaryCompanyId,projectId) {
       await checkIdentity(signal);
       if(!primaryAssociationType || !config.createEnabled || !config.uniqueRequestPropertyVerified)throw Error("Ticket creation was not verified");
+      // D-SYNC-1 §9.5: a Ticket created for a language task also belongs to its HubSpot Project (type 1241).
+      const project=projectId?[{to:{id:decimal(projectId)},types:[{associationCategory:"HUBSPOT_DEFINED",associationTypeId:hubspotAssociationTypes.ticketToProject}]}]:[];
       return request<{id:string}>(root,signal,"POST",{properties,associations:[{to:{id:decimal(primaryCompanyId)},
-        types:[{associationCategory:"HUBSPOT_DEFINED",associationTypeId:primaryAssociationType}]}]},true);
+        types:[{associationCategory:"HUBSPOT_DEFINED",associationTypeId:primaryAssociationType}]},...project]},true);
+    },
+    async findProjectByAigcId(aigcProjectId,signal) {
+      await checkIdentity(signal);
+      if(!config.uniqueProjectPropertyVerified)throw Error("Unique Project identity unavailable");
+      const page=await request<Page<{id:string}>>(projectRoot+"/search",signal,"POST",{filterGroups:[{filters:[
+        {propertyName:"aigc_project_id",operator:"EQ",value:aigcProjectId}]}],limit:2});
+      return Promise.all(page.results.map(row=>readProject(decimal(row.id),signal)));
+    },
+    async prepareProjectCreate(signal) {
+      // Review round 2: verified before the dispatch marker, so a local refusal never looks like an unknown write.
+      await checkIdentity(signal);
+      if(!config.deseretProjectEnabled || !config.uniqueProjectPropertyVerified)throw Error("Project creation was not verified");
+      const definition=await request<{hasUniqueValue:boolean}>("/crm/v3/properties/0-970/aigc_project_id",signal);
+      if(definition.hasUniqueValue!==true)throw Error("Unique Project identity unavailable");
+    },
+    async createProject(properties,signal,companyId,dealId) {
+      await checkIdentity(signal);
+      if(!config.deseretProjectEnabled || !config.uniqueProjectPropertyVerified)throw Error("Project creation was not verified");
+      return request<{id:string}>(projectRoot,signal,"POST",{properties,associations:[
+        {to:{id:decimal(companyId)},types:[{associationCategory:"HUBSPOT_DEFINED",associationTypeId:hubspotAssociationTypes.projectPrimaryCompany}]},
+        {to:{id:decimal(dealId)},types:[{associationCategory:"HUBSPOT_DEFINED",associationTypeId:hubspotAssociationTypes.projectToDeal}]}]},true);
+    },
+    async patchProject(id,properties,signal) {
+      await checkIdentity(signal);
+      await request(projectRoot+"/"+decimal(id),signal,"PATCH",{properties},true);
     },
     async note(ticketId,receiptId,deepLink,signal) {
       await checkIdentity(signal);

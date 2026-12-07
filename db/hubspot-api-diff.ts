@@ -3,7 +3,7 @@ import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { env } from "../runtime/node-environment";
 import { getHubSpotConfig, readHubSpotTicket } from "../runtime/hubspot-sync";
 import { hashHubSpotProperties, hubspotPropertyNames } from "../lib/hubspot-contract";
-import { dateInstant, hsConnection, hsRows, requestSnapshot, resumeQueuedJobsAfterReview, reviseFromHubSpot, safeTicket, ticketIds, updateHubSpotLink, type HubSpotConfig, type HubSpotDatabase, type HubSpotTicket } from "./hubspot-integration";
+import { ticketInLinkScope, dateInstant, hsConnection, hsRows, requestSnapshot, resumeQueuedJobsAfterReview, reviseFromHubSpot, safeTicket, ticketIds, updateHubSpotLink, type HubSpotConfig, type HubSpotDatabase, type HubSpotTicket } from "./hubspot-integration";
 import { hubspotSql as sql } from "./hubspot-sql";
 import { audit, canResolveTicketDiff, connectionFor, conflict, invalidField, priorReceipt, recheck, recordReceipt, visibleLink, type Actor } from "./hubspot-api-access";
 
@@ -23,6 +23,8 @@ async function prepare(c:PoolConnection,actor:Actor,id:string,config:HubSpotConf
   const raw=JSON.parse(link.raw_snapshot_json);
   const base=data?.base ?? raw, remote=data?.remote ?? raw;
   const flags:string[]=JSON.parse(link.intake_flags_json);
+  // D-SYNC-1 round-3 #1: never show another company's content; ownership is corrected in HubSpot first.
+  if(flags.includes("ownership_changed") || !(await ticketInLinkScope(c,config,link,remote))) throw conflict();
   const businessConflict=canResolveTicketDiff(link.sync_state,data,flags);
   const view={base:snapshotProperties(base),local:localProperties(request),remote:snapshotProperties(remote),
     baseHash:await hashHubSpotProperties(base.properties || {}),remoteHash:await hashHubSpotProperties(remote.properties || {}),

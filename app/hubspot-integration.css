@@ -244,3 +244,12 @@ td .hs-link-actions .row-action, .hs-link-actions .row-action { min-height: 30px
 .app-shell .main-content .request-table td:first-child > :is(strong, small) { max-width: 225px; }
 .app-shell .request-table td .table-actions { flex-wrap: nowrap; align-items: center; gap: 6px; white-space: nowrap; }
 @media (max-width: 720px) { .app-shell .request-table td .table-actions { flex-wrap: wrap; white-space: normal; } .app-shell .request-table .table-actions > .hs-link-actions { flex-wrap: wrap; } }
+
+/* D-SYNC-1: HubSpot Project source, existing-ticket gate and bind candidates */
+.hs-project-source { display: grid; gap: .5rem; margin: .25rem 0 .75rem; }
+.hs-project-source > p { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin: 0; }
+.hs-project-source .hs-notice button { margin-top: .5rem; }
+.hs-candidates { display: grid; gap: .35rem; margin-top: .5rem; }
+.hs-candidates button.hs-pill { cursor: pointer; border: 1px solid var(--line, #d9ddd8); background: transparent; }
+.hs-candidates button.hs-pill[aria-pressed="true"] { border-color: currentColor; }
+.hs-warn-text { color: var(--warn, #744516); }

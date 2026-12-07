@@ -988,3 +988,41 @@ describe("Gate 4 UI review fixes", () => {
     assert.equal(eventLabel("hubspot.bind.confirm", "en"), "HubSpot link confirmed");
   });
 });
+
+// D-SYNC-1 (TECH_SPEC §9.3–9.4): a request sourced from a HubSpot Project.
+type ProjectLink = import("../lib/hubspot-contract.ts").HubSpotProjectLinkSummary;
+describe("HubSpot Project intake", () => {
+  it("the PM acceptance panel shows Project facts, blocks inactive Projects and sends no Ticket scope",()=>{
+    const projectLink=(patch:Partial<ProjectLink>={}):ProjectLink=>({id:"pl",externalProjectId:"5001",requestId:"req",projectId:null,clientId:"client",
+      name:"Dental",stage:"Planning",syncState:"synced",flags:[],externalDueDate:"2026-12-20T00:00:00Z",languages:"English",ticketCount:2,revision:1,ticketIds:["9001","9002"],pendingTicketIds:[],outbound:null,...patch});
+    const summary=(link:ProjectLink):import("../lib/hubspot-contract.ts").HubSpotPlatformSummary=>({mode:"readonly_poll",createEnabled:false,completedWriteback:false,links:[],projectLinks:[link],actions:["sync"]});
+    const request={id:"req",creation_mode:"hubspot_intake",status:"submitted"};
+    const ok=P.hubspotAcceptance(summary(projectLink()),request,[["en-US"]],[],"zh")!;
+    assert.equal(ok.project?.externalProjectId,"5001");assert.deepEqual(ok.blocked,[]);
+    assert.match(ok.notices[0],/已有 2 张工单/);
+    assert.deepEqual(P.hubspotAcceptancePayload(ok,{scope:"",taskId:""}),{});
+    for(const patch of [{stage:"On Hold"},{stage:"Review"},{syncState:"pending_review"}] as Partial<ProjectLink>[]) {
+      const state=P.hubspotAcceptance(summary(projectLink(patch)),request,[["en-US"]],[],"en")!;
+      assert.ok(state.blocked.length);assert.equal(P.hubspotAcceptancePayload(state,{scope:"",taskId:""}),null);
+    }
+    assert.ok(P.hubspotAcceptance(summary(projectLink()),request,[],[],"en")!.blocked.some(text=>/at least one video/.test(text)));
+  });
+  it("lists staged Projects separately and collapses Tickets waiting for their Project", async () => {
+    const summary = { mode: "readonly_poll", createEnabled: false, completedWriteback: false, actions: ["sync"],
+      projectLinks: [{ id: "pl", externalProjectId: "5001", requestId: null, projectId: null, clientId: null, name: "Synthetic project", stage: "Planning",
+        syncState: "staging", flags: ["missing_company"], externalDueDate: null, languages: null, ticketCount: 3, revision: 1, ticketIds: ["1","2","3"], pendingTicketIds: [], outbound: null }],
+      links: [{ id: "tl", ticketId: "9001", requestId: null, projectId: null, languageProjectId: null, bindingMode: "auto_intake", clientId: "c1", subject: "Synthetic ticket",
+        serviceType: "video_generation", sourceLanguage: "English", duration: null, style: null, plannedQuantity: 1, startDate: null, externalDueDate: null,
+        holdReason: null, reworkReason: null, reworkStatus: null, reworkNotes: null, acceptanceStatus: null, acceptanceDate: null, actualCompletionDate: null,
+        remoteModifiedMs: null, stage: "Not Started", syncState: "staging", flags: ["awaiting_project"], revision: 1,
+        description: { original: null, text: "", source: "structured_fallback" }, actions: [] }],
+    } as unknown as import("../lib/hubspot-contract.ts").HubSpotPlatformSummary;
+    await render(React.createElement(P.HubSpotIntakePanel, { summary, clients: [], locale: "zh", refresh: () => {}, showStaging: true }));
+    assert.match(text(), /资料待补齐的 HubSpot 项目/);
+    assert.match(text(), /Synthetic project/);
+    assert.match(text(), /缺少客户映射/);
+    const waiting = [...document.querySelectorAll("details.hs-staging summary")].find(node => /等待所属项目受理的工单/.test(node.textContent ?? ""));
+    assert.ok(waiting, "awaiting tickets are collapsed under their own heading");
+    assert.doesNotMatch(text(), /资料待补齐的 HubSpot 工单/);
+  });
+});

@@ -63,7 +63,7 @@ import { VideoPlanEditor, newVideoPlan, serializeVideoPlans, projectLanguageOpti
 import ProjectFormDialog from "./ProjectFormDialog";
 import type { HubSpotPlatformSummary } from "../lib/hubspot-contract";
 import { isDeseretIntakeRow, pmIntakeQueue, type DeseretIntakeRow } from "../lib/intake-queue";
-import { HubSpotAcceptanceScope, HubSpotBriefNotice, HubSpotIntakePanel, HubSpotLinkActions, HubSpotProjectLinks, HubSpotRequestComparison, HubSpotReviseDialog, hubspotIntakeHint, canReviseSubmitted, hubspotAcceptance, hubspotAcceptancePayload, hubspotActive, hubspotDeliveryConfirmNote, hubspotIntakeActive, hubspotLinkForRequest, localizeHubSpotDeliveryError, hubspotRequestsNavEnabled, hubspotSanitizeText, useHubSpotDelivery, type HubSpotAcceptanceValue } from "./HubSpotPanels";
+import { HubSpotAcceptanceScope, HubSpotBriefNotice, HubSpotIntakePanel, HubSpotLinkActions, HubSpotProjectLinks, HubSpotRequestComparison, HubSpotReviseDialog, hubspotIntakeHint, canReviseSubmitted, hubspotAcceptance, hubspotAcceptancePayload, hubspotActive, hubspotDeliveryConfirmNote, hubspotIntakeActive, hubspotLinkForRequest, hubspotProjectLinkForRequest, localizeHubSpotDeliveryError, hubspotRequestsNavEnabled, hubspotSanitizeText, useHubSpotDelivery, type HubSpotAcceptanceValue } from "./HubSpotPanels";
 import { type ProgressTask } from "./UploadProgressDialog";
 import { uploadErrorForStaff } from "../lib/production-workspace-errors";
 import UploadFeedback from "./UploadFeedback";
@@ -5652,6 +5652,7 @@ export function ProjectRequestsPage({
                 if (isDeseretIntakeRow(item)) return <DeseretIntakeTableRow key={item.id} item={item} platform={platform} locale={locale}
                   open={() => (onOpenPublisher ?? onOpen)(item.project_id)} languages={languageLabels(item.language_codes)} />;
                 const link = hubspotLinkForRequest(platform.hubspot, item.id);
+                const projectSource = link ? null : hubspotProjectLinkForRequest(platform.hubspot, item.id);
                 const hint = link && hubspotIntakeHint(link, item, locale);
                 const manualNote = decisionNote(item.decision_notes);
                 return (
@@ -5672,6 +5673,8 @@ export function ProjectRequestsPage({
                     <strong>{<BusinessText value={s(item.title)} />}</strong>
                     {link && <button type="button" className="hs-source request-source-tag" onClick={event => { event.stopPropagation(); setSelectedId(s(item.id)); }}>
                       HubSpot{link.ticketId ? ` #${link.ticketId}` : ""}</button>}
+                    {projectSource && <button type="button" className="hs-source request-source-tag" onClick={event => { event.stopPropagation(); setSelectedId(s(item.id)); }}>
+                      {locale === "zh" ? "HubSpot 项目" : "HubSpot project"}{projectSource.externalProjectId ? ` #${projectSource.externalProjectId}` : ""}</button>}
                     <small>
                       {n(item.revision) > 1 && <b>R{n(item.revision)} · </b>}{<BusinessText value={hubspotSanitizeText(item.requirements, locale)} />}
                     </small>
@@ -6590,7 +6593,7 @@ export function ProjectRequestsPage({
                   <p>{locale === "zh" ? "项目截止：" : "Project due: "}{formatDate(currentPlanning.projectDueDate, locale)} · {priorityLabel(currentPlanning.priority, locale)}</p>
                   {currentPlanning.notes && <p>{currentPlanning.notes}</p>}
                 </div>
-                <HubSpotAcceptanceScope state={hubspotAccept} value={hubspotScope} onChange={setHubspotScope} locale={locale} />
+                <HubSpotAcceptanceScope state={hubspotAccept} value={hubspotScope} onChange={setHubspotScope} locale={locale} acknowledge={{ refresh, localize: message => localizedError(message, locale) }} />
                 <p className="full-field request-decision-tip">
                   {locale === "zh"
                     ? "受理后立即创建项目，可从列表进入项目详情分配剪辑师与质检人员。"

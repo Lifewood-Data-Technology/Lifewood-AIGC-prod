@@ -1,15 +1,16 @@
 import { apiError, authenticatedEmail } from "../../_auth";
 import { consumeRateLimit, PublicError, readBoundedJson } from "../../../../lib/security-controls";
 import { bindTicket } from "../../../../db/hubspot-api-bind";
+import { acknowledgeProjectReview, releaseExistingTickets } from "../../../../db/hubspot-api-project";
 import { diffTicket, resolveTicket, uncertainJobs } from "../../../../db/hubspot-api-diff";
 import { actorFor, invalidField, localId, recheck, syncScope, visibleLink } from "../../../../db/hubspot-api-access";
 import { env } from "../../../../runtime/node-environment";
 import { adjudicateHubSpotNonApplication, readHubSpotApproverKeys } from "../../../../db/hubspot-policy";
 import { getHubSpotConfig, reconcileHubSpotLink, requestHubSpotSync } from "../../../../runtime/hubspot-sync";
 
-type Operation="sync"|"diff"|"resolve"|"lookup"|"confirm"|"uncertain"|"reconcile"|"adjudicate";
+type Operation="sync"|"diff"|"resolve"|"lookup"|"confirm"|"uncertain"|"reconcile"|"adjudicate"|"release"|"acknowledge";
 const validFields:Record<Operation,readonly string[]>={
-  sync:[],diff:[],uncertain:[],reconcile:[],adjudicate:["proposal","approvals"],
+  sync:[],diff:[],uncertain:[],reconcile:[],adjudicate:["proposal","approvals"],release:["revision"],acknowledge:["revision"],
   lookup:["projectId","languageProjectId","ticketId","tombstoneOverrideReason"],confirm:["projectId","languageProjectId","ticketId","confirmationTicket","tombstoneOverrideReason"],
   resolve:["decision","receiptId","baseHash","remoteHash","expectedRevision","expectedPlanVersion","linkRevision"],
 };
@@ -52,6 +53,8 @@ export async function hubspotEndpoint(request:Request,op:Operation,linkId?:strin
           await visibleLink(c,actor,link.id);
         });
         break;
+      case "release": result=await releaseExistingTickets(actor,localId(linkId),input);break;
+      case "acknowledge": result=await acknowledgeProjectReview(actor,localId(linkId),input);break;
       case "lookup":
       case "confirm": result=await bindTicket(actor,input,op==="confirm");break;
     }

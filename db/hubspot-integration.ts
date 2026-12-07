@@ -2,14 +2,22 @@ import { randomUUID } from "node:crypto";
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { hubspotSql as sql } from "./hubspot-sql.ts";
 import { canCloseHubSpotStage, describeHubSpotTicket, hashHubSpotProperties, hubspotPropertyNames, hubspotStageName, mapHubSpotLanguage } from "../lib/hubspot-contract.ts";
+import { hubspotProjectSql as psql } from "./hubspot-project-sql.ts";
 export interface HubSpotConfig {
   portalId:string;pipelineId:string;timeZone:string;
   companyClients:Readonly<Record<string,string>>;ownerEmails:Readonly<Record<string,string>>;
   integrationSourceId?:string;createEnabled?:boolean;uniqueRequestPropertyVerified?:boolean;noteEnabled?:boolean;workbenchOrigin?:string;
+  /** D-SYNC-1 §9.3: "project" makes HubSpot Projects the intake unit; Tickets then never create requests. */
+  intakeUnit?:"ticket"|"project";projectPipelineId?:string;
+  /** D-SYNC-1 §9.11: Project completion writeback and Deseret Project creation, each off unless explicitly enabled. */
+  projectCompleteEnabled?:boolean;deseretProjectEnabled?:boolean;uniqueProjectPropertyVerified?:boolean;
+  deseretCompanyId?:string;deseretDealId?:string;deseretClientId?:string;
 }
 export interface HubSpotHistoryEntry {value:string|null;timestamp:string;sourceType:string;sourceId:string}
 export interface HubSpotTicket {
   id:string;portalId:string;archived:boolean;properties:Record<string,string|null>;primaryCompanyId:string|null;
+  /** HubSpot Projects (0-970) this Ticket is associated with; undefined when not read. */
+  projectIds?:string[];
   propertiesWithHistory?:Record<string,HubSpotHistoryEntry[]>;
 }
 export interface HubSpotDatabase {transaction<T>(work:(c:PoolConnection)=>Promise<T>):Promise<T>}
@@ -92,7 +100,15 @@ export function requestSnapshot(row:RowDataPacket|undefined) {
 export function safeTicket(ticket:HubSpotTicket) {
   const keys=[...hubspotPropertyNames,"hs_lastmodifieddate","hs_merged_object_ids","createdate","aigc_request_id"];
   const properties=Object.fromEntries(keys.filter(k=>Object.hasOwn(ticket.properties,k)).map(k=>[k,ticket.properties[k]]));
-  return {id:ticket.id,portalId:ticket.portalId,archived:ticket.archived,primaryCompanyId:ticket.primaryCompanyId,properties};
+  return {id:ticket.id,portalId:ticket.portalId,archived:ticket.archived,primaryCompanyId:ticket.primaryCompanyId,...(ticket.projectIds?{projectIds:[...ticket.projectIds]}:{}),properties};
+}
+/** D-SYNC-1 round 4: a Ticket snapshot still belongs to this link's customer and, when its project is bound to a HubSpot
+ * Project, to that Project. Unknown association (not read) never counts as a match. */
+export async function ticketInLinkScope(c:PoolConnection,config:HubSpotConfig,link:RowDataPacket,ticket:{primaryCompanyId?:string|null;projectIds?:string[]}) {
+  if(!companyForClient(config,ticket.primaryCompanyId,link.client_id)) return false;
+  if(!link.project_id) return true;
+  const [projectLink]=await hsRows(c,psql.P14,link.project_id);
+  return !projectLink?.external_project_id || (Array.isArray(ticket.projectIds) && ticket.projectIds.includes(String(projectLink.external_project_id)));
 }
 const currentState=(state:string,head:unknown)=>(state==="synced" || state==="outbox_pending") ? (head==null ? "synced":"outbox_pending"):state;
 export async function updateHubSpotLink(c:PoolConnection,link:RowDataPacket,patch:Record<string,Bind>) {
@@ -145,15 +161,32 @@ export async function freezeHubSpotJobs(c:PoolConnection,link:RowDataPacket,stat
   await hsWrite(c,sql.J06,link.id); await hsWrite(c,sql.J09,link.id);
   await advanceHubSpotHead(c,link,state);
 }
+/** Business lifecycle (spec §4 recycle/delete): Project links keep their external ID as a re-import guard, never their local references.
+ * Called by applyHubSpotLifecycle after it has verified that the 0015 table exists. */
+export async function applyHubSpotProjectLifecycle(c:PoolConnection,scope:{clientId?:string,requestId?:string,projectId?:string},action:"pause"|"prepare_delete"|"delete",time=new Date().toISOString()) {
+  for(const ref of await hsRows(c,psql.P05,scope.clientId??null,scope.requestId??null,scope.projectId??null)) {
+    const [link]=await hsRows(c,psql.P06,ref.id);
+    if(!link) continue;
+    // Review #10: a dispatched Project write must be reconciled first; unsent work is frozen by the paused state.
+    if(action!=="pause" && link.op_dispatched_ms!=null && link.op_state!=="applied")
+      throw Object.assign(Error("Reconcile the dispatched HubSpot Project write before deletion"),{status:409});
+    if(action==="delete" && !link.external_project_id) one(await hsWrite(c,psql.P28,link.id,link.revision));
+    else if(action==="delete") one(await hsWrite(c,psql.P33,time,link.id,link.revision));
+    else if(link.sync_state!=="paused_recycled") one(await hsWrite(c,psql.P07,link.client_id,link.request_id,link.project_id,"paused_recycled",link.id,link.revision));
+  }
+}
 export async function applyHubSpotLifecycle(c:PoolConnection,scope:{clientId?:string,requestId?:string,projectId?:string,taskIds?:ReadonlySet<string>},action:"pause"|"prepare_delete"|"delete",time:string) {
   // Historical schemas also run this hook. Use the text protocol so the schema
   // probe does not allocate a prepared statement on every pooled connection.
-  const [tables] = await c.query<RowDataPacket[]>(`SELECT TABLE_TYPE AS kind FROM information_schema.TABLES
-    WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('hubspot_connections','hubspot_object_links')`);
+  const [tables] = await c.query<RowDataPacket[]>(`SELECT TABLE_NAME AS name,TABLE_TYPE AS kind FROM information_schema.TABLES
+    WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('hubspot_connections','hubspot_object_links','hubspot_project_links')`);
   if (tables.length === 0) return;
-  if (tables.length !== 2 || tables.some(table => table.kind !== "BASE TABLE"))
+  const base = (name:string) => tables.some(table => table.name === name && table.kind === "BASE TABLE");
+  if (!base("hubspot_connections") || !base("hubspot_object_links") || tables.some(table => table.kind !== "BASE TABLE"))
     throw new Error("Incomplete HubSpot 0014 schema for business lifecycle");
   await hsRows(c,sql.C01);
+  // 0015 (D-SYNC-1): Project links follow the same pause/delete scope; their Ticket links are handled below.
+  if (base("hubspot_project_links") && !scope.taskIds) await applyHubSpotProjectLifecycle(c,scope,action,time);
   for(const ref of await hsRows(c,sql.L07,scope.clientId??null,scope.requestId??null,scope.projectId??null)) {
     const [link]=await hsRows(c,sql.L02,ref.id);
     if(scope.taskIds && link.language_project_id && !scope.taskIds.has(link.language_project_id))continue;
@@ -226,7 +259,8 @@ export async function ingestHubSpotTicket(db:HubSpotDatabase,config:HubSpotConfi
     // attach that external identity after validating its unique request key.
     const originKey=p.aigc_request_id;
     if(config.uniqueRequestPropertyVerified && typeof originKey==="string" && originKey.length>0 && originKey.length<=255) {
-      const [ref]=await hsRows(c,sql.L07,null,originKey,null);
+      // D-SYNC-1 §9.11: a task-scoped AIGC Ticket carries the language task ID as its unique key.
+      const [ref]=originKey.startsWith("task:") ? await hsRows(c,psql.P15,originKey.slice(5)) : await hsRows(c,sql.L07,null,originKey,null);
       const [origin]=ref ? await hsRows(c,sql.L02,ref.id):[];
       if(origin?.binding_mode==="aigc_origin" && origin.connection_id===conn.id) {
         if(!origin.external_object_id && !links.length) return "ignored_scope";
@@ -260,8 +294,17 @@ export async function ingestHubSpotTicket(db:HubSpotDatabase,config:HubSpotConfi
     const oldRaw=link ? JSON.parse(link.raw_snapshot_json) as HubSpotTicket:undefined;
     const priorConflict=link?.conflict_snapshot_json ? JSON.parse(link.conflict_snapshot_json):null;
     const existingFlags:string[]=link ? JSON.parse(link.intake_flags_json):[];
-    const admissible=Boolean(f.due && f.language && f.owner && f.client && stage && !mismatch);
-    const ownershipChanged=Boolean(link?.client_id && f.client!==link.client_id || request && request.sales_email!==f.owner);
+    // D-SYNC-1 §9.11: in Project intake mode a Ticket bound to a project is owned by production (or created by AIGC
+    // for the PM). Sales ownership and intake fields belong to the HubSpot Project, not to this Ticket.
+    const projectScoped=config.intakeUnit==="project" && Boolean(link?.project_id);
+    if(projectScoped) f.flags=f.flags.filter(flag=>!["missing_owner","missing_company","missing_language","missing_due_date","missing_quantity","invalid_quantity","past_due_date"].includes(flag));
+    const admissible=projectScoped ? Boolean(stage && !mismatch) : Boolean(f.due && f.language && f.owner && f.client && stage && !mismatch);
+    // In Project scope a Ticket moved to another company is an ownership change too (round-2 review #1/#2).
+    let ownershipChanged=projectScoped ? !companyForClient(config,ticket.primaryCompanyId,link?.client_id) : Boolean(link?.client_id && f.client!==link.client_id || request && request.sales_email!==f.owner);
+    if(projectScoped && !ownershipChanged && Array.isArray(ticket.projectIds)) {
+      const [projectLink]=await hsRows(c,psql.P14,link!.project_id);
+      if(projectLink?.external_project_id && !ticket.projectIds.includes(String(projectLink.external_project_id))) ownershipChanged=true;
+    }
     const diff=changedInputs(oldRaw?.properties ? oldRaw:undefined,ticket);
     let requestId=link?.request_id??null,baseRev=link?.base_request_revision??null,basePlan=link?.base_plan_version??null;
     let state="synced",conflict=priorConflict;
@@ -269,6 +312,13 @@ export async function ingestHubSpotTicket(db:HubSpotDatabase,config:HubSpotConfi
     else if(!request && !link?.project_id && !admissible) state="staging";
     else if(!admissible || ownershipChanged || stage==="Rework" || !stage || existingFlags.includes("merged_collision")) state="pending_review";
     if(existingFlags.includes("merged_collision")) f.flags.push("merged_collision");
+    // D-SYNC-1 §9.3 item 7: in Project intake mode a Ticket never becomes a request. It waits, staged, for its
+    // HubSpot Project to be accepted and is then bound to a language task (S2) instead of duplicating the work.
+    if(config.intakeUnit==="project" && !mismatch && !request && !link?.project_id && !link?.request_id) {
+      state="staging";
+      // A Ticket already associated with an accepted HubSpot Project can be bound to one of its language tasks (S2).
+      f.flags.push((await hsRows(c,psql.P27,conn.id,ticket.id)).length ? "bind_candidate" : "awaiting_project");
+    }
     if((state==="synced" || state==="pending_review" && stage==="Rework" && admissible && !ownershipChanged) && !request && !link?.project_id) {
       if(stage==="Completed") {state="staging";f.flags.push("historical_completion")}
       else {
@@ -364,6 +414,28 @@ export async function enqueueHubSpotNote(c:PoolConnection,config:HubSpotConfig,l
   if(!link || link.connection_id!==conn.id) return null;
   return enqueue(c,conn,link,config,"note:"+receiptId,"note",{receiptId,before:JSON.parse(link.raw_snapshot_json)});
 }
+/** D-SYNC-1 §9.11 (S3): one AIGC-created Ticket per language task of a project bound to a HubSpot Project. */
+export async function enqueueHubSpotTaskOrigin(c:PoolConnection,config:HubSpotConfig,projectId:string,languageProjectId:string,clientId:string) {
+  const conn=await hsConnection(c,config);
+  if(conn.mode!=="controlled_bidirectional" || !config.createEnabled || !config.uniqueRequestPropertyVerified) return null;
+  const [ref]=await hsRows(c,psql.P15,languageProjectId);
+  let [existing]=ref ? await hsRows(c,sql.L02,ref.id):[];
+  if(!existing) {
+    const id=randomUUID();
+    one(await hsWrite(c,sql.L05,id,conn.id,null,clientId,null,projectId,languageProjectId,"aigc_origin","synced",null,"{}","[]",null,null,null,null));
+    [existing]=await hsRows(c,sql.L02,id);
+  }
+  if(existing.connection_id!==conn.id || existing.project_id!==projectId || existing.external_object_id) return null;
+  return enqueue(c,conn,existing,config,"create:task:"+languageProjectId,"create",{requestId:"task:"+languageProjectId,projectId,languageProjectId});
+}
+/** D-SYNC-1 §9.12 #2: a HubSpot company belongs to a local customer only through the configured mapping, or as the
+ * configured Deseret company for the Deseret customer. A Project snapshot alone never authorizes a company. */
+export function companyForClient(config:HubSpotConfig,companyId:string|null|undefined,clientId:unknown) {
+  if(!companyId) return false;
+  if(Object.hasOwn(config.companyClients,companyId)) return config.companyClients[companyId]===clientId;
+  return Boolean(config.deseretCompanyId && config.deseretClientId && companyId===config.deseretCompanyId && clientId===config.deseretClientId);
+}
+export const isTaskOrigin=(link:RowDataPacket|undefined)=>Boolean(link && link.binding_mode==="aigc_origin" && !link.request_id && link.language_project_id);
 export async function enqueueHubSpotOrigin(c:PoolConnection,config:HubSpotConfig,requestId:string) {
   const conn=await hsConnection(c,config);
   if(conn.mode!=="controlled_bidirectional" || !config.createEnabled || !config.uniqueRequestPropertyVerified) return null;

@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { env } from "../runtime/node-environment";
-import { getHubSpotConfig, readHubSpotTicket } from "../runtime/hubspot-sync";
+import { getHubSpotConfig, readHubSpotProjectMembers, readHubSpotTicket } from "../runtime/hubspot-sync";
 import { dateInstant, lockTicketAliases, one, persistTicketAliases, safeTicket, ticketIds, verifiedIntake, type HubSpotConfig, type HubSpotDatabase, type HubSpotTicket } from "./hubspot-integration";
 import { hubspotSql as sql } from "./hubspot-sql";
-import { hashHubSpotProperties, hubspotStageName } from "../lib/hubspot-contract";
+import { hubspotProjectSql as psql } from "./hubspot-project-sql";
+import { hashHubSpotProperties, hubspotStageName, mapHubSpotLanguage, sameHubSpotLanguage } from "../lib/hubspot-contract";
 import { issueBindingTicket, verifyBindingTicket, type BindScope, type BindingClaims } from "../lib/hubspot-bind-ticket";
 import { PublicError } from "../lib/security-controls";
 import { activeProject, audit, conflict, connectionFor, forbidden, hidden, invalidField, localId, priorReceipt, recheck, recordReceipt, type Actor } from "./hubspot-api-access";
@@ -12,6 +13,8 @@ import { activeProject, audit, conflict, connectionFor, forbidden, hidden, inval
 interface BindingService {
   db:HubSpotDatabase;
   read:(id:string)=>Promise<HubSpotTicket>;
+  /** D-SYNC-1 review #5: the live Ticket IDs of the HubSpot Project bound to a local project, or null when none is bound. */
+  projectMembers?:(projectId:string)=>Promise<string[]|null>;
   config:HubSpotConfig;
   key:string;
 }
@@ -27,12 +30,28 @@ function remoteInfo(ticket:HubSpotTicket,scope:BindScope,config:HubSpotConfig) {
   if(!Number.isSafeInteger(modifiedAt)) throw conflict();
   return {config,stage,modifiedAt,clientId:config.companyClients[ticket.primaryCompanyId],aliases:ticketIds(ticket)};
 }
-async function bindState(c:PoolConnection,actor:Actor,scope:BindScope,ticket:HubSpotTicket,config:HubSpotConfig,overrideReason?:string) {
+async function bindState(c:PoolConnection,actor:Actor,scope:BindScope,ticket:HubSpotTicket,config:HubSpotConfig,overrideReason?:string,liveMembers?:string[]|null) {
   const remote=remoteInfo(ticket,scope,config);
   const connection=await connectionFor(c,remote.config.portalId,remote.config.pipelineId);
   await recheck(c,actor);
   const {project,client,language}=await activeProject(c,actor,scope.projectId,scope.languageProjectId);
   if(remote.clientId!==client.id) throw hidden();
+  // D-SYNC-1 §9.11 (S2): a project bound to a HubSpot Project only accepts that Project's own Tickets, as last synced.
+  const [projectLink]=(await c.execute<RowDataPacket[]>(psql.P14,[project.id]))[0];
+  if(projectLink) {
+    // Live association (read before this transaction) wins over the last synced snapshot.
+    const members:unknown=liveMembers!==undefined ? liveMembers : JSON.parse(String(projectLink.raw_snapshot_json)).ticketIds;
+    if(!Array.isArray(members) || !remote.aliases.some(id=>members.includes(id)))
+      throw new PublicError("This Ticket does not belong to the linked HubSpot Project. Sync and check the Project in HubSpot.",409,"TICKET_NOT_IN_PROJECT");
+    // A language task only takes a Ticket of the same production language.
+    const source=ticket.properties.aigc_language ?? "",code=mapHubSpotLanguage(source).code;
+    if(scope.languageProjectId && source) {
+      // A set but unmapped language (for example Burmese) never matches a mapped task (round-2 review #5).
+      const [[task]]=await c.execute<RowDataPacket[]>("SELECT language_code FROM language_projects WHERE id=? AND project_id=?",[scope.languageProjectId,project.id]);
+      if(!task || !code || !sameHubSpotLanguage(task.language_code,code))
+        throw new PublicError("The Ticket language differs from the selected language task.",409,"TICKET_LANGUAGE_MISMATCH");
+    }
+  }
   const {links}=await lockTicketAliases(c,connection.id,remote.aliases);
   const [existing]=links;
   if(links.length>1 || existing && existing.external_object_id!==ticket.id) throw conflict();
@@ -83,7 +102,7 @@ async function verifiedPrior(c:PoolConnection,actor:Actor,scope:BindScope,proof:
   return prior;
 }
 export async function bindTicket(actor:Actor,input:Record<string,unknown>,confirm:boolean,service:BindingService={
-  db:env.DB,read:readHubSpotTicket,config:getHubSpotConfig(),key:process.env.HUBSPOT_BIND_HMAC_KEY || "",
+  db:env.DB,read:readHubSpotTicket,projectMembers:readHubSpotProjectMembers,config:getHubSpotConfig(),key:process.env.HUBSPOT_BIND_HMAC_KEY || "",
 }) {
   if(actor.role!=="project") throw forbidden();
   const scope=parseBindScope(input), key=service.key;
@@ -95,11 +114,12 @@ export async function bindTicket(actor:Actor,input:Record<string,unknown>,confir
   const replay=await service.db.transaction(c=>verifiedPrior(c,actor,scope,proof));
   if(replay) return replay.result;
   const ticket=await service.read(scope.ticketId);
+  const liveMembers=service.projectMembers ? await service.projectMembers(scope.projectId) : undefined;
   return service.db.transaction(async c=>{
     // A concurrent success can become visible while the read-only CRM GET is running.
     const prior=await verifiedPrior(c,actor,scope,proof);
     if(prior) return prior.result;
-    const {connection,existing,claims,remote,ids,overrideReview,previousAliases}=await bindState(c,actor,scope,ticket,service.config,overrideReason);
+    const {connection,existing,claims,remote,ids,overrideReview,previousAliases}=await bindState(c,actor,scope,ticket,service.config,overrideReason,liveMembers);
     const [[clock]]=await c.execute<RowDataPacket[]>(sql.K01);
     if(overrideReview && remote.stage!=="Completed") {
       const intake=await verifiedIntake(c,ticket,service.config,Number(clock.now_ms));
@@ -117,6 +137,11 @@ export async function bindTicket(actor:Actor,input:Record<string,unknown>,confir
     const id=randomUUID(), hash=Buffer.from(claims.remoteHash,"hex");
     const state=remote.stage==="Completed"?"history_only":remote.stage==="Rework" || remote.stage==="On Hold"?"pending_review":"synced";
     const flags=remote.stage==="On Hold"?["external_hold"]:remote.stage==="Rework"?["external_rework"]:[];
+    // Round-2 review #11: a task delivered before this link existed needs its Ticket closed by a person in HubSpot.
+    if(scope.languageProjectId && remote.stage!=="Completed") {
+      const [[task]]=await c.execute<RowDataPacket[]>("SELECT status FROM language_projects WHERE id=? AND project_id=?",[scope.languageProjectId,scope.projectId]);
+      if(task && ["已交付","已归档"].includes(String(task.status))) flags.push("delivered_before_link");
+    }
     if(existing) {
       // J12 excluded unresolved work. J07 doubles as a transactional assertion
       // that there are no terminal receipts: rollback restores any rows found.

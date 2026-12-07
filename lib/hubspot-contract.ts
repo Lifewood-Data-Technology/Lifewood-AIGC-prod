@@ -6,6 +6,27 @@ export const hubspotStageIds = {
 } as const;
 
 export type HubSpotStage = keyof typeof hubspotStageIds;
+
+/** D-SYNC-1 (spec §9.2): the AIGC Project pipeline, measured read-only on 2026-12-07. */
+export const hubspotProjectPipelineId = "139663aa-09ee-418e-b67d-c8cfcd3e5ce3";
+export const hubspotProjectStageIds = {
+  Planning: "acc364b5-d367-49f4-a957-cc4fbf7e8e4b", Execution: "c51bb66c-8141-44ef-82ec-703ae9c3a19f",
+  Review: "6480a063-31a5-4beb-bce8-12e2edb48f83", Completed: "d742ec1d-2e4d-4e7f-81e7-d33314c0074e",
+  "On Hold": "f70c1fd3-a302-4ee2-be4f-33dc703631e7", Cancelled: "7cb8b001-0085-44a7-9ff1-9540614e98f0",
+} as const;
+export type HubSpotProjectStage = keyof typeof hubspotProjectStageIds;
+export function hubspotProjectStageName(id: unknown): HubSpotProjectStage | null {
+  for (const [stage, value] of Object.entries(hubspotProjectStageIds)) if (value === id) return stage as HubSpotProjectStage;
+  return null;
+}
+/** Association type IDs (HUBSPOT_DEFINED) used by the Project intake and AIGC-created Tickets. */
+export const hubspotAssociationTypes = {ticketToProject: 1241, projectToTicket: 1240, projectToDeal: 1238, projectToCompany: 1236, projectPrimaryCompany: 1299} as const;
+export const hubspotProjectPropertyNames = [
+  "hs_name","hs_pipeline","hs_pipeline_stage","hs_target_due_date","hs_start_date","hs_description","hubspot_owner_id",
+  "language","business_line","aigc_service_type","actual_completion_date",
+] as const;
+/** Business lines whose Projects belong to AIGC intake (spec §9.3 item 4). */
+export const hubspotProjectBusinessLines: ReadonlySet<string> = new Set(["AIGC","AEO / GEO"]);
 export function hubspotStageName(id: unknown): HubSpotStage | null {
   for (const [stage, value] of Object.entries(hubspotStageIds)) if (value === id) return stage as HubSpotStage;
   return null;
@@ -109,7 +130,20 @@ export interface HubSpotLinkSummary {
   stage:HubSpotStage|null; syncState:HubSpotSyncState; flags:string[]; revision:number;
   description:ReturnType<typeof describeHubSpotTicket>; actions:HubSpotAction[];
 }
+/** D-SYNC-1 §9.3: a HubSpot Project as the intake unit. Raw snapshots never leave the server. */
+export interface HubSpotProjectLinkSummary {
+  readonly id:string;readonly externalProjectId:string|null;readonly requestId:string|null;readonly projectId:string|null;readonly clientId:string|null;
+  readonly name:string|null;readonly stage:HubSpotProjectStage|null;readonly syncState:HubSpotSyncState;readonly flags:string[];
+  readonly externalDueDate:string|null;readonly languages:string|null;readonly ticketCount:number;readonly revision:number;
+  /** Ticket IDs associated with the Project at its last sync (S2 bind candidates). */
+  readonly ticketIds:string[];
+  /** Existing Tickets neither linked nor released: while any remain, AIGC creates no Ticket for the project. */
+  readonly pendingTicketIds:string[];
+  /** Single-slot Project write (S4 completion, S5 Deseret creation); null when none was queued. */
+  readonly outbound:{op:"project_create"|"project_complete";state:string;resultCode:string|null}|null;
+}
 export interface HubSpotPlatformSummary {
+  readonly projectLinks?:HubSpotProjectLinkSummary[];
   readonly createEnabled:boolean;
   readonly serverBusinessDate?:string;
   mode:HubSpotMode; completedWriteback:boolean; links:HubSpotLinkSummary[]; actions:HubSpotAction[];

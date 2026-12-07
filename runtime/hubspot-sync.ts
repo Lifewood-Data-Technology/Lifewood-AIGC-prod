@@ -6,6 +6,8 @@ import { dispatchHubSpotHead,reconcileLink,retryAt,type HubSpotWorkerOptions } f
 export {HubSpotRejectedWrite,type HubSpotTransport,type HubSpotWorkerOptions} from "./hubspot-jobs.ts";
 export type {HubSpotConfig,HubSpotTicket} from "../db/hubspot-integration.ts";
 import type { HubSpotDatabase } from "../db/hubspot-integration.ts";
+import { advanceProjectCursor,ingestHubSpotProject,type HubSpotProject } from "../db/hubspot-project.ts";
+import { dispatchHubSpotProjectOps,enqueueHubSpotProjectWork } from "./hubspot-project-jobs.ts";
 type Cursor={watermark:number;windowStart:number;upper:number;after:string|null;boundAfter:string;phase:"search"|"bound"|"idle"};
 const leaseMs=60000;
 function isNotFoundError(error:unknown) {
@@ -43,6 +45,77 @@ export function parseHubSpotCursor(raw:string,now:number):Cursor {
   if(v.phase!==undefined && v.phase!=="idle") throw Error("Unknown HubSpot cursor phase");
   return {watermark,windowStart:Math.max(0,watermark-60000),upper:Math.max(watermark,now),after:null,boundAfter:"",phase:"search"};
 }
+/** D-SYNC-1 §9.3 item 2: the Project search window, with the same overlap, page-commit and saturation rules as Tickets. */
+export async function pollProjects(state:{opts:HubSpotWorkerOptions},owner:string,check:()=>void) {
+  const {db,config,transport}=state.opts;
+  if(!transport.projectPage || !transport.readProject) throw Error("HubSpot Project transport unavailable");
+  const loaded=await db.transaction(async c=>{
+    const {conn,now}=await ownedConnection(c,config,owner),raw=String(conn.project_cursor_json??"{}");
+    return {raw,cursor:parseHubSpotCursor(raw,now)};
+  });
+  let previous=loaded.raw,cursor:Cursor=loaded.cursor;
+  const save=async(next:Cursor)=>{
+    check();
+    const text=JSON.stringify(next);
+    await db.transaction(c=>advanceProjectCursor(c,config,owner,previous,text));
+    previous=text;cursor=next;
+  };
+  if(JSON.stringify(cursor)!==previous) await save(cursor);
+  const offsets=new Set<string>();
+  while(cursor.phase==="search") {
+    check();
+    const page=await transport.projectPage({windowStart:cursor.windowStart,upper:cursor.upper,after:cursor.after},AbortSignal.timeout(10000));
+    if(page.ids.length>100 || page.after!==null && (page.after===cursor.after || offsets.has(page.after) || page.after.length>255)) throw Error("HubSpot Project page boundary is ambiguous");
+    if(page.after!==null) offsets.add(page.after);
+    const times=new Set<number>();
+    let readable=0;
+    for(const id of page.ids) {
+      check();
+      if(!validHubSpotId(id)) throw Error("Invalid Project ID in poll");
+      let project:HubSpotProject;
+      try {project=await transport.readProject(id,AbortSignal.timeout(10000))}
+      catch(err) {if(isNotFoundError(err)) continue; throw err}
+      if(project.id!==id) throw Error("HubSpot read returned another Project");
+      check();
+      await ingestHubSpotProject(db,config,owner,project);
+      times.add(dateInstant(project.properties.hs_lastmodifieddate));readable++;
+    }
+    if(page.after!==null && readable>=50 && times.size===1) throw Error("HubSpot Project timestamp page requires ID slicing");
+    await save(page.after===null ? {...cursor,phase:"bound",after:null,boundAfter:""} : {...cursor,after:page.after});
+  }
+  // Review #6: known Projects are re-read by ID, so a Project moved out of the pipeline, archived or deleted is noticed.
+  while(cursor.phase==="bound") {
+    check();
+    const links=await db.transaction(async c=>{const {conn}=await ownedConnection(c,config,owner);
+      return hsRows(c,"SELECT id,external_project_id FROM hubspot_project_links WHERE connection_id=? AND id>? AND external_project_id IS NOT NULL AND (sync_state<>'paused_recycled' OR request_id IS NOT NULL OR project_id IS NOT NULL) ORDER BY id LIMIT 50",conn.id,cursor.boundAfter)});
+    for(const link of links) {
+      check();
+      try {
+        const project=await transport.readProject(String(link.external_project_id),AbortSignal.timeout(10000));
+        if(project.id!==String(link.external_project_id)) throw Error("HubSpot read returned another Project");
+        await ingestHubSpotProject(db,config,owner,project);
+      } catch(err) {
+        if(!isNotFoundError(err)) throw err;
+        await markMissingProject(db,config,owner,String(link.id));
+      }
+    }
+    await save(links.length===50 ? {...cursor,boundAfter:String(links.at(-1)!.id)} : {...cursor,watermark:cursor.upper,phase:"idle",after:null,boundAfter:""});
+  }
+}
+async function markMissingProject(db:HubSpotDatabase,config:HubSpotConfig,owner:string,linkId:string) {
+  await db.transaction(async c=>{
+    const {now}=await ownedConnection(c,config,owner);
+    const [link]=await hsRows(c,"SELECT * FROM hubspot_project_links WHERE id=? FOR UPDATE",linkId);
+    if(!link || link.sync_state==="paused_recycled") return;
+    const flags:string[]=JSON.parse(link.intake_flags_json);
+    if(flags.includes("remote_project_missing") && (link.sync_state==="pending_review" || link.sync_state==="staging")) return;
+    // Unaccepted staging stays staging (nothing local depends on it); anything with local work goes to review.
+    const state=link.request_id || link.project_id ? "pending_review" : "staging";
+    one(await hsWrite(c,"UPDATE hubspot_project_links SET intake_flags_json=?,sync_state=?,revision=revision+1 WHERE id=? AND revision=?",
+      JSON.stringify([...new Set([...flags,"remote_project_missing"])]),state,link.id,link.revision));
+    await hsAudit(c,"hubspot.project_missing",link.id,JSON.stringify({externalProjectId:link.external_project_id}),new Date(now).toISOString());
+  });
+}
 type State={opts:HubSpotWorkerOptions;stopping:boolean;timer?:ReturnType<typeof setTimeout>;launch?:Promise<string>;running?:Promise<void>;id?:string;failures:number};
 const symbol=Symbol.for("lifewood.hubspot.sync");
 const shared=globalThis as typeof globalThis & {[symbol]?:State};
@@ -59,6 +132,19 @@ export async function readHubSpotTicket(id:string):Promise<HubSpotTicket> {
   const ticket=await transport.read(id,AbortSignal.timeout(10000));
   if(ticket.portalId!==config.portalId || !ticketIds(ticket).includes(id)) throw Object.assign(Error("Ticket identity changed"),{status:409});
   return ticket;
+}
+/** D-SYNC-1 review #5: live Ticket IDs of the HubSpot Project bound to a local project (null when none is bound). */
+export async function readHubSpotProjectMembers(projectId:string):Promise<string[]|null> {
+  const {config,db,transport}=service().opts;
+  const external=await db.transaction(async c=>{
+    const [link]=await hsRows(c,"SELECT external_project_id FROM hubspot_project_links WHERE project_id=?",projectId);
+    return link?.external_project_id ? String(link.external_project_id) : null;
+  });
+  if(!external) return null;
+  if(!transport.readProject) throw Object.assign(Error("HubSpot Project transport unavailable"),{status:503});
+  const project=await transport.readProject(external,AbortSignal.timeout(10000));
+  if(project.portalId!==config.portalId || project.id!==external || project.archived) throw Object.assign(Error("HubSpot Project changed"),{status:409});
+  return project.ticketIds;
 }
 export function reconcileHubSpotLink(id:string,authorize:(c:PoolConnection,link:RowDataPacket)=>Promise<void>) {
   return reconcileLink(service().opts,id,authorize);
@@ -106,6 +192,7 @@ async function pollRun(state:State,owner:string) {
         await hsWrite(c,sql.E04,result,retryAt(now,Number(e.attempts)+1),e.id);
       });
     }
+    if(config.intakeUnit==="project") await pollProjects(state,owner,check);
     let cursor=initial.cursor,previous=initial.raw;
     if(JSON.stringify(cursor)!==previous) {await cas(previous,cursor);previous=JSON.stringify(cursor)}
     const offsets=new Set<string>();
@@ -142,7 +229,10 @@ async function pollRun(state:State,owner:string) {
       }
       await cas(previous,next);cursor=next;previous=JSON.stringify(next);
     }
+    // D-SYNC-1 §9.11: Project-mode outbound work is queued inside the same lease, after inbound state is current.
+    if(config.intakeUnit==="project") {check();await enqueueHubSpotProjectWork(state.opts,owner)}
     for(let i=0;i<50;i++) {check();if(!await dispatchHubSpotHead(state.opts,owner)) break}
+    if(config.intakeUnit==="project") {check();await dispatchHubSpotProjectOps(state.opts,owner)}
   } finally {
     running=false;clearInterval(renewal);
     await db.transaction(async c=>{const conn=await hsConnection(c,config);await hsWrite(c,sql.C07,conn.id,owner)});

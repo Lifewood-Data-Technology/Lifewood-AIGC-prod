@@ -1,6 +1,7 @@
 import {createPublicKey,verify} from "node:crypto";
 import type {PoolConnection,RowDataPacket} from "mysql2/promise";
 import {PublicError} from "../lib/security-controls.ts";
+import {hubspotProjectSql as psql} from "./hubspot-project-sql.ts";
 import {hubspotSql as sql} from "./hubspot-sql.ts";
 import {advanceHubSpotHead,hsConnection,hsNow,hsRows,hsWrite,one,type HubSpotConfig,type HubSpotDatabase} from "./hubspot-integration.ts";
 
@@ -69,6 +70,8 @@ export async function changeHubSpotPolicy(db:HubSpotDatabase,config:HubSpotConfi
     const nextRevoked=completionRevoked ? p.revision+1 : Number(conn.completion_revoked_revision||0);
     one(await hsWrite(c,sql.C03,p.mode,p.mask,nextRevoked,conn.id,p.revision));
     const stopAll=p.previousMode==="controlled_bidirectional" && p.mode!=="controlled_bidirectional";
+    // D-SYNC-1: unsent Project writes are frozen as well; re-enabling writes re-queues them only after a fresh check.
+    if(stopAll) await hsWrite(c,psql.P39,conn.id);
     if(stopAll) {
       let after="";
       while(true) {

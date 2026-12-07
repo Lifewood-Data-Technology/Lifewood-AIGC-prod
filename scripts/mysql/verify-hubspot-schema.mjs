@@ -94,7 +94,7 @@ export async function verifyHubSpotDefinitions(c, table) {
 }
 
 // Keep offending business IDs in administrator diagnostics; read neither external content nor payloads.
-export async function verifyHubSpotRelationships(c) {
+export async function verifyHubSpotRelationships(c, version = '0015') {
   const checks = [
     ['link references', `SELECT l.id FROM hubspot_object_links l LEFT JOIN hubspot_connections c ON c.id=l.connection_id
       LEFT JOIN clients k ON k.id=l.client_id LEFT JOIN project_requests r ON r.id=l.request_id LEFT JOIN projects p ON p.id=l.project_id
@@ -117,6 +117,14 @@ export async function verifyHubSpotRelationships(c) {
     ['unresolved head', `SELECT l.id FROM hubspot_object_links l WHERE NOT(l.head_sequence_no <=>
       (SELECT MIN(j.sequence_no) FROM hubspot_sync_jobs j WHERE j.link_id=l.id AND j.state NOT IN ('applied','superseded','blocked','not_applied')))`],
   ];
+  if (version >= '0015') checks.push(
+    ['project link references', `SELECT l.id FROM hubspot_project_links l LEFT JOIN hubspot_connections c ON c.id=l.connection_id
+      LEFT JOIN clients k ON k.id=l.client_id LEFT JOIN project_requests r ON r.id=l.request_id LEFT JOIN projects p ON p.id=l.project_id
+      WHERE c.id IS NULL OR (l.client_id IS NOT NULL AND k.id IS NULL) OR (l.request_id IS NOT NULL AND r.id IS NULL)
+      OR (l.project_id IS NOT NULL AND p.id IS NULL)
+      OR (l.client_id IS NOT NULL AND (r.client_id<>l.client_id OR p.client_id<>l.client_id))
+      OR (l.project_id IS NOT NULL AND NULLIF(r.project_id,'') IS NOT NULL AND r.project_id<>l.project_id)
+      OR (l.project_id IS NOT NULL AND l.request_id IS NOT NULL AND NULLIF(r.project_id,'') IS NULL)`]);
   for (const [name,sql] of checks) {
     const [rows] = await c.query(sql+' LIMIT 10');
     if (rows.length) throw Error('HubSpot invariant '+name+': '+rows.map(row=>row.id).join(', '));

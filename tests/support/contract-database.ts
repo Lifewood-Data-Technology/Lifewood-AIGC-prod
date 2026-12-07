@@ -15,7 +15,8 @@ export function contractDatabase() {
     const columns = Object.values(table.columns).map(column => `"${column.name}" ${column.type === "integer" ? "INTEGER" : column.type === "real" ? "REAL" : "TEXT"}` +
       `${column.primaryKey ? " PRIMARY KEY" : ""}${column.notNull ? " NOT NULL" : ""}${"default" in column ? ` DEFAULT (${String(column.default)})` : ""}`);
     for (const [name,expression] of Object.entries(table.mysqlGenerated ?? {})) {
-      const normalized=expression.replace(/UNHEX\(SHA2\(CAST\((JSON_ARRAY\([\w,]+\)) AS CHAR CHARACTER SET utf8mb4\),256\)\)/gi,"hubspot_hash($1)").replace(/\bIF\(/gi,"iif(");
+      // JSON_ARRAY may hold one level of nested calls (0016: IF(request_id IS NULL,language_project_id,NULL)).
+      const normalized=expression.replace(/UNHEX\(SHA2\(CAST\((JSON_ARRAY\((?:[^()]|\([^()]*\))+\)) AS CHAR CHARACTER SET utf8mb4\),256\)\)/gi,"hubspot_hash($1)").replace(/\bIF\(/gi,"iif(");
       columns.push(`"${name}" BLOB GENERATED ALWAYS AS (${normalized}) STORED`);
     }
     const checks = Object.values(table.checkConstraints).map(check => `CONSTRAINT "${check.name}" CHECK (${check.value.replace(/\bCHAR_LENGTH\(/gi,"length(")})`);

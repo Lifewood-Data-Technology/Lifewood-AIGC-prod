@@ -8369,11 +8369,9 @@ export async function runWorkflowAction(
       throw new PublicError(
         "This request was updated by another user. Refresh and review the latest version before continuing.",
       );
-    const codes = (
+    let codes = (
       JSON.parse(String(request.language_codes || "[]")) as string[]
     ).filter((code) => supportedLanguages.some((item) => item.code === code));
-    if (!codes.length)
-      throw new PublicError("The request has no supported language.");
     const acceptedDueDate = payload.projectDueDate?.trim() || String(request.due_date);
     if (request.creation_mode === "hubspot_intake") {
       let confirmed:unknown;
@@ -8381,7 +8379,11 @@ export async function runWorkflowAction(
       if (!Array.isArray(confirmed) || !confirmed.length || !confirmed.every(v=>v && Array.isArray(v.languages) && v.languages.length>0 &&
         v.languages.every((code:unknown)=>supportedLanguages.some(l=>l.code===code))))
         throw new PublicError("Confirm the number of videos and their production languages.",422);
+      // D-SYNC-1 §9.3 item 3: a HubSpot Project may arrive without a language; the PM confirms languages per video.
+      if (!codes.length) codes = [...new Set((confirmed as {languages:string[]}[]).flatMap(video => video.languages))];
     }
+    if (!codes.length)
+      throw new PublicError("The request has no supported language.");
     if (!validCalendarDate(acceptedDueDate)) throw new PublicError("Choose a valid calendar date for the project.");
     if (acceptedDueDate < now.slice(0, 10))
       throw new PublicError("The project due date cannot be in the past.");
