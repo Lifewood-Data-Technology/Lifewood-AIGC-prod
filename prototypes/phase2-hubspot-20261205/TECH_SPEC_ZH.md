@@ -46,7 +46,7 @@ Gate 2 评审稿 · 2026-12-05　基线 `feat/hubspot-integration @ cdb41b02bab3
 
 **同步摘要。** 固定版本、白名单键序、UTF-8 JSON、显式存在位；枚举保持大小写，多选去重按选项顺序归一，日期/数量规范化可比投影。原始值另存。SHA-256 仅计算规范原始业务属性，排除本地文案、抓取时间、版本计数；修改时间独立作并发证据。写后 GET 带 propertiesWithHistory；按 §3.3 核清写入次序后才以同一完整投影登记 last_outbound_hash；比较期望变更与未写字段，第三方附带差异进入 pending_review。回声匹配才标 ignored_echo。
 
-### 2.1　语言对照（25 个源值、20 个本地代码）
+### 2.1　语言对照（25 个源值；16 个映射到本地代码，9 个为 unmapped_language）
 
 | HubSpot 内部值 | 默认制作代码 | 受理规则 |
 |---|---|---|
@@ -71,12 +71,12 @@ Gate 2 评审稿 · 2026-12-05　基线 `feat/hubspot-integration @ cdb41b02bab3
 | Dutch | — | unmapped_language，锁定远端原值，PM 核定实际制作语种 |
 | Polish | — | unmapped_language，锁定远端原值，PM 核定实际制作语种 |
 | Russian | — | unmapped_language，锁定远端原值，PM 核定实际制作语种 |
-| Arabic | ar | 地区未指定，PM 核实 |
+| Arabic | ar-SA | 默认地区，PM 核实（历史任务的无地区代码 ar 仍视为同一语种） |
 | Hindi | hi-IN | 直接映射 |
 | Turkish | — | unmapped_language，锁定远端原值，PM 核定实际制作语种 |
 | Other | — | unmapped_language，锁定远端原值，PM 核定实际制作语种 |
 
-English、Spanish、Arabic、Portuguese 四项均挂 `default_region_assumed`，Arabic 保留无地区代码 ar；本地明确核定后保留决策。外部属性始终使用原始无地区枚举。反向 en-US / en-GB → English；es-ES / es-419 → Spanish；ar-SA / ar → Arabic。保留本地已核准的地区，重拉不能重置。zh-TW 仅指繁体书写，不能据此猜出口语，须显式选口语或省略该属性。其他 13 个映射代码按表反查。用户补发口径优先于早期 English → en-GB。Indonesian 与 Vietnamese 均可映射；Filipino / Tagalog 是一个选项。hs_ticket_language_ai_tag 不参与制作语种映射。
+English、Spanish、Arabic、Portuguese 四项均挂 `default_region_assumed`。2026-12-07 勘误：Arabic 已改为默认 ar-SA，`sameHubSpotLanguage` 把历史任务的 ar 视为匹配，前端可选语种为 18 个本地代码，ar 仅作历史只读标签；本地明确核定后保留决策。外部属性始终使用原始无地区枚举。反向 en-US / en-GB → English；es-ES / es-419 → Spanish；ar-SA / ar → Arabic。保留本地已核准的地区，重拉不能重置。zh-TW 仅指繁体书写，不能据此猜出口语，须显式选口语或省略该属性。其他 13 个映射代码按表反查。用户补发口径优先于早期 English → en-GB。Indonesian 与 Vietnamese 均可映射；Filipino / Tagalog 是一个选项。hs_ticket_language_ai_tag 不参与制作语种映射。
 
 ### 2.2　受控枚举及阶段
 

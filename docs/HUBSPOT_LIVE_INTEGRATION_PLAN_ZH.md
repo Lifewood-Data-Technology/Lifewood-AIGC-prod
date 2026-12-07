@@ -6,14 +6,14 @@
 
 ## 1. 结论
 
-1. **鉴权：只读阶段（P1–P2）直接用现有的、已生效的只读 key，不新建应用。** 它是 `pat-na2` 开头的私有应用 access token，12-05 已用它完成过只读冷同步，从不写入。到写回和 Webhook 阶段（P3–P4）再二选一：
+1. **鉴权：只读阶段（P1–P2）直接用现有的、已生效的只读 key，不新建应用。** 它是 `pat-na2` 开头的私有应用 access token，2026-12-06 00:05（UTC+8；UTC 为 12-05 16:05）已用它完成过只读冷同步，从不写入。到写回和 Webhook 阶段（P3–P4）再二选一：
    - **方案 a：** 在这个现有应用上加写权限，并配置 Webhook 订阅。前提是 HubSpot 仍允许修改现有应用的设置（官方未写明，待核实）。
    - **方案 b：** 新建一个项目制私有应用（private / static），只用于写回。
    - **对比：** a 改动最少；b 的权限可以细分到读和写，写入方身份也是独立的，便于在属性历史里核对 sourceId。另外，自 2026-10-26 起不能再新建旧版私有应用；现有的照常可用，但 2027 年 9 月前要迁移到项目制。所以选 a 的话，迁移仍要另外排期。
-   - **先做：** 进入 P1 时，用 token 信息接口确认它属于哪个应用、实际有哪些权限，再决定选 a 还是 b。
+   - **P1 已查（12-07）：** 旧版 token 信息接口返回 404，它不是旧版私有应用；权限清单需管理员截图确认后再定 a 或 b。
 2. **变更通知：轮询是唯一事实来源；Webhook 改用应用订阅（v3 签名），Workflow「发送 Webhook」只作备选。** 这一条推翻了 12-05 的方案（当时定的是 Workflow Webhook），理由见 §3。
 3. **测试环境：只读阶段直接连正式 Portal；写回只在正式 Portal 用一张专用测试单验证。** 沙盒复制后阶段 ID 会变，而代码写死了正式 Portal 的阶段 ID，所以沙盒验证不了写回。
-4. **顺序：** 管理员准备 → 本地只读核验 → 测试服只读轮询 → （可选）Webhook → 测试单写回 Completed → 小范围生产放行。Rework 和 On Hold 写回位、外建 Ticket、Note 都不在本轮范围。
+4. **顺序：** 管理员准备 → 本地只读核验 → 只读轮询（12-07 实际在新加坡生产机执行，见 P2 进展） → （可选）Webhook → 测试单写回 Completed → 小范围生产放行。Rework 和 On Hold 写回位、外建 Ticket、Note 都不在本轮范围。
 
 ## P1 只读核验结果（2026-12-07，经用户授权）
 
@@ -27,7 +27,7 @@
 | 主公司关联标签 | Primary（HUBSPOT_DEFINED，typeId 26）✔；样本工单有 1 个 Primary 公司 |
 | 集成用到的工单属性 | 11 个全部存在 ✔。`acceptance_status` 含 Accepted / Partially Accepted；`aigc_language` 有 25 个选项，与 Spec 一致 |
 | `aigc_request_id` | 404，尚未创建。外建保持关闭，符合预期 |
-| 工单数 | 本管线 **94 条**：Completed 62、Draft 11、In Progress / Client Review / Rework 各 6、Not Started 2、Ready for Delivery 1；视频类 86。**与 Spec §1 完全一致**。12-05 记录的 57 条没有复现，应是当时的查询条件不同。整个门户共 751 条工单（其他管线的工单事件也会推到应用 Webhook，需在本地过滤） |
+| 工单数 | 本管线 **94 条**：Completed 62、Draft 11、In Progress / Client Review / Rework 各 6、Not Started 2、Ready for Delivery 1；视频类 86。**与 Spec §1 完全一致**。12-06 00:06（UTC+8）记录的 57 条，原因是当时的脚本对全门户 751 条工单不加过滤、只翻了前 500 条，再在本地计数（Antigravity 记录第 2010 行原始输出：totalTickets 500、管线内 57、视频类 52），不是数据变化；12-07 两次实测均为 94 / 751。整个门户共 751 条工单（其他管线的工单事件也会推到应用 Webhook，需在本地过滤） |
 | 属性变更历史 | 能读取。样本工单的阶段变更来源是 CRM_UI |
 | **key 的类型和权限** | 旧版私有应用的 token 信息接口返回 404，**说明它不是旧版私有应用**，应是新开发者平台应用或 Service Key。新平台的查询接口需要该应用的 client_id 和 client_secret，所以**实际权限清单要请管理员确认**。目前已实测能读：工单、管线、属性、关联标签、工单与公司的关联 |
 
@@ -42,7 +42,7 @@
 
 | 方式 | 现状 | 本项目取舍 |
 |---|---|---|
-| 现有私有应用 token（`pat-na2`，已生效、只读） | 12-05 已用于只读冷同步。按 Antigravity 记录：能读工单、deals、owners、notes 和工单与公司的关联；直接读公司对象和 automation 返回 403 | **P1–P2 直接使用。** 写回或 Webhook 阶段如果走方案 a，需要管理员在这个应用上加权限 |
+| 现有私有应用 token（`pat-na2`，已生效、只读） | 12-06 00:05（UTC+8）已用于只读冷同步。能读工单、deals、owners、notes 和工单与公司的关联（12-05 上午曾返回 403，权限调整后 12-06 起为 200）；直接读公司对象和 automation 仍返回 403（12-07 复现） | **P1–P2 直接使用。** 写回或 Webhook 阶段如果走方案 a，需要管理员在这个应用上加权限 |
 | 项目制私有应用（static token） | 新应用的唯一途径。用 HubSpot CLI 创建和上传（`hs project create` / `hs project upload`），在 Portal 里安装后，从应用设置取 token；可声明 Webhook 订阅 | 写回阶段的方案 b；也是 2027 年 9 月前迁移的目标形态 |
 | 旧版私有应用的新建 | 2026-10-26 起不能新建；现有的继续可用；2027 年 9 月前须迁移 | 只影响“新建”，不影响现有 key |
 | Service Keys（公开测试版） | 设置 → 集成 → Service Keys；不支持 Webhook；需要 Developer Tools 权限 | 不采用：之后要接 Webhook |
@@ -64,7 +64,7 @@
 
 | 阶段 | 申请 | 说明 |
 |---|---|---|
-| 只读（P1–P3） | `crm.objects.tickets.read`、`crm.schemas.tickets.read`、`crm.objects.companies.read` | 读工单、属性历史和搜索；读 `aigc_request_id` 的属性定义；读工单与主公司的关联及关联标签。`/account-info/v3/details` 规范中列的是 `oauth`，static token 是否自带须在 P1 实测 |
+| 只读（P1–P3） | `crm.objects.tickets.read`、`crm.schemas.tickets.read`、`crm.objects.companies.read` | 读工单、属性历史和搜索；读 `aigc_request_id` 的属性定义；读工单与主公司的关联及关联标签。同步只调用关联接口，不读公司对象，所以缺 `crm.objects.companies.read` 不影响入库，只是读不到公司名称，需要人工配置 `HUBSPOT_COMPANY_CLIENTS`。`/account-info/v3/details` 在 P1 已实测可调通 |
 | 写回 Completed（P4 起） | 加 `crm.objects.tickets.write` | 这个权限同样能新建工单，所以“只写 Completed”由本地模式、写回位和双人审批来保证 |
 | 不申请 | contacts、deals、files、automation、owners、companies.write、notes | owner 和公司映射用配置表，不调 API。Note 默认关闭，所需权限（`crm.objects.notes.*`）待核实 |
 
@@ -79,32 +79,31 @@
 - **管理员：** 完成 §6 的清单。
 - **我们：**
   - 只读阶段沿用现有 key，不需要新建应用。只有写回阶段选方案 b 时，才在本仓库新增应用项目配置（`app-hsmeta.json`，Webhook 订阅放到 P3 再加）。
-  - 准备 2 名审批人的公钥（`HUBSPOT_POLICY_APPROVERS`）。
+  - 准备 2 名审批人的公钥（`HUBSPOT_POLICY_APPROVERS`）。只读阶段不需要：仅在连接记录已存在后切换模式（例如切到写回）时才用到。
   - 准备测试服私有配置文件。
   - 把 `HUBSPOT_TIME_ZONE` 改为 Portal 实际时区 Asia/Shanghai。
 - **用户授权：** 开发布分支、推送、部署测试服、迁移测试库，每一步都要单独授权。
 
 ### P1 本地只读核验（零写入）
 
-- **用现有 key（`HUBSPOT_UAT_API_KEY_FILE` 指向它）运行 `--live-readonly`，并补充只读探针，逐项核对：**
-  - token 属于 Portal 246959968。
-  - 用 token 信息接口查清它属于哪个应用（App ID）、有哪些权限，确认没有写权限。这一步的结果决定写回阶段选方案 a 还是 b。
-  - `account-info` 接口能否调通。
-  - 管线 `2539430644` 的 9 个阶段 ID 与 `lib/hubspot-contract.ts` 一致。
-  - 关联标签里能找到 Primary。
-  - 测试单能读到属性历史。
-- **退出条件：** 全部一致；未授予的权限确认返回 403。
+**已于 2026-12-07 完成，结果见上方「P1 只读核验结果」。** 核对项：Portal 归属、token 类型、`account-info`、9 个阶段 ID、Primary 关联标签、属性历史，全部通过。唯一待办：key 的权限清单需管理员截图确认（新平台查询接口需要 client secret）。
 
-### P2 测试服只读轮询（不需要公网入口）
+### P2 只读轮询（不需要公网入口）
 
-- 双人审批把模式从 off 切到 `readonly_poll`。
+- 开关打开（`HUBSPOT_ENABLED=1`）且数据库里还没有连接记录时，同步程序会**自动**以 `readonly_poll` 建立连接（`db/hubspot-sql.ts` C02、`runtime/hubspot-sync.ts:166`），不需要双人审批。
 - **观察 24–48 小时，核对：**
   - 增量游标是否推进。
   - 缺字段的工单是否进入暂存。
   - owner 和公司映射是否正确。
-  - 与 Portal 同一时点的工单数是否对得上（12-05 记录过 94 条和 57 条两个数字，需要解释差异）。
+  - 与 Portal 同一时点的工单数是否对得上（应为管线 94 条中的 21 条活跃工单，其中视频类 17 条进入受理流程）。
   - 出站写请求为零。
 - **退出条件：** 对账一致，没有越权读取，也没有误建本地需求。
+
+**P2 进展（2026-12-07，经用户授权）：** 实际在**新加坡生产机** `54.179.48.76`（`aigc.lifewood.com`，库 `lifewood_aigc`，与官网共用主机）上执行，而不是内网 Test 机 `192.168.100.17`（库 `lifewood_test`）。
+
+- **上线：** 备份数据库后执行 0014 迁移，上线 `3410ed9`，写入只读配置。映射表为空，未配置 Webhook 和审批人。
+- **首轮冷同步：** 管线 94 条中有 21 条活跃工单，其中视频类 17 条，**全部进入暂存区**（原因：缺公司映射和 owner 映射）。生成的需求 0 条，出站写入作业 0，Webhook 事件 0。
+- **下一步：** 映射表等业务负责人确认，涉及重复项目、旧单是否导入、人员与客户的对应关系。
 
 ### P3 Webhook（可选，可以和 P4 互换顺序）
 

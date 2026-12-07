@@ -31,7 +31,7 @@
 2. 私有环境文件由服务账号可读（目录 0700、文件 0600，Windows 使用等价 ACL）。[systemd 模板](config/aigc-public.service.example) 实际通过 `LIFEWOOD_ENV_FILE=/etc/lifewood/aigc.env` 由应用加载；若使用 systemd `EnvironmentFile=`，另设仅含该路径的私有文件，不直接套用 dotenv 的 JSON/PEM 引号语法。不要把环境值打印到日志；保留 `UMask=0077`、最小权限与 Node 绝对路径。
 3. 通过授权的只读核验确认 token 所属 Portal、显式 pipeline、app ID 和 scopes；Portal/app/pipeline ID 为纯数字。Source ID 必须来自已核验的集成身份。**`HUBSPOT_SOURCE_ID` 留空不会阻止启动，但在 controlled_bidirectional 下会使每次 Completed 写入都无法通过属性历史的写入方归因证明（`provesCompletion` 恒为否）：远端可能已写入而本地只能进入不确定/人工核对。切换到 controlled_bidirectional 之前必须配置并核验。**时区使用有效 IANA 名称，默认 Asia/Singapore。绑定 HMAC 独立随机且至少 32 字符。
 4. companyClients/ownerEmails 为 JSON 对象、键为数字 ID、值为非空本地标识。核对本地客户归属及销售账号有效性；公司以 v4 `Primary` 关联为准，不取列表第一项，不从正文猜测。缺映射只进入 staging，不造交期、不造用户。
-5. 配置至少两个独立审批人邮箱与有效 PEM 公钥（`-----BEGIN PUBLIC KEY-----`）。审批私钥离线保存。通过双审策略入口从 off 到 readonly_poll；先验证快照和游标，再申请控制双向写回。
+5. 配置至少两个独立审批人邮箱与有效 PEM 公钥（`-----BEGIN PUBLIC KEY-----`）。审批私钥离线保存。注意：`HUBSPOT_ENABLED=1` 且库中尚无连接记录时，同步程序会自动以 readonly_poll 建立连接（`db/hubspot-sql.ts` C02），不经双审；双审策略入口只用于连接已存在后的模式切换（含切到 off 或控制双向写回）。先验证快照和游标，再申请控制双向写回。
 6. [Nginx 模板](config/aigc-public.nginx.conf.example) 的 HTTPS origin 必须与 `LIFEWOOD_PUBLIC_ORIGIN` 一致。应用只监听 loopback，禁止 LAN/test-proxy 复用公网 Webhook；设 `FILE_TRANSFER_MODE=direct` 和私有代理 token。Host、单值 x-forwarded-proto=https、单值客户端 IP 与 token 由可信代理覆盖，清除其他转发头。禁止 URL 重写或重复解码、重复签名头、压缩请求体及代理重试 POST；保留原 URI 路径/查询顺序。1 MiB 上限，单次 rawBody 读取，v3 默认且 300 秒防重放；v2 不默认打开。
 
 ## 3. 0012/0013 → 0014 发布顺序
