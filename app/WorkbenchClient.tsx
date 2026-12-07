@@ -4853,6 +4853,7 @@ export function ProjectRequestsPage({
   onOpen,
   onOpenPublisher,
   embedded = false,
+  initialRequestId = "",
 }: {
   platform: Platform;
   locale: Locale;
@@ -4868,14 +4869,16 @@ export function ProjectRequestsPage({
   embedded?: boolean;
   /** Opens a Deseret Book project on its publisher-brief tab (D-IA-2). */
   onOpenPublisher?: (projectId: string) => void;
+  /** Opens this request's detail on mount, including a pm_direct brief that the queue does not list (D-IA-3). */
+  initialRequestId?: string;
 }) {
   const t = text[locale];
   const sales = platform.account.access === "client";
-  // PM queue merges Deseret Book intake with project_requests (TECH_SPEC §7.1, D-IA-2); Sales sees only own requests.
+  // PM queue: sales/HubSpot requests plus Deseret Book intake, without pm_direct rows (TECH_SPEC §7.1, D-IA-2 / D-IA-3).
   const queue = sales ? platform.projectRequests : pmIntakeQueue(platform.projectRequests, platform.projects, platform.languages);
   const [deleteRequest, setDeleteRequest] = useState<Row | null>(null);
   const [editingRequest, setEditingRequest] = useState(false);
-  const [selectedId, setSelectedId] = useState("");
+  const [selectedId, setSelectedId] = useState(initialRequestId);
   const [decision, setDecision] = useState<"accept" | "return" | null>(null);
   const [saving, setSaving] = useState(false);
   const [analysisBusy, setAnalysisBusy] = useState(false);
@@ -22980,6 +22983,8 @@ if (account.access === "project") return <ProjectManagementWorkspace platform={p
           intakeQueue={platform.permissions["projects.manage"] ? {
             count: pmIntakeQueue(platform.projectRequests, platform.projects, platform.languages).filter(row => row.status === "submitted").length,
             render: () => <ProjectRequestsPage embedded platform={platform} locale={locale} act={act} actResult={actResult} refresh={refresh} toast={toast} onOpen={openProject}
+              key={new URLSearchParams(projectOverviewQuery).get("request") || "queue"}
+              initialRequestId={new URLSearchParams(projectOverviewQuery).get("request") || ""}
               onOpenPublisher={projectId => openProject(projectId, "", "", "", { projectTab: "publisher", returnSection: "intake" })} />,
           } : undefined}/>;
         return account.access === "production" ? (
@@ -23009,6 +23014,7 @@ if (account.access === "project") return <ProjectManagementWorkspace platform={p
         );
       case "project-detail":
         if (account.access === "project") return <ProjectManagementWorkspace platform={platform} locale={locale} selectedProjectId={selectedProjectId} selectedLanguageId={selectedLanguageId} onOpen={openProject} onBack={returnFromProject} onProjectDeleted={refresh} refreshPlatform={refreshPlatform} mutate={projectActResult} toast={toast} renderFile={file=><ProjectFileActions file={file} locale={locale}/>}
+          onOpenDirectBrief={requestId => navigate("projects", { section: "intake", request: requestId })}
           projectExtras={hubspotActive(platform.hubspot) ? project => <HubSpotProjectLinks summary={platform.hubspot} project={project} languages={platform.languages} locale={locale} refresh={refresh} accountEmail={platform.account.email} localize={message => localizedError(message, locale)} /> : undefined}/>;
         if(account.access === "production") {
           const task=platform.languages.find(item=>item.id===selectedLanguageId&&item.project_id===selectedProjectId);

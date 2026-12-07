@@ -219,7 +219,7 @@ describe("touchpoint A · diff and reconcile", () => {
 });
 
 describe("request intake list and sales entry", () => {
-  async function show(extra: Row = {}) {
+  async function show(extra: Row = {}, props: Row = {}) {
     const { ProjectRequestsPage } = await import("../app/WorkbenchClient.tsx");
     const { customerDetailsFixture } = await import("./customer-details-fixture.mjs");
     const fixture = customerDetailsFixture();
@@ -230,7 +230,7 @@ describe("request intake list and sales entry", () => {
       hubspot: summary({ links: [link({requestId:"r1", sourceLanguage:"Arabic", flags:["default_region_assumed"]}), link({id:"l2", requestId:"r2", syncState:"pending_review", actions:["diff"]})] }),
       ...extra,
     } as unknown as import("react").ComponentProps<typeof ProjectRequestsPage>["platform"];
-    await render(React.createElement(ProjectRequestsPage, {platform,locale:"zh",act:async()=>true,actResult:async()=>null,refresh:noop,toast:noop,onOpen:noop}));
+    await render(React.createElement(ProjectRequestsPage, {platform,locale:"zh",act:async()=>true,actResult:async()=>null,refresh:noop,toast:noop,onOpen:noop,...props}));
   }
   it("keeps local status, source and authorized actions in their respective columns", async () => {
     await show();
@@ -299,6 +299,24 @@ describe("request intake list and sales entry", () => {
     rows = [...document.querySelectorAll<HTMLTableRowElement>(".request-table tbody tr")];
     assert.deepEqual(rows.map(row => [row.cells[4].textContent, row.cells[5].textContent]), [["待出版社补充", "查看"]]);
   });
+  it("D-IA-3: hides PM-created pm_direct rows from the queue but opens one by ID from the project page", async () => {
+    const { ProjectRequestsPage } = await import("../app/WorkbenchClient.tsx");
+    const { customerDetailsFixture } = await import("./customer-details-fixture.mjs");
+    const platform = {
+      ...customerDetailsFixture(), account: { access: "project", email: "pm@example.test" }, permissions: { "projects.manage": true },
+      projectRequests: [{ id: "r1", title: "Launch", revision: 1, status: "submitted" },
+        { id: "direct-p1", title: "Direct film", revision: 1, status: "accepted", creation_mode: "pm_direct", project_id: "p1", direct_editable: 1 }],
+      hubspot: summary(),
+    } as unknown as import("react").ComponentProps<typeof ProjectRequestsPage>["platform"];
+    const props = { platform, locale: "zh" as const, act: async () => true, actResult: async () => null, refresh: noop, toast: noop, onOpen: noop, embedded: true };
+    await render(React.createElement(ProjectRequestsPage, props));
+    const tabs = document.querySelector(".request-status-tabs")!;
+    assert.deepEqual([...tabs.querySelectorAll("button")].map(node => node.textContent), ["待受理需求1", "待补充资料0", "历史已立项0", "全部1"]);
+    assert.doesNotMatch(document.querySelector(".request-table")!.textContent!, /Direct film/);
+    assert.equal(document.querySelector(".request-detail-modal"), null);
+    await render(React.createElement(ProjectRequestsPage, { ...props, initialRequestId: "direct-p1" }));
+    assert.match(document.querySelector(".request-detail-modal")!.textContent!, /Direct film/);
+  });
   it("shows the source language in the acceptance dialog and drops its list hint after acceptance", async () => {
     const row = {id:"r1",title:"Local film",creation_mode:"hubspot_intake",revision:1,status:"accepted",decision_notes:"Accepted",project_id:"p"};
     const ticket = link({requestId:"r1",sourceLanguage:"Arabic",flags:["default_region_assumed"]});
@@ -339,11 +357,10 @@ describe("request intake list and sales entry", () => {
   });
   it("shows Zhipu only when configured or a saved analysis exists", async () => {
     const row = { id: "r1", title: "Local film", revision: 1, status: "accepted", creation_mode: "pm_direct" };
+    // D-IA-3: a PM-created (pm_direct) brief is not listed; the project page opens it by request ID.
     const open = async (extra: Row) => {
-      await show({ projectRequests: [row], ...extra });
-      await click(/历史已立项/);
-      assert.match(document.querySelector(".request-table tbody")!.textContent!, /已立项/);
-      await click("查看详情");
+      await show({ projectRequests: [row], ...extra }, { initialRequestId: "r1" });
+      assert.ok(document.querySelector(".request-detail-modal"));
     };
     await open({});
     assert.equal(document.querySelector(".request-ai-review"), null);

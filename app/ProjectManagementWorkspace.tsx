@@ -29,6 +29,7 @@ import { workspaceFetch } from "../lib/tab-session";
 import { makeTextWorkbook } from "../lib/text-workbook";
 import type { DeseretWorkspace } from "../lib/deseret-workspace";
 import UnifiedProjectCreateDialog from "./UnifiedProjectCreateDialog";
+import { editableDirectRequest } from "../lib/intake-queue";
 import { publisherReviewStatus, projectStatusLabel, projectStatusTone } from "../lib/project-status";
 
 type Row = Record<string, unknown>;
@@ -40,6 +41,7 @@ type Platform = {
   fileRecords: Row[]; fileVersions: Row[]; folders: Row[]; audit: Row[]; workflowStatuses: string[];
   projectFinalSubmissions?: Row[];
   customerFeedback?: Row[];
+  projectRequests?: Row[];
 };
 type Mutation = (action: string, payload: Record<string, string>) => Promise<Row | null>;
 
@@ -180,13 +182,15 @@ export function ProjectFileActions({ file, locale }: { file: Row; locale: Locale
       <FileImage className="pm-media-preview" alt={name} src={url} onError={()=>setError(zh?"预览失败，请下载查看。":"Preview failed. Download the file.")}/>:kind==="video"?<FileVideo className="pm-media-preview" src={url} controls preload="metadata"><track kind="captions"/></FileVideo>:kind==="audio"?<FileAudio className="pm-media-preview" src={url} controls><track kind="captions"/></FileAudio>:kind==="pdf"?<FileDocument className="pm-document-preview" title={name} src={url} sandbox="allow-same-origin"/>:<p className="pm-empty">{zh?"此格式请下载后使用相应软件查看。":"Download this format and open it with the appropriate application."}</p>}</ProjectModal>}</div>;
 }
 
-export default function ProjectManagementWorkspace({ platform: data, locale, selectedProjectId = "", selectedLanguageId = "", initialClientId = "", search = "", onOpen, onBack, onProjectDeleted, mutate, toast, renderFile, projectWorkflow, refreshPlatform, projectExtras, listSection = "projects", onListSection, intakeQueue }: {
+export default function ProjectManagementWorkspace({ platform: data, locale, selectedProjectId = "", selectedLanguageId = "", initialClientId = "", search = "", onOpen, onBack, onProjectDeleted, mutate, toast, renderFile, projectWorkflow, refreshPlatform, projectExtras, listSection = "projects", onListSection, intakeQueue, onOpenDirectBrief }: {
   /** Optional project-level panel (for example the HubSpot ticket links). */
   projectExtras?: (project: Row) => ReactNode;
   /** List-page sections (TECH_SPEC §7.1): project list and request intake. The URL owns the active section. */
   listSection?: "projects" | "intake"; onListSection?: (section: "projects" | "intake") => void;
   /** Request intake queue; present only for PMs with projects.manage. `count` = requests awaiting intake. */
   intakeQueue?: { count: number; render: () => ReactNode };
+  /** Opens the pm_direct brief of a PM-created project (upload original documents, AI extraction) before assignment (D-IA-3). */
+  onOpenDirectBrief?: (requestId: string) => void;
   platform: Platform; refreshPlatform: () => Promise<Platform>; locale: Locale; projectWorkflow?: ReactNode; selectedProjectId?: string; selectedLanguageId?: string; initialClientId?: string; search?: string;
   onOpen: (id: string) => void; onBack: () => void; onProjectDeleted?: () => void; mutate: Mutation; toast: (message: string) => void; renderFile: (file: Row) => ReactNode;
 }) {
@@ -357,6 +361,8 @@ export default function ProjectManagementWorkspace({ platform: data, locale, sel
       default: return "";
     }
   };
+  // Deseret Book briefs live on the publisher tab (D-IA-2); only PM-created projects offer this entry (D-IA-3).
+  const directBrief = project && project.source_system !== "deseret_book" ? editableDirectRequest(data.projectRequests ?? [], project.id) : undefined;
   const listSections = !project && !selectedProjectId && intakeQueue ? intakeQueue : null;
   const showIntake = Boolean(listSections) && listSection === "intake";
   return <div className="pm-workspace" data-workflow={isDeseret ? "deseret" : undefined}>
@@ -367,6 +373,7 @@ export default function ProjectManagementWorkspace({ platform: data, locale, sel
         {project && isDeseret && <button onClick={()=>exportRows()}>{t("导出进度明细","Export progress")}</button>}
         <button className="secondary-button" onClick={()=>{setTeamOpen(true);setMember("");}}>{t("人员负载","Team workload")}</button>
         {canManage && (project ? <>
+          {directBrief && onOpenDirectBrief && <button onClick={()=>onOpenDirectBrief(str(directBrief.id))}>{t("原始需求与 AI 提炼","Brief & AI extraction")}</button>}
           <button onClick={()=>setConfig({type:"project",project})}>{t("编辑项目","Edit project")}</button>
           <button className="primary-button" disabled={closed({status:projectStatus(project)})} onClick={()=>setConfig({type:"video",project})}>{t("添加视频","Add video")}</button>
           {projectMore(project)}

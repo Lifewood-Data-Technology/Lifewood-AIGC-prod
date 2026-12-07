@@ -21,6 +21,10 @@ html:has(.pm-workspace) { scrollbar-gutter:stable; }
 .pm-workspace button:disabled { opacity:.45; cursor:not-allowed; }
 .pm-workspace .pm-primary { background:var(--accent); border-color:var(--accent); color:var(--surface); }
 .pm-workspace .pm-primary:hover:not(:disabled) { background:var(--accent-2); }
+/* Primary buttons are excluded from the base rule above so it cannot repaint their colours, but they
+   still need the shared geometry and inline icon layout (regression fixed 2026-12-07: .pm-primary had
+   no padding, radius or height, and icon + label in .primary-button stacked on two lines). */
+.pm-workspace :where(.primary-button, .pm-primary) { display:inline-flex; align-items:center; justify-content:center; gap:.4rem; border-width:1px; border-style:solid; border-radius:.625rem; padding:.55rem .85rem; min-height:2.6rem; cursor:pointer; white-space:nowrap; }
 .pm-workspace .pm-link { border:0; padding:.2rem 0; min-height:1.8rem; background:transparent; font-weight:600; text-align:left; justify-content:flex-start; }
 .pm-workspace :where(input:not([type=checkbox]),textarea) { border:1px solid var(--line); border-radius:.625rem; padding:.65rem; background:var(--surface); color:var(--text); min-width:0; box-shadow:none; }
 .pm-workspace input[type=checkbox] { appearance:auto; width:1rem; height:1rem; padding:0; margin:0; accent-color:var(--accent); cursor:pointer; flex:none; }

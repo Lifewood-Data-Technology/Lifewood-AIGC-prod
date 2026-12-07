@@ -115,3 +115,26 @@ test("Deseret statuses in the project list use the shared tones and say who acts
     assert.deepEqual(cells, [["pm-status pm-status-warn","待 Aurora pm 受理"],["pm-status pm-status-customer","等待出版社补充资料"]]);
   } finally { await close(); }
 });
+
+test("D-IA-3: a PM-created project offers its brief from the project page only before assignment", async () => {
+  const opened: string[] = [];
+  const project = {id:"P",name:"Aurora",client_name:"Client",status:"待分配",project_owner_email:"pm@example.test"};
+  for (const [direct_editable, expected] of [[1, true], [0, false]] as const) {
+    const data = {...platform,projects:[project],projectRequests:[{id:"direct-P",creation_mode:"pm_direct",status:"accepted",project_id:"P",direct_editable}]} as unknown as ComponentProps<typeof Workspace>["platform"];
+    const {host,close} = await mount(workspace({platform:data,refreshPlatform:async()=>data,selectedProjectId:"P",onOpenDirectBrief:id => opened.push(id)}));
+    try {
+      const button = buttons(host,/^原始需求与 AI 提炼$/)[0];
+      assert.equal(Boolean(button), expected);
+      if (button) await React.act(async () => (button as HTMLElement).click());
+    } finally { await close(); }
+  }
+  assert.deepEqual(opened, ["direct-P"]);
+  // A Deseret Book project also gets a pm_direct row on arrival, but its brief belongs to the publisher tab.
+  const deseret = {...project,source_system:"deseret_book",deseret_intake:"pending"};
+  const data = {...platform,projects:[deseret],projectRequests:[{id:"direct-P",creation_mode:"pm_direct",status:"accepted",project_id:"P",direct_editable:1}]} as unknown as ComponentProps<typeof Workspace>["platform"];
+  const {host,close} = await mount(workspace({platform:data,refreshPlatform:async()=>data,selectedProjectId:"P",onOpenDirectBrief:id => opened.push(id)}));
+  try { assert.equal(buttons(host,/^原始需求与 AI 提炼$/).length,0); } finally { await close(); }
+  const source = readFileSync(new URL("../app/WorkbenchClient.tsx",import.meta.url),"utf8");
+  assert.match(source,/onOpenDirectBrief=\{requestId => navigate\("projects", \{ section: "intake", request: requestId \}\)\}/);
+  assert.match(source,/initialRequestId=\{new URLSearchParams\(projectOverviewQuery\)\.get\("request"\) \|\| ""\}/);
+});

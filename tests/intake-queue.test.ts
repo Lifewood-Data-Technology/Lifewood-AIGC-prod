@@ -1,7 +1,7 @@
 // TECH_SPEC §7.1 D-IA-2: Deseret Book intake merges into the PM request-intake queue.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isDeseretIntakeRow, pmIntakeQueue } from "../lib/intake-queue.ts";
+import { editableDirectRequest, isDeseretIntakeRow, pmIntakeQueue } from "../lib/intake-queue.ts";
 
 const deseret = (id: string, intake: string, extra: Record<string, unknown> = {}) => ({
   id, name: `DB ${id}`, source_system: "deseret_book", deseret_intake: intake, status: "待分配",
@@ -10,7 +10,7 @@ const deseret = (id: string, intake: string, extra: Record<string, unknown> = {}
 });
 const direct = (projectId: string) => ({ id: `req-${projectId}`, status: "accepted", creation_mode: "pm_direct", project_id: projectId });
 
-test("folds the pm_direct row of each Deseret project and maps intake state to queue tabs", () => {
+test("leaves out every pm_direct row and maps Deseret intake state to queue tabs", () => {
   const requests = [
     { id: "hs", status: "submitted", creation_mode: "hubspot_intake", project_id: null },
     { id: "local", status: "accepted", creation_mode: "pm_direct", project_id: "native" },
@@ -20,9 +20,9 @@ test("folds the pm_direct row of each Deseret project and maps intake state to q
   const languages = [{ project_id: "d1", language_code: "en-US" }, { project_id: "d1", language_code: "en-US" }, { project_id: "d1", language_code: "es-ES" }];
   const queue = pmIntakeQueue(requests, projects, languages);
   assert.deepEqual(queue.map(row => [row.id, row.status]), [
-    ["hs", "submitted"], ["local", "accepted"],
+    ["hs", "submitted"],
     ["deseret:d1", "submitted"], ["deseret:d2", "needs_supplement"], ["deseret:d3", "accepted"],
-  ]);
+  ], "D-IA-3: a PM-created project's pm_direct row never went through intake");
   const d1 = queue.find(row => row.id === "deseret:d1")!;
   assert.ok(isDeseretIntakeRow(d1));
   assert.equal(d1.project_id, "d1");
@@ -56,4 +56,16 @@ test("re-submission after a supplement request returns the same row to pending w
   const after = pmIntakeQueue([direct("d1")], [deseret("d1", "pending")]);
   assert.deepEqual(before.map(row => [row.id, row.status]), [["deseret:d1", "needs_supplement"]]);
   assert.deepEqual(after.map(row => [row.id, row.status]), [["deseret:d1", "submitted"]]);
+});
+
+test("D-IA-3: sales and HubSpot requests stay; the editable pm_direct brief is found for its project only", () => {
+  const requests = [
+    { id: "brief", status: "submitted", creation_mode: "sales_brief", project_id: null },
+    { id: "direct-open", status: "accepted", creation_mode: "pm_direct", project_id: "p1", direct_editable: 1 },
+    { id: "direct-closed", status: "accepted", creation_mode: "pm_direct", project_id: "p2", direct_editable: 0 },
+  ];
+  assert.deepEqual(pmIntakeQueue(requests, []).map(row => row.id), ["brief"]);
+  assert.equal(editableDirectRequest(requests, "p1")?.id, "direct-open");
+  assert.equal(editableDirectRequest(requests, "p2"), undefined, "assigned projects no longer offer the brief");
+  assert.equal(editableDirectRequest(requests, "p3"), undefined);
 });
