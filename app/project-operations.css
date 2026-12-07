@@ -85,10 +85,26 @@
 .lifecycle-video-group { border: 1px solid var(--line); border-radius: 12px; padding: 18px; min-width: 0; }
 .lifecycle-video-group > header { display: flex; justify-content: space-between; gap: 16px; margin-bottom: 14px; font-size: 1rem; }
 .lifecycle-video-group > header span { color: var(--muted); font-size: .875rem; }
-.request-planning { display: grid; gap: 18px; padding-top: 24px; border-top: 1px solid var(--line); }
-.request-planning > header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
-.request-planning h3 { margin: 0; font-size: 1.125rem; }
+/* PM intake planning: one bounded card (matches .request-source-documents /
+   .request-ai-review). The video list and settings are sections of this card,
+   not separately framed modules; only the per-video cards keep a border. */
+.request-planning { display: grid; gap: 14px; min-width: 0; padding: 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.request-planning > header { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+.request-planning > header > div { flex: 1 1 320px; min-width: 0; }
+.request-planning > header > button { flex: none; }
+.request-planning h3 { margin: 0; font-size: 1.125rem; text-wrap: balance; }
 .request-planning p { margin: 4px 0; color: var(--muted); font-size: .9375rem; }
+.request-planning > header p { max-width: 72ch; line-height: 1.6; overflow-wrap: anywhere; text-wrap: pretty; }
+.request-planning .local-draft-notice { margin: 0; padding: 10px 12px; border-color: var(--line-soft); border-radius: 8px; background: var(--surface-2); font-size: 12.5px; line-height: 1.5; }
+.request-planning .local-draft-notice[role="alert"] { border-color: var(--warn); }
+.request-planning-body { display: grid; gap: 16px; min-width: 0; }
+.request-planning-body > .link-button { justify-self: start; }
+.request-planning .video-plan-editor { padding: 14px 0 0; border: 0; border-top: 1px solid var(--line-soft); border-radius: 0; background: transparent; }
+.request-planning .request-planning-settings { padding-top: 14px; border-top: 1px solid var(--line-soft); }
+.request-planning > .field-error { margin: 0; }
+.request-planning .request-planning-hint { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 0; padding-top: 12px; border-top: 1px solid var(--line-soft); color: var(--muted); font-size: 12.5px; line-height: 1.5; }
+.request-planning-hint > span { min-width: 0; overflow-wrap: anywhere; }
+.request-planning-hint b { color: var(--text); font-weight: 700; }
 .request-planning-settings { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
 .request-planning-settings label { display: grid; gap: 8px; font-size: .9375rem; }
 .request-planning-settings .full-field { grid-column: 1 / -1; }
@@ -197,7 +213,14 @@
 .assignment-prototype-dialog,.task-prototype-dialog,.team-workload-dialog{width:min(58rem,94vw);height:min(46rem,92dvh);max-width:94vw;max-height:92dvh}.assignment-prototype-dialog{width:min(48rem,94vw);height:auto}.lifecycle-dialog{width:min(38rem,94vw);height:auto}.team-workload-dialog{width:min(64rem,94vw);height:min(38rem,88dvh)}.assignment-prototype-dialog>.dialog-sections,.task-prototype-dialog>.dialog-sections,.team-workload-dialog>.dialog-sections,.lifecycle-dialog>.dialog-sections{height:100%;display:flex;flex-direction:column;min-height:0}.team-workload-dialog .dialog-body{flex:1;min-height:0;overflow:auto}.team-workload-dialog table{min-width:48rem}.assignment-prototype-dialog .language-assignment{margin:0;border:0;background:transparent;overflow:auto}.assignment-prototype-dialog .modal-grid{padding:1.2rem 1.4rem}.prototype-task-actions{display:flex;justify-content:flex-end;gap:.65rem;margin-top:.75rem}.task-prototype-dialog .task-meta{display:flex;align-items:center;gap:1.2rem;flex-wrap:wrap;padding:.9rem 1.4rem;background:var(--surface-2);border-bottom:1px solid var(--line);font-size:.86rem}.prototype-task-tabs{display:flex;gap:1.5rem;padding:0 1.4rem;border-bottom:1px solid var(--line);overflow-x:auto}.prototype-task-tabs button{min-height:3rem;padding:.7rem 0;border:0;border-bottom:2px solid transparent;border-radius:0;background:transparent;color:var(--muted);white-space:nowrap}.prototype-task-tabs button.active{border-bottom-color:var(--accent);color:var(--accent);font-weight:700}.task-prototype-body{flex:1;min-height:0;overflow:auto}.task-prototype-body .record{border:1px solid var(--line);border-radius:5px;padding:1rem;margin:0 0 .85rem;background:var(--surface)}.task-prototype-body .progress{display:flex;align-items:center;gap:.75rem}.task-prototype-body .progress>span{display:block;flex:1;height:.42rem;background:var(--surface-2);border-radius:1rem;overflow:hidden}.task-prototype-body .progress i{display:block;height:100%;background:var(--accent)}.prototype-file-list>div{display:flex;align-items:center;gap:1rem;padding:.75rem 0;border-bottom:1px solid var(--line-soft)}.prototype-file-list>div>span{display:grid;gap:.2rem;flex:1;min-width:0}.prototype-file-list b{overflow-wrap:anywhere}.prototype-file-list small{color:var(--muted)}.prototype-file-list a{color:var(--accent);font-weight:650}.assignment-dialog-trigger,.prototype-task-actions button{cursor:pointer}
 @media (max-width: 760px) {
   .request-planning-settings, .ai-review-item { grid-template-columns: 1fr; }
+  .request-planning { padding: 14px 12px; }
+  .request-planning > header > button { flex: 1 1 100%; }
+  .request-planning .request-planning-hint { flex-direction: column; }
   .lifecycle-video-group > header { flex-wrap: wrap; }
+}
+@media (max-width: 560px) {
+  .app-shell .request-detail-modal footer button { flex: 1 1 100%; max-width: 100%; white-space: normal; text-align: center; line-height: 1.35; overflow-wrap: anywhere; }
+  .app-shell .request-planning .video-language-picker label { flex: 1 1 auto; max-width: 100%; }
 }
 /* Sales follow-up: isolate list rows from the detail summary grid. */
 .sales-project-filters.dashboard-filters { border:1px solid color-mix(in srgb,#034e34 18%,var(--line)); border-radius:14px; }

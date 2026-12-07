@@ -18,9 +18,12 @@ export const hubspotLanguages = {
   Japanese: "ja-JP", Korean: "ko-KR", Malay: "ms-MY", Indonesian: "id-ID", Vietnamese: "vi-VN",
   "Filipino / Tagalog": null, Burmese: null, Khmer: null, Lao: null, Thai: "th-TH",
   Spanish: "es-ES", French: "fr-FR", German: "de-DE", Portuguese: "pt-BR", Italian: "it-IT",
-  Dutch: null, Polish: null, Russian: null, Arabic: "ar", Hindi: "hi-IN", Turkish: null, Other: null,
+  Dutch: null, Polish: null, Russian: null, Arabic: "ar-SA", Hindi: "hi-IN", Turkish: null, Other: null,
 } as const;
 const assumedRegions = new Set(["English", "Spanish", "Arabic", "Portuguese"]);
+/** Tasks created before Arabic mapped to ar-SA used the region-less "ar" code; they still satisfy an Arabic ticket. */
+export const sameHubSpotLanguage = (taskCode: unknown, code: string | null) =>
+  code != null && (taskCode === code || (code === "ar-SA" && taskCode === "ar"));
 export function mapHubSpotLanguage(source: unknown) {
   const code = typeof source === "string" && Object.hasOwn(hubspotLanguages, source)
     ? hubspotLanguages[source as keyof typeof hubspotLanguages] : null;
@@ -30,7 +33,7 @@ export function mapHubSpotLanguage(source: unknown) {
 export function hubspotLanguageForCode(code: string) {
   if (code === "en-GB") return "English";
   if (code === "es-419") return "Spanish";
-  if (code === "ar-SA") return "Arabic";
+  if (code === "ar") return "Arabic";
   return Object.entries(hubspotLanguages).find(([, value]) => value === code)?.[0] ?? null;
 }
 
@@ -110,6 +113,8 @@ export interface HubSpotPlatformSummary {
   readonly createEnabled:boolean;
   readonly serverBusinessDate?:string;
   mode:HubSpotMode; completedWriteback:boolean; links:HubSpotLinkSummary[]; actions:HubSpotAction[];
+  /** False for a delivery-only (sign-off) view: no requests navigation or intake surfaces. */
+  readonly requestsAccess?:boolean;
 }
 
 export interface HubSpotDiffVersions {

@@ -62,6 +62,30 @@ test("Policy B keeps customer revision and project pause local for a bound Ticke
   db.sqlite.prepare("UPDATE hubspot_connections SET mode='readonly_poll' WHERE singleton=1").run();
 });
 
+test("customer sign-off accepts HubSpot acceptance only as Accepted on approval and never on revision", async t => {
+  const unprocessable = (code: string) => (error: unknown) => error instanceof PublicError && error.status === 422 && error.code === code;
+  for (const [operation, extra, code] of [
+    [operations[1], {acceptance_status:"Accepted"}, "HUBSPOT_ACCEPTANCE_NOT_APPLICABLE"],
+    [operations[1], {acceptance_date:"2099-01-01"}, "HUBSPOT_ACCEPTANCE_NOT_APPLICABLE"],
+    [operations[0], {acceptance_status:"Partially Accepted"}, "HUBSPOT_ACCEPTANCE_INVALID"],
+    [operations[0], {acceptance_status:""}, "HUBSPOT_ACCEPTANCE_INVALID"],
+  ] as const) await t.test(`${operation.decision} ${JSON.stringify(extra)}`, async sub => {
+    const {db} = fixture(sub, operation);
+    await assert.rejects(runWorkflowAction("sales", operation.action, {fileId:"v2", languageProjectId:"T", expectedRevision:"3",
+      decision:operation.decision, comments:"Customer notes", ...extra}), unprocessable(code));
+    assert.equal(db.count("language_projects", "status='待客户预览' AND revision=3"), 1);
+    for (const table of ["feedback","deliveries","notifications","audit_logs"]) assert.equal(db.count(table), 0);
+  });
+  await t.test("approval with Accepted records the delivery under its receipt id", async sub => {
+    const {db} = fixture(sub, operations[0]);
+    await runWorkflowAction("sales", "sales.customer_feedback", {fileId:"v2", languageProjectId:"T", expectedRevision:"3",
+      decision:"confirmed", comments:"Customer notes", acceptance_status:"Accepted"});
+    assert.equal(db.count("language_projects", "status='已交付' AND revision=4"), 1);
+    const [delivery] = db.sqlite.prepare("SELECT id FROM deliveries").all();
+    assert.match(String(delivery.id), /^[0-9a-f-]{36}$/);
+  });
+});
+
 for (const operation of operations) {
   const label = operation.action + " " + operation.decision;
   test(label + " records the assigned signer's role and advances exactly one task revision", async t => {

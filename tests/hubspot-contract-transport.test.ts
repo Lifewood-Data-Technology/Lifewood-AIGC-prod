@@ -3,7 +3,7 @@ import test from "node:test";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { hubspotLanguages, mapHubSpotLanguage, hubspotLanguageForCode, hashHubSpotProperties, describeHubSpotTicket,
-  hubspotStageIds, canCloseHubSpotStage } from "../lib/hubspot-contract.ts";
+  hubspotStageIds, canCloseHubSpotStage, sameHubSpotLanguage } from "../lib/hubspot-contract.ts";
 import { createHubSpotTransport, readHubSpotConfig } from "../runtime/hubspot-transport.ts";
 import { HubSpotRejectedWrite } from "../runtime/hubspot-sync.ts";
 
@@ -17,7 +17,11 @@ test("25 language choices, protected unmapped values, four regional assumptions 
     else assert.equal(mapHubSpotLanguage(name).flag,"unmapped_language");
   }
   for(const name of ["English","Spanish","Arabic","Portuguese"]) assert.equal(mapHubSpotLanguage(name).flag,"default_region_assumed");
-  assert.deepEqual(["en-GB","es-419","ar-SA","zh-TW"].map(hubspotLanguageForCode),["English","Spanish","Arabic",null]);
+  assert.deepEqual(["English","Spanish","Arabic","Portuguese"].map(name=>mapHubSpotLanguage(name).code),["en-US","es-ES","ar-SA","pt-BR"]);
+  assert.deepEqual(["en-GB","es-419","ar","ar-SA","zh-TW"].map(hubspotLanguageForCode),["English","Spanish","Arabic","Arabic",null]);
+  // Legacy region-less "ar" tasks still satisfy an Arabic (ar-SA) ticket; nothing else is loosened.
+  assert.deepEqual([["ar-SA","ar-SA"],["ar","ar-SA"],["ar-SA","ar"],["en-GB","en-US"],["ar",null],[null,null]].map(([task,code])=>sameHubSpotLanguage(task,code)),
+    [true,true,false,false,false,false]);
   assert.equal(mapHubSpotLanguage("Indonesian").code,"id-ID");
   assert.equal(mapHubSpotLanguage("Vietnamese").code,"vi-VN");
   assert.equal(Object.keys(hubspotStageIds).length,9);

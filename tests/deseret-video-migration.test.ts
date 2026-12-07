@@ -166,13 +166,16 @@ async function inDisposableDatabase(run: (c: Connection) => Promise<void>) {
   } finally { await admin.end(); }
 }
 
-it("upgrades an empty MySQL database, verifies all thirteen ledger rows and permits a second run", mysqlOnly, async () => {
+it("upgrades an empty MySQL database, verifies every ledger row through the current schema and permits a second run", mysqlOnly, async () => {
   await inDisposableDatabase(async c => {
     const { runMigrations } = await import("../scripts/mysql-migrate.mjs");
     await runMigrations(c);
     await runMigrations(c);
     const [[ledger]] = await c.query<RowDataPacket[]>("SELECT COUNT(*) AS n, SUM(completed) AS complete FROM _lifewood_migrations");
-    assert.deepEqual([Number(ledger.n), Number(ledger.complete)], [13, 13]);
+    // One completed ledger row per shipped migration, ending at the current schema version.
+    assert.deepEqual([Number(ledger.n), Number(ledger.complete)], [migrationNames.length, migrationNames.length]);
+    const [[latest]] = await c.query<RowDataPacket[]>("SELECT MAX(version) AS version FROM _lifewood_migrations WHERE completed");
+    assert.equal(latest.version, currentSchemaVersion);
   });
 });
 

@@ -3,7 +3,7 @@
  * Every component renders nothing when the summary is missing or the connection is off. */
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {
-  hubspotStageName,
+  hubspotStageName, sameHubSpotLanguage,
   type HubSpotDecision, type HubSpotDiffDTO, type HubSpotLinkSummary, type HubSpotLookupDTO,
   type HubSpotPlatformSummary, type HubSpotStage, type HubSpotSyncState,
 } from "../lib/hubspot-contract";
@@ -32,11 +32,11 @@ const STAGES: Record<HubSpotStage, [string, string, string]> = {
 const SYNC: Record<HubSpotSyncState, [string, string, string]> = {
   synced: ["已同步", "Synced", "ok"],
   pending_review: ["待核对", "Needs review", "warn"],
-  paused_scope_mismatch: ["范围外已暂停", "Paused · out of scope", "muted"],
+  paused_scope_mismatch: ["已移出视频业务范围", "Outside video production scope", "muted"],
   outbox_pending: ["写回排队中", "Writeback queued", ""],
   error: ["同步异常", "Sync error", "bad"],
-  history_only: ["历史追溯", "History only", "muted"],
-  paused_recycled: ["回收暂停", "Paused · recycled", "muted"],
+  history_only: ["仅历史记录", "History only", "muted"],
+  paused_recycled: ["关联记录已移除", "Linked record removed", "muted"],
   staging: ["资料待补齐", "Details missing", "warn"],
 };
 const FLAGS: Record<string, [string, string]> = {
@@ -55,7 +55,7 @@ const FLAGS: Record<string, [string, string]> = {
   ownership_changed: ["归属已变更", "Ownership changed"],
   unknown_stage: ["未知阶段", "Unknown stage"],
   remote_ticket_missing: ["HubSpot 工单不存在或无权访问", "HubSpot ticket missing or inaccessible"],
-  verify_completion_receipt: ["需核对外部结单回执", "Verify completion receipt"],
+  verify_completion_receipt: ["结单回执待核对", "Verify completion receipt"],
   historical_completion: ["历史已完成工单", "Historical completed ticket"],
   partial_acceptance: ["部分验收", "Partially accepted"],
 };
@@ -72,7 +72,7 @@ const LANG_ZH: Record<string, string> = {
 const LANG_CODES: Record<string, string | null> = {
   English: "en-US", "Chinese - Mandarin": "zh-CN", "Chinese - Cantonese": "yue-HK", Japanese: "ja-JP", Korean: "ko-KR", Malay: "ms-MY",
   Indonesian: "id-ID", Vietnamese: "vi-VN", Thai: "th-TH", Spanish: "es-ES", French: "fr-FR", German: "de-DE", Portuguese: "pt-BR",
-  Italian: "it-IT", Arabic: "ar", Hindi: "hi-IN",
+  Italian: "it-IT", Arabic: "ar-SA", Hindi: "hi-IN",
 };
 const REWORK_REASONS: Record<string, string> = {
   "Client Requirement Change": "客户需求变更", "Quality Issue": "质量问题", "Content Error": "内容错误",
@@ -90,24 +90,56 @@ export const hubspotServiceLabel = (value: string | null | undefined, locale: Hu
 export const hubspotLanguageLabel = (value: string | null | undefined, locale: HubSpotLocale) =>
   value ? (locale === "zh" ? LANG_ZH[value] ?? value : value) : pick(locale, "未填写", "Not set");
 const mappedCode = (value: string | null | undefined) => value ? LANG_CODES[value] ?? null : null;
+
+function sourceLanguageNote(link: HubSpotLinkSummary, locale: HubSpotLocale) {
+  if (!link.flags.includes("default_region_assumed")) return hubspotLanguageLabel(link.sourceLanguage, locale);
+  const source = hubspotLanguageLabel(link.sourceLanguage, locale);
+  const regions: Record<string, [string, string]> = {
+    English: ["英语（美国）", "English (US)"], Spanish: ["西班牙语（西班牙）", "Spanish (Spain)"], Portuguese: ["葡萄牙语（巴西）", "Portuguese (Brazil)"],
+    Arabic: ["阿拉伯语（沙特阿拉伯）", "Arabic (Saudi Arabia)"],
+  };
+  const names = regions[link.sourceLanguage || ""];
+  if (!names) return source;
+  const mapped = pick(locale, ...names);
+  return pick(locale, `工单填写「${source}」，当前按「${mapped}」制作，请核对。`, `The ticket specifies ${source}. Confirm the production language is ${mapped}.`);
+}
+
+export function hubspotIntakeHint(link: HubSpotLinkSummary, request: Row, locale: HubSpotLocale) {
+  if (link.flags.includes("verify_completion_receipt")) return hubspotFlagLabel("verify_completion_receipt", locale);
+  if (link.syncState.startsWith("paused_") || link.syncState === "error") return hubspotSyncLabel(link.syncState, locale);
+  if (link.stage === "Rework" || link.flags.includes("external_rework")) return pick(locale, "外部返修 · 暂停自动结单", "External rework · automatic completion paused");
+  if (link.stage === "On Hold" || link.flags.includes("external_hold")) return pick(locale, "工单已挂起 · 暂停结单", "Ticket on hold · completion paused");
+  const blocker = ["remote_ticket_missing", "merged_collision", "ownership_changed", "unknown_stage", "unmapped_language", "missing_language", "missing_company", "missing_owner", "missing_due_date", "invalid_quantity", "missing_quantity"].find(flag => link.flags.includes(flag));
+  if (blocker) return hubspotFlagLabel(blocker, locale);
+  if (link.flags.some(flag => /^[A-Z][A-Z_0-9]+$/.test(flag))) return pick(locale, "同步受阻，请核对工单", "Sync blocked · review ticket");
+  if (link.syncState === "pending_review") return pick(locale, "待核对变更", "Review changes");
+  if (request.status === "submitted" && !request.project_id && !link.projectId && link.flags.includes("default_region_assumed")) {
+    return hubspotFlagLabel("default_region_assumed", locale);
+  }
+  return "";
+}
 const styleLabel = (value: string | null | undefined, locale: HubSpotLocale) => value ? (locale === "zh" ? STYLES[value] ?? value : value) : "";
 const reworkReasonLabel = (value: string | null | undefined, locale: HubSpotLocale) =>
   s(value).split(";").map(item => item.trim()).filter(Boolean).map(item => locale === "zh" ? REWORK_REASONS[item] ?? item : item).join(locale === "zh" ? "；" : "; ");
 const reworkStatusLabel = (value: string | null | undefined, locale: HubSpotLocale) => value ? (locale === "zh" ? REWORK_STATUS[value] ?? value : value) : "";
 export function hubspotModeLabel(mode: HubSpotPlatformSummary["mode"], locale: HubSpotLocale) {
-  return mode === "controlled_bidirectional" ? pick(locale, "HubSpot · 受控双向", "HubSpot · Controlled two-way")
-    : mode === "readonly_poll" ? pick(locale, "HubSpot · 只读同步", "HubSpot · Read-only sync") : pick(locale, "HubSpot · 已关闭", "HubSpot · Off");
+  return mode === "controlled_bidirectional" ? pick(locale, "HubSpot 已连接", "HubSpot connected")
+    : mode === "readonly_poll" ? pick(locale, "HubSpot 只读模式", "HubSpot read-only mode") : pick(locale, "HubSpot · 已关闭", "HubSpot · Off");
 }
 export function hubspotPolicyText(summary: HubSpotPlatformSummary, locale: HubSpotLocale) {
   if (summary.mode === "controlled_bidirectional" && summary.completedWriteback)
-    return pick(locale, "当前写回策略：仅最终交付写回 Completed（内部工序与返修零写入）", "Writeback policy: only final delivery writes Completed (no writes for internal stages or rework)");
-  if (summary.mode === "controlled_bidirectional") return pick(locale, "当前写回策略：结单写回未开启，仅入站同步", "Writeback policy: closing writeback is off; inbound sync only");
-  return pick(locale, "当前写回策略：只读同步，写回已停用", "Writeback policy: read-only sync, writeback off");
+    return pick(locale, "客户确认最终交付后，系统会自动将关联的 HubSpot 工单更新为已完成。内部制作与修改不回写。", "Customer approval of final delivery automatically completes the linked HubSpot ticket. Internal production and revisions stay in the workbench.");
+  if (summary.mode === "controlled_bidirectional") return pick(locale, "当前仅同步工单信息，自动结单尚未开启。", "Ticket information is synced. Automatic completion is off.");
+  return pick(locale, "当前为只读同步，不会写回 HubSpot 工单。", "Read-only sync is active. HubSpot tickets are never updated.");
 }
 export const hubspotActive = (summary: HubSpotPlatformSummary | null | undefined): summary is HubSpotPlatformSummary =>
   Boolean(summary && summary.mode !== "off");
+/** A delivery-only view (requestsAccess === false) never opens the requests/intake surfaces. */
+export const hubspotIntakeActive = (summary: HubSpotPlatformSummary | null | undefined): summary is HubSpotPlatformSummary =>
+  hubspotActive(summary) && summary.requestsAccess !== false;
+/** Sales-only "My project requests" menu. PM intake is a section of project management (TECH_SPEC §7.1). */
 export const hubspotRequestsNavEnabled = (access: string, summary: HubSpotPlatformSummary | null | undefined) =>
-  hubspotActive(summary) && (access === "project" || access === "client");
+  hubspotIntakeActive(summary) && access === "client";
 export const hubspotLinkForRequest = (summary: HubSpotPlatformSummary | null | undefined, requestId: unknown) =>
   hubspotActive(summary) ? summary.links.find(link => link.requestId != null && link.requestId === s(requestId)) ?? null : null;
 
@@ -130,7 +162,7 @@ const validIsoDate = (value: string) => {
 
 /** Historical server text can still carry raw service codes (for example older assembled briefs). Never display them. */
 export function hubspotSanitizeText(value: unknown, locale: HubSpotLocale) {
-  return s(value).replace(/\b(video_generation|website_development|hosting_and_website_care|seo_aeo_geo)\b/g, code => pick(locale, ...SERVICES[code]));
+  return s(value).replace("[系统按结构化字段拼装]", pick(locale, "工单摘要（按字段整理）", "Ticket summary (from fields)")).replace(/\b(video_generation|website_development|hosting_and_website_care|seo_aeo_geo)\b/g, code => pick(locale, ...SERVICES[code]));
 }
 
 /* ---------- transport ---------- */
@@ -163,9 +195,9 @@ export function hubspotErrorText(locale: HubSpotLocale, status: number, message 
 }
 
 /* ---------- small building blocks ---------- */
-export function HubSpotStageBadge({ stage, locale, english = false }: { stage: HubSpotStage | null; locale: HubSpotLocale; english?: boolean }) {
+export function HubSpotStageBadge({ stage, locale, english = false, prefixed = true }: { stage: HubSpotStage | null; locale: HubSpotLocale; english?: boolean; prefixed?: boolean }) {
   const tone = stage ? STAGES[stage][2] : "muted";
-  return <span className={`hs-stage ${tone}`}><span className="hs-sr">{pick(locale, "HubSpot 阶段（只读）：", "HubSpot stage (read only): ")}</span>
+  return <span className={`hs-stage ${tone}`}>{prefixed ? <span className="hs-sr">{pick(locale, "HubSpot 阶段：", "HubSpot stage: ")}</span> : null}
     {hubspotStageLabel(stage, locale)}{english && locale === "zh" && stage ? <span className="hs-stage-en">{stage}</span> : null}</span>;
 }
 export function HubSpotSyncBadge({ state, locale }: { state: HubSpotSyncState; locale: HubSpotLocale }) {
@@ -220,18 +252,43 @@ export function hubspotAssembledDescription(link: HubSpotLinkSummary, locale: Hu
 export function HubSpotIntakePanel({ summary, clients, locale, refresh, localize, showStaging }: {
   summary: HubSpotPlatformSummary | null | undefined; clients: Row[]; locale: HubSpotLocale; refresh: () => void; localize?: Localize; showStaging: boolean;
 }) {
-  const [sync, setSync] = useState<{ state: "idle" | "busy" | "done" | "error"; runId?: string; message?: string }>({ state: "idle" });
+  const [policyOpen, setPolicyOpen] = useState(false);
+  const policyId = useId();
+  const policyRef = useRef<HTMLDivElement | null>(null);
+  const suppressSpaceClick = useRef(false);
+  const [sync, setSync] = useState<{ state: "idle" | "busy" | "done" | "error"; message?: string }>({ state: "idle" });
   const timer = useRef<number | null>(null);
   useEffect(() => () => { if (timer.current) window.clearTimeout(timer.current); }, []);
-  if (!hubspotActive(summary)) return null;
-  const staging = summary.links.filter(link => link.requestId == null && link.projectId == null);
+  useEffect(() => {
+    if (!policyOpen) return;
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setPolicyOpen(false); };
+    const onOutside = (event: Event) => {
+      if (!policyRef.current?.contains(event.target as Node | null)) setPolicyOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    document.addEventListener("pointerdown", onOutside);
+    document.addEventListener("focusin", onOutside);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      document.removeEventListener("pointerdown", onOutside);
+      document.removeEventListener("focusin", onOutside);
+    };
+  }, [policyOpen]);
+  if (!hubspotIntakeActive(summary)) return null;
+  const unlinked = summary.links.filter(link => link.requestId == null && link.projectId == null);
+  const groups: Record<"staging" | "review" | "paused" | "other", HubSpotLinkSummary[]> = { staging: [], review: [], paused: [], other: [] };
+  for (const link of unlinked) {
+    const state = link.syncState;
+    const group = state === "staging" ? "staging" : ["pending_review", "error"].includes(state) ? "review" : state.startsWith("paused_") ? "paused" : "other";
+    groups[group].push(link);
+  }
   const canSync = summary.actions.includes("sync");
   const runSync = async () => {
     if (sync.state === "busy") return;
     setSync({ state: "busy" });
     const result = await hubspotRequest<{ runId: string }>("/api/integrations/hubspot/sync", {});
     if (!result.ok) { setSync({ state: "error", message: hubspotErrorText(locale, result.status, result.message, localize) }); return; }
-    setSync({ state: "done", runId: s(result.data.runId) });
+    setSync({ state: "done" });
     refresh();
     timer.current = window.setTimeout(refresh, 4000);
   };
@@ -239,34 +296,57 @@ export function HubSpotIntakePanel({ summary, clients, locale, refresh, localize
   return <section className="hs-panel" aria-label={pick(locale, "HubSpot 工单同步", "HubSpot ticket sync")}>
     <div className="hs-strip">
       <span className={`hs-conn ${summary.mode === "controlled_bidirectional" ? "" : "off"}`}>{hubspotModeLabel(summary.mode, locale)}</span>
-      <strong>{hubspotPolicyText(summary, locale)}</strong>
+      <div className="hs-policy" ref={policyRef}><button type="button" className="hs-info" aria-label={pick(locale, "同步说明", "Sync information")}
+        aria-expanded={policyOpen} aria-controls={policyOpen ? policyId : undefined}
+        onClick={() => {
+          if (suppressSpaceClick.current) { suppressSpaceClick.current = false; return; }
+          setPolicyOpen(open => !open);
+        }}
+        onBlur={event => {
+          suppressSpaceClick.current = false;
+          if (!policyRef.current?.contains(event.relatedTarget as Node | null)) setPolicyOpen(false);
+        }}
+        onKeyDown={event => {
+          if (event.key === "Escape") { setPolicyOpen(false); return; }
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            if (event.key === " ") suppressSpaceClick.current = true;
+            if (!event.repeat) setPolicyOpen(open => !open);
+          }
+        }}>ⓘ</button>
+        {policyOpen && <p className="hs-policy-note" id={policyId} role="status">{hubspotPolicyText(summary, locale)}</p>}</div>
       {canSync && <button type="button" className="secondary-button hs-sync" aria-busy={sync.state === "busy" || undefined}
         aria-disabled={sync.state === "busy" || undefined} onClick={() => void runSync()}>
         {sync.state === "busy" ? <><span className="hs-spin" aria-hidden="true" />{pick(locale, "正在提交同步…", "Requesting sync…")}</> : pick(locale, "同步 HubSpot 工单", "Sync HubSpot tickets")}
       </button>}
     </div>
-    {sync.state === "done" && <p className="hs-status" role="status">{pick(locale, `已提交增量同步（运行编号 ${s(sync.runId).slice(0, 8)}），结果会自动刷新。`, `Sync requested (run ${s(sync.runId).slice(0, 8)}). Results refresh automatically.`)}</p>}
+    {sync.state === "done" && <p className="hs-status" role="status">{pick(locale, "已请求同步 HubSpot 工单，结果将自动刷新。", "HubSpot ticket sync requested. Results will refresh automatically.")}</p>}
     {sync.state === "error" && <div className="hs-notice bad" role="alert"><strong>{pick(locale, "同步未提交", "Sync was not requested")}</strong><div>{sync.message}</div>
       <button type="button" className="secondary-button" onClick={() => void runSync()}>{pick(locale, "重试", "Retry")}</button></div>}
-    {showStaging && <div className="hs-staging">
-      <div className="hs-section-head"><h3>{pick(locale, "资料待补齐的 HubSpot 工单", "HubSpot tickets missing details")} <b className="hs-num">{staging.length}</b></h3>
-        <small>{pick(locale, "暂存工单不进入受理队列；在 HubSpot 补齐语种、交期、客户或销售归属后会自动转入。", "Held tickets stay out of intake until the language, due date, customer and sales owner are complete in HubSpot.")}</small></div>
-      {staging.length ? <div className="hs-table-wrap"><table className="hs-table">
-        <thead><tr><th scope="col">{pick(locale, "工单", "Ticket")}</th><th scope="col">{pick(locale, "客户", "Customer")}</th><th scope="col">{pick(locale, "HubSpot 阶段（只读）", "HubSpot stage (read only)")}</th>
+    {showStaging && Object.entries(groups).map(([group, links]) => {
+      if (!links.length) return null;
+      const title = group === "staging" ? pick(locale, "资料待补齐的 HubSpot 工单", "HubSpot tickets missing details")
+        : group === "review" ? pick(locale, "需要核对的未关联工单", "Unlinked tickets needing review")
+        : group === "paused" ? pick(locale, "已暂停记录", "Paused records") : pick(locale, "其他未关联工单", "Other unlinked tickets");
+      const heading = <>{title} <b className="hs-num">{links.length}</b></>;
+      const table = <div className="hs-table-wrap"><table className="hs-table">
+        <thead><tr><th scope="col">{pick(locale, "工单", "Ticket")}</th><th scope="col">{pick(locale, "客户", "Customer")}</th><th scope="col">{pick(locale, "HubSpot 阶段", "HubSpot stage")}</th>
           <th scope="col">{pick(locale, "规格", "Specs")}</th><th scope="col">{pick(locale, "外部交期", "External due date")}</th><th scope="col">{pick(locale, "核查项与操作", "Checks and actions")}</th></tr></thead>
-        <tbody>{staging.map(link => <tr key={link.id}>
+        <tbody>{links.map(link => <tr key={link.id}>
           <td data-label={pick(locale, "工单", "Ticket")}><strong>{link.subject ? hubspotSanitizeText(link.subject, locale) : pick(locale, "未命名工单", "Untitled ticket")}</strong><small className="hs-num">HubSpot #{s(link.ticketId)}</small>
-            <details className="hs-desc"><summary>{link.description.source === "original_content" ? pick(locale, "工单原始说明", "Original ticket description") : pick(locale, "[系统按结构化字段拼装]", "[Assembled from structured fields]")}</summary>
+            <details className="hs-desc"><summary>{link.description.source === "original_content" ? pick(locale, "工单原始说明", "Original ticket description") : pick(locale, "工单摘要（按字段整理）", "Ticket summary (from fields)")}</summary>
               <p>{link.description.source === "original_content" ? hubspotSanitizeText(link.description.text, locale) : hubspotAssembledDescription(link, locale)}</p></details></td>
           <td data-label={pick(locale, "客户", "Customer")}>{clientName(link.clientId)}</td>
           <td data-label={pick(locale, "HubSpot 阶段", "HubSpot stage")}><HubSpotStageBadge stage={link.stage} locale={locale} /></td>
           <td data-label={pick(locale, "规格", "Specs")}><span>{hubspotLanguageLabel(link.sourceLanguage, locale)}{mappedCode(link.sourceLanguage) ? <span className="hs-code">{mappedCode(link.sourceLanguage)}</span> : null}</span>
             <small>{[hubspotServiceLabel(link.serviceType, locale), link.duration, styleLabel(link.style, locale), link.plannedQuantity != null ? pick(locale, `${link.plannedQuantity} 片`, `${link.plannedQuantity} videos`) : pick(locale, "片数待核定", "Quantity to confirm")].filter(Boolean).join(" · ")}</small></td>
           <td data-label={pick(locale, "外部交期", "External due date")} className="hs-num">{hubspotDate(link.externalDueDate) || "—"}</td>
-          <td data-label={pick(locale, "核查项", "Checks")}><HubSpotFlags flags={link.flags} locale={locale} stage={link.stage} /><HubSpotLinkActions link={link} locale={locale} refresh={refresh} localize={localize} /></td>
-        </tr>)}</tbody></table></div>
-        : <p className="hs-empty">{pick(locale, "没有资料待补齐的工单。", "No tickets are missing details.")}</p>}
-    </div>}
+          <td data-label={pick(locale, "核查项", "Checks")}><div className="hs-chips">{group !== "staging" && <HubSpotSyncBadge state={link.syncState} locale={locale} />}<HubSpotFlags flags={link.flags} locale={locale} stage={link.stage} /></div><HubSpotLinkActions link={link} locale={locale} refresh={refresh} localize={localize} /></td>
+        </tr>)}</tbody></table></div>;
+      if (group === "paused" || group === "other") return <details key={group} className="hs-staging"><summary>{heading}</summary>{table}</details>;
+      return <section key={group} className="hs-staging"><div className="hs-section-head"><h3>{heading}</h3>
+        {group === "staging" && <small>{pick(locale, "这些工单缺少语种、交期、客户或销售归属，在 HubSpot 补齐后会自动进入待受理队列。", "Complete the missing language, deadline, customer or sales owner in HubSpot. The tickets then enter intake automatically.")}</small>}</div>{table}</section>;
+    })}
   </section>;
 }
 
@@ -277,11 +357,29 @@ export function HubSpotLinkActions({ link, locale, refresh, localize, badges = f
   const [open, setOpen] = useState<"diff" | "reconcile" | null>(null);
   return <span className="hs-link-actions">
     {badges && <><HubSpotStageBadge stage={link.stage} locale={locale} /><HubSpotSyncBadge state={link.syncState} locale={locale} /><HubSpotFlags flags={link.flags} locale={locale} stage={link.stage} /></>}
-    {link.actions.includes("diff") && <button type="button" className="row-action" onClick={event => { event.stopPropagation(); setOpen("diff"); }}>{pick(locale, "核对差异", "Review diff")}</button>}
-    {link.actions.includes("reconcile") && <button type="button" className="row-action" onClick={event => { event.stopPropagation(); setOpen("reconcile"); }}>{pick(locale, "核对在途", "Reconcile")}</button>}
-    {open === "diff" && <HubSpotDiffDialog link={link} locale={locale} localize={localize} onClose={() => setOpen(null)} onDone={() => { setOpen(null); refresh(); }} />}
-    {open === "reconcile" && <HubSpotReconcileDialog link={link} locale={locale} localize={localize} onClose={() => setOpen(null)} onDone={refresh} />}
+    {link.actions.includes("diff") && <button type="button" className="row-action" onKeyDown={event => event.stopPropagation()} onClick={event => { event.stopPropagation(); setOpen("diff"); }}>{pick(locale, "核对差异", "Review diff")}</button>}
+    {link.actions.includes("reconcile") && <button type="button" className="row-action" onKeyDown={event => event.stopPropagation()} onClick={event => { event.stopPropagation(); setOpen("reconcile"); }}>{pick(locale, "核对写入结果", "Review write result")}</button>}
+    {open === "diff" && link.actions.includes("diff") && <HubSpotDiffDialog link={link} locale={locale} localize={localize} onClose={() => setOpen(null)} onDone={() => { setOpen(null); refresh(); }} />}
+    {open === "reconcile" && link.actions.includes("reconcile") && <HubSpotReconcileDialog link={link} locale={locale} localize={localize} onClose={() => setOpen(null)} onDone={refresh} />}
   </span>;
+}
+
+export function HubSpotRequestComparison({ summary, link, localStatus, progress, locale, refresh, localize }: {
+  summary: HubSpotPlatformSummary; link: HubSpotLinkSummary; localStatus: string; progress: string;
+  locale: HubSpotLocale; refresh: () => void; localize: Localize;
+}) {
+  return <section className="hs-card hs-comparison" aria-label={pick(locale, "立项与工单对照", "Intake and ticket comparison")}>
+    <dl className="hs-facts">
+      <div><dt>{pick(locale, "本地立项状态", "Local intake status")}</dt><dd>{localStatus}</dd></div>
+      {progress ? <div><dt>{pick(locale, "本地项目进度", "Local project progress")}</dt><dd>{progress}</dd></div> : null}
+      <div><dt>{pick(locale, "HubSpot 工单阶段", "HubSpot ticket stage")}</dt><dd><HubSpotStageBadge stage={link.stage} locale={locale} prefixed={false} /></dd></div>
+      <div><dt>{pick(locale, "同步情况", "Sync status")}</dt><dd><HubSpotSyncBadge state={link.syncState} locale={locale} /></dd></div>
+      <div className="wide"><dt>{pick(locale, "来源语种核对", "Source language check")}</dt><dd>{sourceLanguageNote(link, locale)}</dd></div>
+    </dl>
+    <p>{hubspotPolicyText(summary, locale)}</p>
+    <HubSpotFlags flags={link.flags.filter(flag => flag !== "default_region_assumed")} locale={locale} stage={link.stage} />
+    <HubSpotLinkActions link={link} locale={locale} refresh={refresh} localize={localize} />
+  </section>;
 }
 
 /* ---------- diff / resolve ---------- */
@@ -503,7 +601,6 @@ export function hubspotAcceptance(summary: HubSpotPlatformSummary | null | undef
   if (!link.stage || ["Draft", "Rework", "On Hold", "Completed"].includes(link.stage)) blocked.push(pick(locale, `HubSpot 阶段为「${hubspotStageLabel(link.stage, locale)}」，不能受理。`, `The HubSpot stage is "${hubspotStageLabel(link.stage, locale)}" and cannot be accepted.`));
   const code = mappedCode(link.sourceLanguage);
   if (!code) blocked.push(pick(locale, `工单语种「${hubspotLanguageLabel(link.sourceLanguage, locale)}」未映射为制作语种，请先在 HubSpot 修正。`, `The ticket language "${hubspotLanguageLabel(link.sourceLanguage, locale)}" has no production mapping. Correct it in HubSpot first.`));
-  if (link.flags.includes("default_region_assumed")) notices.push(pick(locale, `制作代码 ${code} 为默认地区，请确认是否符合客户要求。`, `${code} is a default locale. Confirm it matches the customer.`));
   const planned = plannedLanguages.length;
   if (link.plannedQuantity != null && link.plannedQuantity !== planned) notices.push(pick(locale, `工单计划 ${link.plannedQuantity} 片，本次核定 ${planned} 片，将以核定片数为准。`, `The ticket plans ${link.plannedQuantity} videos; you confirmed ${planned}. The confirmed number is used.`));
   if (link.plannedQuantity == null) notices.push(pick(locale, `工单未填写片数，本次核定 ${planned} 片。`, `The ticket has no quantity; you confirmed ${planned}.`));
@@ -513,7 +610,7 @@ export function hubspotAcceptance(summary: HubSpotPlatformSummary | null | undef
   // tasks use the ticket language, an explicit eligible task, or the single eligible task when exactly one exists.
   let mode: HubSpotAcceptanceState["mode"] = "auto", options: HubSpotAcceptanceState["options"] = [], allowProject = false;
   if (code && planned) {
-    const plannedFlat = plannedLanguages.flat(), plannedMatching = plannedFlat.filter(item => item === code).length;
+    const plannedFlat = plannedLanguages.flat(), plannedMatching = plannedFlat.filter(item => sameHubSpotLanguage(item, code)).length;
     if (!request.project_id) {
       // A new project's tasks are exactly the planned ones; their IDs do not exist until acceptance.
       if (!plannedMatching) blocked.push(pick(locale, `规划中没有工单语种 ${code} 的任务。`, `No planned task uses the ticket language ${code}.`));
@@ -521,9 +618,9 @@ export function hubspotAcceptance(summary: HubSpotPlatformSummary | null | undef
       else if (plannedMatching > 1) blocked.push(pick(locale, `规划中有 ${plannedMatching} 个 ${code} 任务并含其他语种，无法确定工单范围。请拆分立项或只保留一个 ${code} 任务。`, `The plan has ${plannedMatching} ${code} tasks plus other languages, so the ticket scope is ambiguous. Split the project or keep one ${code} task.`));
     } else {
       const tasks = projectTasks.filter(task => s(task.project_id) === s(request.project_id));
-      const eligible = tasks.filter(task => s(task.language_code) === code);
+      const eligible = tasks.filter(task => sameHubSpotLanguage(s(task.language_code), code));
       options = eligible.map(task => ({ id: s(task.id), label: [s(task.video_name), s(task.language) || s(task.language_code)].filter(Boolean).join(" · ") + (s(task.status) === "已终止" ? pick(locale, "（已终止）", " (terminated)") : "") }));
-      allowProject = tasks.length > 0 && eligible.length === tasks.length && plannedFlat.every(item => item === code);
+      allowProject = tasks.length > 0 && eligible.length === tasks.length && plannedFlat.every(item => sameHubSpotLanguage(item, code));
       if (eligible.length) mode = "choose";
       else if (plannedMatching > 1 && plannedMatching === plannedFlat.length && !tasks.length) { mode = "choose"; allowProject = true; }
       else if (plannedMatching !== 1) blocked.push(pick(locale, `项目中没有可绑定的 ${code} 语言任务，无法确定工单范围。`, `The project has no ${code} language task to bind, so the ticket scope is ambiguous.`));
@@ -550,11 +647,11 @@ export function HubSpotAcceptanceScope({ state, value, onChange, locale }: {
     <div className="hs-section-head"><h3>{pick(locale, "HubSpot 工单（只读）", "HubSpot ticket (read only)")}</h3>{link && <span className="hs-chips"><HubSpotStageBadge stage={link.stage} locale={locale} /><HubSpotSyncBadge state={link.syncState} locale={locale} /></span>}</div>
     {link && <dl className="hs-facts">
       <div><dt>{pick(locale, "工单", "Ticket")}</dt><dd className="hs-num">#{s(link.ticketId)}</dd></div>
-      <div><dt>{pick(locale, "原始语种", "Source language")}</dt><dd>{hubspotLanguageLabel(link.sourceLanguage, locale)}{state.code ? <span className="hs-code">{state.code}</span> : null}</dd></div>
+      <div className={link.flags.includes("default_region_assumed") ? "wide" : undefined}><dt>{pick(locale, "原始语种", "Source language")}</dt><dd>{sourceLanguageNote(link, locale)}</dd></div>
       <div><dt>{pick(locale, "服务类型", "Service type")}</dt><dd>{hubspotServiceLabel(link.serviceType, locale)}</dd></div>
       <div><dt>{pick(locale, "计划片数", "Planned quantity")}</dt><dd className="hs-num">{link.plannedQuantity ?? "—"}</dd></div>
       <div><dt>{pick(locale, "外部交期", "External due date")}</dt><dd className="hs-num">{hubspotDate(link.externalDueDate) || "—"}</dd></div>
-      {link.flags.length ? <div className="wide"><dt>{pick(locale, "核查项", "Checks")}</dt><dd><HubSpotFlags flags={link.flags} locale={locale} stage={link.stage} /></dd></div> : null}
+      {link.flags.some(flag => flag !== "default_region_assumed") ? <div className="wide"><dt>{pick(locale, "核查项", "Checks")}</dt><dd><HubSpotFlags flags={link.flags.filter(flag => flag !== "default_region_assumed")} locale={locale} stage={link.stage} /></dd></div> : null}
     </dl>}
     {state.blocked.map(text => <Notice key={text} tone="bad" alert title={text} />)}
     {!state.blocked.length && state.notices.map(text => <Notice key={text} tone="warn" title={text} />)}
@@ -573,7 +670,7 @@ export function HubSpotBriefNotice({ summary, locale, directTransfer = false }: 
   return <p className={`full-field hs-notice ${summary.createEnabled ? "ok" : "info"}`} role="note">
     <strong>{summary.createEnabled ? pick(locale, "提交后将同步新建 HubSpot 工单（初始阶段：未开始）", "Submitting also creates a HubSpot ticket (stage: Not Started)")
       : pick(locale, "当前仅保存内部立项，不同步外建 HubSpot 工单", "This saves an internal request only; no HubSpot ticket is created")}</strong>
-    <span>{directTransfer ? pick(locale, "附件由浏览器直传 Wasabi，文件正文不会发送到 HubSpot。", "Attachments upload straight from the browser to Wasabi; file contents never go to HubSpot.")
+    <span>{directTransfer ? pick(locale, "文件直传工作台附件库，不会把附件正文发送到 HubSpot。", "Files upload directly to the workbench attachment library. File contents stay out of HubSpot.")
       : pick(locale, "附件保存在 AIGC 工作台，文件正文不会发送到 HubSpot。", "Attachments are stored in the AIGC workbench; file contents never go to HubSpot.")}</span></p>;
 }
 export function canReviseSubmitted(request: Row, link: HubSpotLinkSummary | null) {
@@ -621,7 +718,9 @@ export function HubSpotReviseDialog({ request, link, locale, act, onClose }: {
 /* ---------- touchpoint C: final delivery closes the ticket (Completed) ---------- */
 export type HubSpotDeliveryKind = "writebackOff" | "done" | "blocked" | "gap" | "ready";
 export type HubSpotDeliveryContext = { link: HubSpotLinkSummary; kind: HubSpotDeliveryKind; remaining: Row[]; total: number; reason: string };
-export type HubSpotDeliveryValue = { status: "Accepted" | "Partially Accepted"; date: string };
+/** `""` means not chosen yet: acceptance is always an explicit operator choice. */
+export type HubSpotDeliveryValue = { status: "" | "Accepted" | "Partially Accepted"; date: string };
+export type HubSpotDeliveryOptions = { allowPartial?: boolean };
 const DELIVERED = ["已交付", "已归档"];
 export function hubspotDeliveryContext(summary: HubSpotPlatformSummary | null | undefined, language: Row, languages: Row[], locale: HubSpotLocale): HubSpotDeliveryContext | null {
   if (!hubspotActive(summary)) return null;
@@ -648,9 +747,29 @@ export function hubspotDeliveryContext(summary: HubSpotPlatformSummary | null | 
   else if (remaining.length) kind = "gap";
   return { link, kind, remaining, total: scope.length, reason };
 }
-export function hubspotDeliveryPayload(context: HubSpotDeliveryContext | null, value: HubSpotDeliveryValue, today: string, locale: HubSpotLocale):
+/** Server refusals of a final-delivery close, matched before any generic error term (e.g. "required"). */
+export const hubspotDeliveryErrorMappings: ReadonlyArray<readonly [string, string]> = [
+  ["choose the customer's acceptance status", "请先选择客户验收状态，再同步结单至 HubSpot。"],
+  ["acceptance details apply only to a customer approval", "退回修改不能提交验收信息。"],
+  ["closes the hubspot ticket only as accepted", "确认客户通过只能以“已验收（Accepted）”结单。"],
+  ["confirm acceptance and use a date on or after delivery", "请确认验收状态，验收日期不得早于交付当天。"],
+];
+export function localizeHubSpotDeliveryError(message: string, locale: HubSpotLocale): string | null {
+  if (locale !== "zh") return null;
+  const text = message.toLowerCase();
+  return hubspotDeliveryErrorMappings.find(([term]) => text.includes(term))?.[1] ?? null;
+}
+/** Confirmation-prompt addition for a final-delivery close: only an Accepted close writes Completed. */
+export function hubspotDeliveryConfirmNote(context: HubSpotDeliveryContext | null, payload: Record<string, string>, locale: HubSpotLocale) {
+  if (context?.kind !== "ready") return "";
+  if (payload.acceptance_status === "Accepted") return pick(locale, "将同时向 HubSpot 写回 Completed（已完成）。", "This also writes Completed to HubSpot.");
+  if (payload.acceptance_status === "Partially Accepted") return pick(locale, "部分验收不会向 HubSpot 写回 Completed，仅记录本地交付并转入项目经理核对。", "Partial acceptance does not write Completed to HubSpot; only the local delivery is recorded and the project manager reviews it.");
+  return "";
+}
+export function hubspotDeliveryPayload(context: HubSpotDeliveryContext | null, value: HubSpotDeliveryValue, today: string, locale: HubSpotLocale, { allowPartial = true }: HubSpotDeliveryOptions = {}):
   { ok: true; payload: Record<string, string> } | { ok: false; field: "status" | "date"; error: string } {
   if (!context || context.kind !== "ready") return { ok: true, payload: {} };
+  if (value.status === "Partially Accepted" && !allowPartial) return { ok: false, field: "status", error: pick(locale, "确认客户通过只能以“已验收（Accepted）”结单。", "A customer approval can only close the ticket as Accepted.") };
   if (!["Accepted", "Partially Accepted"].includes(value.status)) return { ok: false, field: "status", error: pick(locale, "请选择验收状态。", "Choose an acceptance status.") };
   if (value.date) {
     if (!validIsoDate(value.date)) return { ok: false, field: "date", error: pick(locale, "请输入有效日期（YYYY-MM-DD）。", "Enter a valid date (YYYY-MM-DD).") };
@@ -658,19 +777,25 @@ export function hubspotDeliveryPayload(context: HubSpotDeliveryContext | null, v
   }
   return { ok: true, payload: { acceptance_status: value.status, ...(value.date ? { acceptance_date: value.date } : {}) } };
 }
-export function HubSpotDeliveryClose({ context, value, onChange, locale, today, error, disabled = false }: {
+export function HubSpotDeliveryClose({ context, value, onChange, locale, today, error, disabled = false, allowPartial = true }: {
   context: HubSpotDeliveryContext | null; value: HubSpotDeliveryValue; onChange: (value: HubSpotDeliveryValue) => void; locale: HubSpotLocale; today: string;
-  error?: { field: "status" | "date"; error: string } | null; disabled?: boolean;
+  error?: { field: "status" | "date"; error: string } | null; disabled?: boolean; allowPartial?: boolean;
 }) {
   const statusId = useId(), dateId = useId();
   if (!context) return null;
   const { link, kind } = context;
   const ready = kind === "ready";
+  const title = allowPartial ? pick(locale, "同步结单至 HubSpot（Completed）", "Close the ticket in HubSpot (Completed)")
+    : pick(locale, "确认客户通过时同步结单至 HubSpot（Completed）", "Close the ticket in HubSpot (Completed) on customer approval");
+  const statusHint = error?.field === "status" ? error.error
+    : value.status === "Accepted" ? pick(locale, "已验收将写回 Completed。", "Accepted writes Completed.")
+    : value.status === "Partially Accepted" ? pick(locale, "部分验收不结单，转入 PM 核对。", "Partial acceptance does not close; PM reviews it.")
+    : pick(locale, "必须选择验收状态后才能确认。", "Choose the acceptance status before confirming.");
   const routeLabel = kind === "done" ? pick(locale, "已一致 · 不再写入", "Already matches · no write") : ready ? pick(locale, "直接写入，不补写中间阶段", "Direct write, no intermediate stages")
     : kind === "gap" ? pick(locale, "等待全部交付", "Waiting for all deliveries") : kind === "writebackOff" ? pick(locale, "写回未开启", "Writeback off") : pick(locale, "已暂停 · 转人工核对", "Paused · manual review");
   const scopeText = link.languageProjectId ? pick(locale, "当前语言任务", "This language task") : pick(locale, "整项目", "Whole project");
-  return <section className={`hs-close ${ready ? "" : "is-blocked"}`} aria-label={pick(locale, "同步结单至 HubSpot（Completed）", "Close the ticket in HubSpot (Completed)")}>
-    <div className="hs-section-head"><h3>{pick(locale, "同步结单至 HubSpot（Completed）", "Close the ticket in HubSpot (Completed)")}</h3></div>
+  return <section className={`hs-close ${ready ? "" : "is-blocked"}`} aria-label={title}>
+    <div className="hs-section-head"><h3>{title}</h3></div>
     {kind === "blocked" && <Notice tone="warn" alert title={pick(locale, "远端阻断自动结单，本地仍可确认交付", "HubSpot blocks auto-close; you can still confirm the local delivery")}>
       <p>{context.reason} {pick(locale, "结单请求不会发出，PM 会在核对事项中处理。", "No close request is sent; the project manager reviews it.")}</p>
       {(link.holdReason || link.reworkNotes || link.reworkReason) && <dl className="hs-facts">
@@ -695,9 +820,10 @@ export function HubSpotDeliveryClose({ context, value, onChange, locale, today, 
       <div className="hs-field"><span>{pick(locale, "实际完成日期", "Actual Completion Date")}</span><div className="hs-readout hs-num"><strong>{pick(locale, "自动计算", "Automatic")}</strong><small>{pick(locale, `按交付当天服务端业务时区自动计算（今日参考 ${today}）`, `Calculated from the delivery day in the server business time zone (today: ${today})`)}</small></div></div>
       <div className="hs-field"><label htmlFor={statusId}>{pick(locale, "验收状态 *", "Acceptance Status *")}</label>
         <select id={statusId} value={value.status} aria-invalid={error?.field === "status" || undefined} onChange={event => onChange({ ...value, status: event.target.value as HubSpotDeliveryValue["status"] })}>
+          <option value="">{pick(locale, "请选择", "Select…")}</option>
           <option value="Accepted">{pick(locale, "已验收（Accepted）", "Accepted")}</option>
-          <option value="Partially Accepted">{pick(locale, "部分验收（转 PM 核对）", "Partially Accepted (PM review)")}</option></select>
-        <small className={error?.field === "status" ? "bad" : ""}>{error?.field === "status" ? error.error : value.status === "Accepted" ? pick(locale, "已验收将写回 Completed。", "Accepted writes Completed.") : pick(locale, "部分验收不结单，转入 PM 核对。", "Partial acceptance does not close; PM reviews it.")}</small></div>
+          {allowPartial && <option value="Partially Accepted">{pick(locale, "部分验收（转 PM 核对）", "Partially Accepted (PM review)")}</option>}</select>
+        <small className={error?.field === "status" ? "bad" : ""}>{statusHint}</small></div>
       <div className="hs-field"><label htmlFor={dateId}>{pick(locale, "验收日期（选填）", "Acceptance Date (YYYY-MM-DD)")}</label>
         <input id={dateId} inputMode="numeric" placeholder="YYYY-MM-DD" maxLength={10} value={value.date} aria-invalid={error?.field === "date" || undefined} onChange={event => onChange({ ...value, date: event.target.value.trim() })} />
         <small className={error?.field === "date" ? "bad" : ""}>{error?.field === "date" ? error.error : pick(locale, `YYYY-MM-DD，不早于 ${today}`, `Optional. Not earlier than ${today}`)}</small></div>
@@ -705,15 +831,15 @@ export function HubSpotDeliveryClose({ context, value, onChange, locale, today, 
   </section>;
 }
 /** Hook for TaskConclusion: state, validation and the extra project.deliver payload. */
-export function useHubSpotDelivery(summary: HubSpotPlatformSummary | null | undefined, language: Row, languages: Row[] | undefined, locale: HubSpotLocale) {
-  const [value, setValue] = useState<HubSpotDeliveryValue>({ status: "Accepted", date: "" });
+export function useHubSpotDelivery(summary: HubSpotPlatformSummary | null | undefined, language: Row, languages: Row[] | undefined, locale: HubSpotLocale, { allowPartial = true }: HubSpotDeliveryOptions = {}) {
+  const [value, setValue] = useState<HubSpotDeliveryValue>({ status: "", date: "" });
   const [error, setError] = useState<{ field: "status" | "date"; error: string } | null>(null);
   const context = hubspotDeliveryContext(summary, language, languages ?? [], locale);
   const today = summary?.serverBusinessDate ?? businessToday();
   return {
     context,
-    payload: () => { const result = hubspotDeliveryPayload(context, value, today, locale); setError(result.ok ? null : result); return result.ok ? result.payload : null; },
-    render: (disabled: boolean) => <HubSpotDeliveryClose context={context} value={value} onChange={next => { setValue(next); setError(null); }} locale={locale} today={today} error={error} disabled={disabled} />,
+    payload: () => { const result = hubspotDeliveryPayload(context, value, today, locale, { allowPartial }); setError(result.ok ? null : result); return result.ok ? result.payload : null; },
+    render: (disabled: boolean) => <HubSpotDeliveryClose context={context} value={value} onChange={next => { setValue(next); setError(null); }} locale={locale} today={today} error={error} disabled={disabled} allowPartial={allowPartial} />,
   };
 }
 
@@ -775,11 +901,12 @@ export function HubSpotBindDialog({ summary, project, languages, locale, localiz
   const expired = Boolean(lookup && now >= lookup.expiresAt);
   const writebackActive = summary.mode === "controlled_bidirectional" && summary.completedWriteback;
   const historyOnly = lookup?.ticket.stage === "Completed";
+  const confirmBy = lookup ? new Date(lookup.expiresAt).toLocaleTimeString(locale === "zh" ? "zh-CN" : "en-GB", { hour: "2-digit", minute: "2-digit", hour12: false }) : "";
   const modeNote = historyOnly
-    ? pick(locale, "仅历史追溯，不写回", "History only; nothing is written back")
+    ? pick(locale, "仅关联历史记录，不更新工单", "Historical link only. The ticket will stay unchanged.")
     : !writebackActive
-      ? pick(locale, "关联活跃工单；当前未开启结单写回，暂不自动写回（开启后可在最终交付且客户验收时触发 Completed 写回）", "Links an active ticket; closing writeback is currently off so nothing writes now (enabling it allows later accepted delivery to write Completed)")
-      : pick(locale, "关联活跃工单；后续最终交付且客户已验收后可触发 Completed 结单写回", "Links an active ticket; a later final delivery with customer acceptance can trigger the Completed writeback");
+      ? pick(locale, "自动结单尚未开启。开启后，客户确认最终交付时可自动完成此工单。", "Automatic completion is off. If enabled, customer approval of final delivery can complete this ticket.")
+      : pick(locale, "客户确认最终交付后，系统会自动完成此工单。", "Customer approval of final delivery automatically completes this ticket.");
   const input = () => ({ projectId, languageProjectId, ticketId, ...(reason.trim() ? { tombstoneOverrideReason: reason.trim() } : {}) });
   const runLookup = async () => {
     if (!scope || !validId) return;
@@ -791,7 +918,7 @@ export function HubSpotBindDialog({ summary, project, languages, locale, localiz
     if (result.ok) { setLookup(result.data); setNow(Date.now()); return; }
     if (result.code === "TOMBSTONE_OVERRIDE_REQUIRED") {
       setNeedsReason(true);
-      setError({ reload: false, text: pick(locale, "该工单或其合并别名曾被删除。请填写墓碑复核理由后重新查询。", "This ticket or a merged alias was deleted before. Enter a tombstone review reason and look it up again.") });
+      setError({ reload: false, text: pick(locale, "该工单或其合并别名曾被删除。请填写重新关联已删除工单原因后重新查询。", "This ticket or a merged alias was deleted before. Enter a reason for relinking and look it up again.") });
       return;
     }
     setError({
@@ -819,10 +946,10 @@ export function HubSpotBindDialog({ summary, project, languages, locale, localiz
   const reloadAndLookup = () => { onReload?.(); void runLookup(); };
   const stepClass = (done: boolean, current: boolean) => done ? "done" : current ? "now" : "";
   const chosenTask = tasks.find(task => s(task.id) === scope);
-  const target = scope === "project" ? pick(locale, "整项目占位", "Whole-project placeholder") : [s(chosenTask?.video_name), s(chosenTask?.language)].filter(Boolean).join(" · ");
+  const target = scope === "project" ? pick(locale, "关联整个项目", "Link the whole project") : [s(chosenTask?.video_name), s(chosenTask?.language)].filter(Boolean).join(" · ");
   return <Dialog locale={locale} size="mid" busy={Boolean(busy)} onClose={onClose} title={pick(locale, "补绑历史 HubSpot 工单", "Link historical HubSpot ticket")}
     sub={<>{pick(locale, "本地项目", "Local project")} <strong>{s(project.name)}</strong>{s(project.client_name) ? ` · ${s(project.client_name)}` : ""}</>}
-    footer={<><small className="hs-foot-note">{pick(locale, "需要项目管理与专项补绑授权", "Requires project management and linking access")}{lookup ? ` · ${modeNote}` : ""}</small>
+    footer={<><small className="hs-foot-note">{pick(locale, "需要项目管理与专项补绑授权", "Requires project management and linking access")}</small>
       <button type="button" className="secondary-button" disabled={Boolean(busy)} onClick={onClose}>{pick(locale, "取消", "Cancel")}</button>
       <button type="button" className="primary-button" aria-busy={busy === "confirm" || undefined} disabled={!lookup || !ack || expired || Boolean(busy)} onClick={() => void confirm()}>
         {busy === "confirm" ? pick(locale, "正在绑定…", "Linking…") : pick(locale, "确认绑定", "Confirm link")}</button></>}>
@@ -830,15 +957,15 @@ export function HubSpotBindDialog({ summary, project, languages, locale, localiz
       <li className={stepClass(Boolean(scope), !scope)}><h4>{pick(locale, "选择绑定范围", "Choose the scope")}</h4>
         <fieldset className="hs-choices"><legend className="hs-sr">{pick(locale, "绑定范围", "Scope")}</legend>
           <label className={`hs-choice${wholeTaken || occupied.length ? " off" : ""}`}><input type="radio" name="hs-bind-scope" checked={scope === "project"} disabled={wholeTaken || occupied.length > 0}
-            onChange={() => { setScope("project"); reset(); }} /><span>{pick(locale, "整项目占位", "Whole-project placeholder")}
-            <small>{occupied.length ? pick(locale, "该项目已有工单关联，整项目占位与之互斥。", "This project already has a ticket link; a whole-project placeholder cannot coexist.") : pick(locale, "覆盖项目内全部语言任务；与语种级关联互斥，同一项目最多一条。", "Covers every language task; excludes language-level links; one per project.")}</small></span></label>
+            onChange={() => { setScope("project"); reset(); }} /><span>{pick(locale, "关联整个项目", "Link the whole project")}
+            <small>{occupied.length ? pick(locale, "该项目已有工单关联，无法再关联整个项目。", "This project already has a ticket link; the whole project cannot also be linked.") : pick(locale, "覆盖项目内全部语言任务；与语种级关联互斥，同一项目最多一条。", "Covers every language task; excludes language-level links; one per project.")}</small></span></label>
           {tasks.map(task => {
             const taken = wholeTaken || occupied.some(link => link.languageProjectId === s(task.id));
             return <label key={s(task.id)} className={`hs-choice${taken ? " off" : ""}`}>
               <input type="radio" name="hs-bind-scope" checked={scope === s(task.id)} disabled={taken} onChange={() => { setScope(s(task.id)); reset(); }} />
               <span>{[s(task.video_name), s(task.language) || s(task.language_code)].filter(Boolean).join(" · ")}<small>{taken ? pick(locale, "已有工单关联", "Already linked") : pick(locale, "绑定到该语言任务", "Bind to this language task")}</small></span></label>;
           })}
-          {!tasks.length && <p className="hs-empty">{pick(locale, "项目没有未终止的语言任务，只能选择整项目占位。", "The project has no active language tasks; only the whole-project placeholder is available.")}</p>}
+          {!tasks.length && <p className="hs-empty">{pick(locale, "项目没有未终止的语言任务，只能选择关联整个项目。", "The project has no active language tasks; only the whole project can be linked.")}</p>}
         </fieldset></li>
       <li className={stepClass(Boolean(lookup), Boolean(scope) && !lookup)}><h4>{pick(locale, "输入工单号并只读查询", "Enter the ticket ID and look it up")}</h4>
         <div className="hs-inline"><label className="hs-field"><span>{pick(locale, "HubSpot 工单编号", "HubSpot ticket ID")}</span>
@@ -846,7 +973,7 @@ export function HubSpotBindDialog({ summary, project, languages, locale, localiz
             onChange={event => { setTicketId(event.target.value.trim()); reset(); setNeedsReason(false); setReason(""); }} /></label>
           <button type="button" className="secondary-button" aria-busy={busy === "lookup" || undefined} disabled={!scope || !validId || Boolean(busy)} onClick={() => void runLookup()}>
             {busy === "lookup" ? pick(locale, "正在查询…", "Looking up…") : pick(locale, "查询核对", "Look up")}</button></div>
-        {needsReason && <label className="hs-field"><span>{pick(locale, "墓碑复核理由 *", "Tombstone review reason *")}</span>
+        {needsReason && <label className="hs-field"><span>{pick(locale, "重新关联已删除工单原因 *", "Reason for relinking a deleted ticket *")}</span>
           <input data-tombstone-reason maxLength={240} value={reason} onChange={event => { setReason(event.target.value); reset(); }} /></label>}
       </li>
       <li className={stepClass(false, Boolean(lookup))}><h4>{pick(locale, "核对详情并确认", "Check details and confirm")}</h4>
@@ -855,7 +982,7 @@ export function HubSpotBindDialog({ summary, project, languages, locale, localiz
           {error && <div className="hs-notice bad" role="alert"><strong>{error.text}</strong>
             {error.reload && <button type="button" className="secondary-button" disabled={!scope || !validId || Boolean(busy)} onClick={reloadAndLookup}>{pick(locale, "重新加载", "Reload")}</button>}</div>}
           {!lookup && !error && busy !== "lookup" && <p className="hs-muted">{stale ? pick(locale, "范围或编号已变更，之前的核对已失效，请重新查询。", "The scope or ID changed, so the earlier check no longer applies. Look it up again.")
-            : pick(locale, "先选择范围并查询，核对无误后才能确认。补绑的工单不会进入受理队列。", "Choose a scope and look up the ticket first. Linked tickets never enter intake.")}</p>}
+            : pick(locale, "先选择范围并查询，核对无误后才能确认。仅关联已有项目，不会重复生成待受理需求。", "Choose a scope and look up the ticket first. This links an existing project without creating another intake request.")}</p>}
           {lookup && <div className="hs-card">
             <div className="hs-section-head"><span><small className="hs-num">HubSpot #{lookup.ticket.id}</small><strong>{lookup.ticket.subject ? hubspotSanitizeText(lookup.ticket.subject, locale) : pick(locale, "未命名工单", "Untitled ticket")}</strong></span><HubSpotStageBadge stage={lookup.ticket.stage} locale={locale} /></div>
             <dl className="hs-facts">
@@ -868,13 +995,12 @@ export function HubSpotBindDialog({ summary, project, languages, locale, localiz
             <Notice tone={historyOnly ? "info" : "warn"} title={modeNote}>
               {!historyOnly && (lookup.ticket.stage === "On Hold" || lookup.ticket.stage === "Rework") ? <p>{pick(locale, "远端当前为外部挂起或外部返修，绑定后会先进入待核对。", "HubSpot currently has the ticket on hold or in rework, so it starts in review after linking.")}</p> : null}
             </Notice>
-            {lookup.overrideReview && <Notice tone="warn" title={pick(locale, "墓碑复核：以下别名曾被删除，确认后将解除墓碑", "Tombstone review: these aliases were deleted and will be restored")}>
+            {lookup.overrideReview && <Notice tone="warn" title={pick(locale, "以下工单编号曾被删除，确认后将恢复关联", "These ticket IDs were deleted. Confirming restores their links")}>
               <ul className="hs-remaining">{lookup.overrideReview.aliases.filter(alias => alias.deletedAt).map(alias => <li key={alias.externalId} className="hs-num">#{alias.externalId} · {hubspotDate(alias.deletedAt)}</li>)}</ul></Notice>}
-            {expired ? <Notice tone="warn" alert title={pick(locale, "核对凭证已过期，请重新查询。", "The check expired. Look the ticket up again.")} />
-              : <p className="hs-muted hs-num">{pick(locale, `核对凭证有效至 ${new Date(lookup.expiresAt).toISOString().slice(11, 16)} UTC`, `Check valid until ${new Date(lookup.expiresAt).toISOString().slice(11, 16)} UTC`)}</p>}
+            {expired ? <Notice tone="warn" alert title={pick(locale, "确认时间已过，请重新查询。", "The check expired. Look the ticket up again.")} />
+              : <p className="hs-muted hs-num">{pick(locale, `请在 ${confirmBy}（当前时区）前完成确认，超时需重新查询`, `Confirm by ${confirmBy} (local time), or look up the ticket again`)}</p>}
             <label className="hs-check"><input type="checkbox" checked={ack} disabled={expired} onChange={event => setAck(event.target.checked)} />
-              <span>{historyOnly ? pick(locale, "我已核对客户、管线、阶段与绑定范围。仅建立历史关联，不进入受理队列，不写回阶段。", "I checked the customer, pipeline, stage and scope. This creates a historical link only — no intake, no stage writeback.")
-                : pick(locale, "我已核对客户、管线、阶段与绑定范围。确认关联此活跃工单；它不进入受理队列，后续最终交付且客户已验收后可触发 Completed 结单写回。", "I checked the customer, pipeline, stage and scope. I am linking an active ticket; it stays out of intake, and a later final delivery with customer acceptance can trigger the Completed writeback.")}</span></label>
+              <span>{pick(locale, "我已核对客户、管线、阶段与关联范围。仅关联已有项目，不会重复生成待受理需求。", "I checked the customer, pipeline, stage and scope. This links the existing project without creating another intake request.")}</span></label>
           </div>}
         </div></li>
     </ol>

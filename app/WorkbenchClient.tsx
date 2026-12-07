@@ -41,7 +41,7 @@ import DialogSections from "./DialogSections";
 import ConfirmationDialog from "./ConfirmationDialog";
 import TemporaryCredentialCopy from "./TemporaryCredentialCopy";
 import { confirmPlatformToken } from "../lib/platform-sync";
-import ProjectManagementWorkspace, { ProjectFileActions } from "./ProjectManagementWorkspace";
+import ProjectManagementWorkspace, { ProjectModal, ProjectFileActions } from "./ProjectManagementWorkspace";
 import { VideoAspect } from "./VideoAspect";
 import EditorTaskWorkspace from "./EditorTaskWorkspace";
 import DeseretProductionPanel from "./DeseretProductionPanel";
@@ -49,7 +49,7 @@ import EditorTaskList, {type EditorTaskListSnapshot} from "./EditorTaskList";
 import MfaSettings from "./MfaSettings";
 import { workspaceFetch as fetch, tabHeaders, mayRestoreTabSession, tabRestoreHeaderOptions, confirmTabSession, releaseClosingTab, flushClosingTab, resetTabSession } from "../lib/tab-session";
 import { browserRecoveryKey } from "../lib/browser-recovery";
-import { accountDisplayName, applyNameTranslation, businessTitle, customerFeedbackSummary, languageLabel, eventLabel } from "../lib/business-locale";
+import { accountDisplayName, applyNameTranslation, businessTitle, customerFeedbackSummary, languageLabel, eventLabel, selectableLanguageCode } from "../lib/business-locale";
 import NameTranslations from "./NameTranslations";
 import BusinessText, { BusinessTextProvider } from "./BusinessText";
 import { fileCategoryView } from "../lib/file-categories";
@@ -58,9 +58,12 @@ import { ReportedTaskProgress } from "./DailyProductionProgress";
 import { editorStageLabel, editorUploadLabel, isDeseretSubmissionOpen, type EditorProductionPhase } from "../lib/deseret-editor-stage";
 import ProductionWorkspace, { openProductionWorkspace } from "./ProductionWorkspace";
 import OperationDialog from "./OperationDialog";
+import RequestDocumentPicker from "./RequestDocumentPicker";
+import { VideoPlanEditor, newVideoPlan, serializeVideoPlans, projectLanguageOptions, type VideoPlanDraft } from "./VideoPlanEditor";
 import ProjectFormDialog from "./ProjectFormDialog";
 import type { HubSpotPlatformSummary } from "../lib/hubspot-contract";
-import { HubSpotAcceptanceScope, HubSpotBriefNotice, HubSpotIntakePanel, HubSpotLinkActions, HubSpotProjectLinks, HubSpotReviseDialog, canReviseSubmitted, hubspotAcceptance, hubspotAcceptancePayload, hubspotActive, hubspotLinkForRequest, hubspotRequestsNavEnabled, hubspotSanitizeText, useHubSpotDelivery, type HubSpotAcceptanceValue } from "./HubSpotPanels";
+import { isDeseretIntakeRow, pmIntakeQueue, type DeseretIntakeRow } from "../lib/intake-queue";
+import { HubSpotAcceptanceScope, HubSpotBriefNotice, HubSpotIntakePanel, HubSpotLinkActions, HubSpotProjectLinks, HubSpotRequestComparison, HubSpotReviseDialog, hubspotIntakeHint, canReviseSubmitted, hubspotAcceptance, hubspotAcceptancePayload, hubspotActive, hubspotDeliveryConfirmNote, hubspotIntakeActive, hubspotLinkForRequest, localizeHubSpotDeliveryError, hubspotRequestsNavEnabled, hubspotSanitizeText, useHubSpotDelivery, type HubSpotAcceptanceValue } from "./HubSpotPanels";
 import { type ProgressTask } from "./UploadProgressDialog";
 import { uploadErrorForStaff } from "../lib/production-workspace-errors";
 import UploadFeedback from "./UploadFeedback";
@@ -270,7 +273,7 @@ const text = {
     workspace: "工作台",
     dashboard: "概览",
     customers: "客户管理",
-    requests: "项目立项",
+    requests: "我的制作需求",
     projects: "项目管理",
     types: "项目类型",
     standards: "客户素材标准",
@@ -438,7 +441,7 @@ const text = {
     workspace: "Workspace",
     dashboard: "Overview",
     customers: "Customers",
-    requests: "Project intake",
+    requests: "My project requests",
     projects: "Projects",
     types: "Project types",
     standards: "Client material standards",
@@ -729,6 +732,9 @@ function localizedError(message: string, locale: Locale) {
   if (locale === "en") return message;
   // UI success notices and already-localized errors are not English errors.
   if (/\p{Script=Han}/u.test(message)) return message;
+  // HubSpot close refusals first: their wording would otherwise match generic terms such as "required".
+  const hubspotDeliveryError = localizeHubSpotDeliveryError(message, locale);
+  if (hubspotDeliveryError) return hubspotDeliveryError;
   const mappings: Array<[string, string]> = [
     ["choose an active assignee", "请选择启用中的负责人。"],
     ["invalid assignment selection", "人员安排选择无效，请重新核对。"],
@@ -1246,6 +1252,8 @@ function languageRequirement(language: Row | null | undefined) {
     "Arabic",
     "英语",
     "英语（美国）",
+    "英语（英国）",
+    "English (UK)",
     "中文",
     "马来语",
     "泰语",
@@ -1290,28 +1298,6 @@ const customerIndustryOptions = [
   ["Healthcare", "医疗健康"],
   ["Education", "教育"],
   ["Other", "其他"],
-] as const;
-const projectLanguageOptions = [
-  ["en-GB", "英语", "English"],
-  ["en-US", "英语（美国）", "English (US)"],
-  ["zh-CN", "中文", "Chinese"],
-  ["ms-MY", "马来语", "Bahasa Melayu"],
-  ["th-TH", "泰语", "Thai"],
-  ["id-ID", "印度尼西亚语", "Indonesian"],
-  ["vi-VN", "越南语", "Vietnamese"],
-  ["ja-JP", "日语", "Japanese"],
-  ["ko-KR", "韩语", "Korean"],
-  ["yue-HK", "粤语", "Cantonese"],
-  ["es-ES", "西班牙语", "Spanish"],
-  ["pt-BR", "葡萄牙语", "Portuguese"],
-  ["ar-SA", "阿拉伯语", "Arabic"],
-  ["zh-TW", "繁体中文", "Chinese (Traditional)"],
-  ["es-419", "西班牙语（拉丁美洲）", "Spanish (Latin America)"],
-  ["fr-FR", "法语", "French"],
-  ["de-DE", "德语", "German"],
-  ["it-IT", "意大利语", "Italian"],
-  ["ar", "阿拉伯语（未指定地区）", "Arabic (Unspecified region)"],
-  ["hi-IN", "印地语", "Hindi"],
 ] as const;
 const localizedDirectories: Record<Locale, string[]> = {
   zh: ["客户资料", "客户素材", "项目制作", "质检", "客户交付"],
@@ -1601,10 +1587,10 @@ function Mark() {
     </span>
   );
 }
-function Status({ value, locale }: { value: unknown; locale: Locale }) {
+function Status({ value, locale, label }: { value: unknown; locale: Locale; label?: string }) {
   return (
     <span className={`status ${statusTone(value)}`}>
-      {labelStatus(value, locale)}
+      {label ?? labelStatus(value, locale)}
     </span>
   );
 }
@@ -1733,31 +1719,6 @@ function DragFilePicker({
   </div>;
 }
 
-
-function MultiDragFilePicker({
-  files,
-  onFiles,
-  locale,
-  accept,
-  disabled = false,
-}: {
-  files: File[];
-  onFiles: (files: File[]) => void;
-  locale: Locale;
-  accept?: string;
-  disabled?: boolean;
-}) {
-  const addFiles = (incoming: File[]) => {
-    if (disabled) return;
-    const next = [...files];
-    for (const file of incoming) if (!next.some(item=>item.name===file.name&&item.size===file.size&&item.lastModified===file.lastModified)) next.push(file);
-    onFiles(next);
-  };
-  return <div className="request-document-picker">
-    <UploadDropzone locale={locale} multiple accept={accept} maxBytes={25*1024*1024} disabled={disabled} onFiles={addFiles} title={locale==="zh"?"拖拽完整需求文档到这里，或点击选择":"Drop full requirement documents here, or click to browse"} hint={locale==="zh"?"可多选；单个文件不超过 25 MB":"Multiple files supported; 25 MB maximum per file"}/>
-    <UploadQueue locale={locale} items={files.map((file,index)=>({id:String(index),name:file.name,size:file.size,progress:0,phase:"queued"}))} describe={()=>locale==="zh"?"待上传":"Ready to upload"} remove={disabled?undefined:id=>onFiles(files.filter((_,index)=>String(index)!==id))}/>
-  </div>;
-}
 
 const baseNav = [
   "dashboard",
@@ -2444,8 +2405,8 @@ function Dashboard({
     const stages = [
       {
         value: languageWorkflowCount("待补充资料"),
-        label: locale === "zh" ? "历史待补资料" : "Legacy materials needed",
-        hint: locale === "zh" ? "历史项目状态" : "Legacy project status",
+        label: locale === "zh" ? "待补充资料" : "Needs info",
+        hint: locale === "zh" ? "项目需求状态" : "Project request status",
         target: "",
       },
       {
@@ -3146,7 +3107,7 @@ function newSalesProjectBrief(index = 0): SalesProjectBriefDraft {
     name: "",
     requirements: "",
     dueDate: "",
-    languages: ["en-GB"],
+    languages: ["en-US"],
     documents: [],
   };
 }
@@ -3158,7 +3119,7 @@ function requestProjectBrief(request: Row): SalesProjectBriefDraft {
     name: s(request.title),
     requirements: s(request.requirements),
     dueDate: s(request.due_date).slice(0, 10),
-    languages: parseJson<string[]>(request.language_codes, ["en-GB"]),
+    languages: parseJson<string[]>(request.language_codes, ["en-US"]),
   };
 }
 
@@ -3300,7 +3261,7 @@ function SalesProjectBriefEditor({
                     : "Optional; drag-and-drop supported. The PM can use Zhipu before creating video tasks."}
                 </small>
               </div>
-              <MultiDragFilePicker
+              <RequestDocumentPicker
                 files={project.documents}
                 onFiles={(documents) => update(project.id, { documents })}
                 locale={locale}
@@ -3612,6 +3573,58 @@ function ClientModal({
     </div>
   );
 }
+
+const uploadRequestDocuments = async (
+  requestId: string,
+  documents: File[],
+) => {
+  let uploaded = 0;
+  for (const file of documents) {
+    const data = new FormData();
+    data.set("requestId", requestId);
+    data.set("file", file);
+    try {
+      const response = await uploadWithFeedback("/api/request-documents", {
+        method: "POST",
+        body: data,
+      }, file);
+      if (!response.ok) return { uploaded, failed: documents.length - uploaded };
+      uploaded += 1;
+    } catch { return { uploaded, failed: documents.length - uploaded }; }
+  }
+  return { uploaded, failed: 0 };
+};
+const createProjectBrief = async (
+  platform: Pick<Platform, "hubspot">,
+  actResult: (action: string, payload: Record<string, string>) => Promise<Row | null>,
+  clientId: string,
+  project: SalesProjectBriefDraft,
+  request?: Row | null,
+) => {
+  const result = await actResult(
+    request
+      ? "sales.project_request.resubmit"
+      : "sales.project_request.create",
+    {
+      requestId: request ? s(request.id) : "",
+      expectedRevision: request ? s(request.revision || 1) : "",
+      clientId,
+      name: project.name.trim(),
+      requirements: project.requirements.trim(),
+      dueDate: project.dueDate,
+      languages: JSON.stringify(project.languages),
+      videos: "[]",
+      changeNotes: (project.changeNotes || "").trim(),
+      ...(!request && hubspotIntakeActive(platform.hubspot) ? { source: "hubspot" } : {}),
+    },
+  );
+  if (!result) return { ok: false, uploaded: 0, failed: 0 };
+  const requestId = s(result.requestId || request?.id);
+  const uploads = requestId
+    ? await uploadRequestDocuments(requestId, project.documents)
+    : { uploaded: 0, failed: project.documents.length };
+  return { ok: true, ...uploads };
+};
 
 function SalesProjectBriefModal({
   locale,
@@ -4049,53 +4062,6 @@ function CustomersPage({
   const filteredIds = new Set(rows.map(item => s(item.id)));
   const hiddenSelectedCount = selectedRows.filter(item => !filteredIds.has(s(item.id))).length;
   const exportRows = selectedRows.length ? selectedRows : rows;
-  const uploadRequestDocuments = async (
-    requestId: string,
-    documents: File[],
-  ) => {
-    let uploaded = 0;
-    for (const file of documents) {
-      const data = new FormData();
-      data.set("requestId", requestId);
-      data.set("file", file);
-      const response = await uploadWithFeedback("/api/request-documents", {
-        method: "POST",
-        body: data,
-      }, file);
-      if (!response.ok) return { uploaded, failed: documents.length - uploaded };
-      uploaded += 1;
-    }
-    return { uploaded, failed: 0 };
-  };
-  const createProjectBrief = async (
-    clientId: string,
-    project: SalesProjectBriefDraft,
-    request?: Row | null,
-  ) => {
-    const result = await actResult(
-      request
-        ? "sales.project_request.resubmit"
-        : "sales.project_request.create",
-      {
-        requestId: request ? s(request.id) : "",
-        expectedRevision: request ? s(request.revision || 1) : "",
-        clientId,
-        name: project.name.trim(),
-        requirements: project.requirements.trim(),
-        dueDate: project.dueDate,
-        languages: JSON.stringify(project.languages),
-        videos: "[]",
-        changeNotes: (project.changeNotes || "").trim(),
-        ...(!request && hubspotActive(platform.hubspot) ? { source: "hubspot" } : {}),
-      },
-    );
-    if (!result) return { ok: false, uploaded: 0, failed: 0 };
-    const requestId = s(result.requestId || request?.id);
-    const uploads = requestId
-      ? await uploadRequestDocuments(requestId, project.documents)
-      : { uploaded: 0, failed: project.documents.length };
-    return { ok: true, ...uploads };
-  };
   const submit = async (
     payload: Record<string, string>,
     projects: SalesProjectBriefDraft[],
@@ -4158,7 +4124,7 @@ function CustomersPage({
   };
   const submitExistingProject = async (project: SalesProjectBriefDraft) => {
     if (!intakeClient) return false;
-    const result = await createProjectBrief(
+    const result = await createProjectBrief(platform, actResult,
       s(intakeClient.id),
       project,
       intakeRequest,
@@ -4530,7 +4496,7 @@ function CustomersPage({
                             {locale === "zh" ? "查看详情" : "View details"}
                           </button>
                         )}
-                        {isSales && hubspotActive(platform.hubspot) && s(item.status).toLowerCase() !== "disabled" && item.owner_email === platform.account.email ? (
+                        {isSales && hubspotIntakeActive(platform.hubspot) && s(item.status).toLowerCase() !== "disabled" && item.owner_email === platform.account.email ? (
                           <button className="row-action" onClick={() => { setIntakeClient(item); setIntakeRequest(null); }}>
                             {locale === "zh" ? "新建项目需求" : "New project request"}
                           </button>
@@ -4588,19 +4554,6 @@ function CustomersPage({
     </>
   );
 }
-type VideoPlanDraft = {
-  id: string;
-  name: string;
-  nameZh: string;
-  nameEn: string;
-  brief: string;
-  durationSeconds: string;
-  aspectRatio: string;
-  priority: string;
-  dueDate: string;
-  languages: string[];
-};
-
 type PlanningDraft = {
   videos: VideoPlanDraft[]; projectDueDate: string; priority: string; notes: string;
   decisions: Record<string, ReviewDecision>; analysisToken: string; version: number; dirty: boolean;
@@ -4623,24 +4576,9 @@ function readPlanningDrafts(key: string): Record<string, PlanningDraft> {
   } catch { return {}; }
 }
 
-function newVideoPlan(index = 0): VideoPlanDraft {
-  return {
-    id: `video-plan-${Date.now()}-${index}`,
-    name: "",
-    nameZh: "",
-    nameEn: "",
-    brief: "",
-    durationSeconds: "",
-    aspectRatio: "16:9",
-    priority: "standard",
-    dueDate: "",
-    languages: ["en-GB"],
-  };
-}
-
 function requestVideoPlans(value: unknown): VideoPlanDraft[] {
   const rows = parseJson<Array<Record<string, unknown>>>(value, []);
-  if (!rows.length) return [newVideoPlan()];
+  if (!rows.length) return [newVideoPlan(0, ["en-US"])];
   return rows.map((item, index) => ({
     ...newVideoPlan(index),
     id: `video-plan-${Date.now()}-${index}`,
@@ -4654,21 +4592,7 @@ function requestVideoPlans(value: unknown): VideoPlanDraft[] {
     dueDate: s(item.dueDate).slice(0, 10),
     languages: Array.isArray(item.languages)
       ? item.languages.map(String)
-      : ["en-GB"],
-  }));
-}
-
-function serializeVideoPlans(videos: VideoPlanDraft[]) {
-  return videos.map((video) => ({
-    name: video.name,
-    nameZh: video.nameZh,
-    nameEn: video.nameEn,
-    brief: video.brief,
-    durationSeconds: video.durationSeconds,
-    aspectRatio: video.aspectRatio,
-    priority: video.priority,
-    dueDate: video.dueDate,
-    languages: video.languages,
+      : ["en-US"],
   }));
 }
 
@@ -4690,15 +4614,7 @@ function analysisVideoPlans(
       const languages = [
         ...new Set(
           rawLanguages
-            .map((raw) => {
-              const normalized = raw.trim().toLowerCase();
-              return projectLanguageOptions.find(
-                ([code, zh, en]) =>
-                  code.toLowerCase() === normalized ||
-                  zh.toLowerCase() === normalized ||
-                  en.toLowerCase() === normalized,
-              )?.[0];
-            })
+            .map(selectableLanguageCode)
             .filter((value) => value !== undefined),
         ),
       ];
@@ -4731,158 +4647,6 @@ function analysisVideoPlans(
       };
     })
     .filter((item): item is VideoPlanDraft => Boolean(item));
-}
-
-function VideoPlanEditor({
-  locale,
-  videos,
-  onChange,
-  single = false,
-}: {
-  locale: Locale;
-  videos: VideoPlanDraft[];
-  onChange: (videos: VideoPlanDraft[]) => void;
-  single?: boolean;
-}) {
-  const update = (id: string, patch: Partial<VideoPlanDraft>) =>
-    onChange(videos.map((video) => (video.id === id ? { ...video, ...patch } : video)));
-  return (
-    <section className="video-plan-editor full-field">
-      <header>
-        <div>
-          <strong>{locale === "zh" ? "视频清单" : "Video list"}</strong>
-          <p>
-            {locale === "zh"
-              ? "每个视频可设置不同语言、截止日期和优先级，后续独立制作与质检。"
-              : "Each video can have its own languages, due date and priority, and is produced and reviewed independently."}
-          </p>
-        </div>
-        {!single ? (
-          <button
-            type="button"
-            className="secondary-button compact-button"
-            onClick={() => onChange([...videos, newVideoPlan(videos.length)])}
-          >
-            ＋ {locale === "zh" ? "添加视频" : "Add video"}
-          </button>
-        ) : null}
-      </header>
-      <div className="video-plan-list">
-        {videos.map((video, index) => (
-          <article className="video-plan-card" key={video.id}>
-            <div className="video-plan-card-heading">
-              <span>{locale === "zh" ? `视频 ${index + 1}` : `Video ${index + 1}`}</span>
-              {!single && videos.length > 1 ? (
-                <button
-                  type="button"
-                  className="danger-text"
-                  onClick={() => onChange(videos.filter((item) => item.id !== video.id))}
-                >
-                  {locale === "zh" ? "移除" : "Remove"}
-                </button>
-              ) : null}
-            </div>
-            <div className="video-plan-fields">
-              <label>
-                <span>{locale === "zh" ? "视频名称 *" : "Video name *"}</span>
-                <input
-                  value={video.name}
-                  onChange={(event) => update(video.id, { name: event.target.value })}
-                  required
-                />
-              </label>
-              <label>
-                <span>{locale === "zh" ? "中文名称" : "Chinese name"}</span>
-                <input
-                  value={video.nameZh}
-                  onChange={(event) => update(video.id, { nameZh: event.target.value })}
-                  placeholder={locale === "zh" ? "可自动生成" : "Generated if blank"}
-                />
-              </label>
-              <label>
-                <span>{locale === "zh" ? "英文名称" : "English name"}</span>
-                <input
-                  value={video.nameEn}
-                  onChange={(event) => update(video.id, { nameEn: event.target.value })}
-                  placeholder={locale === "zh" ? "可自动生成" : "Generated if blank"}
-                />
-              </label>
-              <label>
-                <span>{locale === "zh" ? "时长（秒）" : "Duration (seconds)"}</span>
-                <input
-                  type="number"
-                  min="1"
-                  max="86400"
-                  value={video.durationSeconds}
-                  onChange={(event) => update(video.id, { durationSeconds: event.target.value })}
-                />
-              </label>
-              <label>
-                <span>{locale === "zh" ? "画幅" : "Aspect ratio"}</span>
-                <SelectControl locale={locale}
-                  value={video.aspectRatio}
-                  onChange={(event) => update(video.id, { aspectRatio: event.target.value })}
-                >
-                  {["16:9", "9:16", "1:1", "4:5", "21:9"].map((ratio) => (
-                    <option key={ratio}>{ratio}</option>
-                  ))}
-                </SelectControl>
-              </label>
-              <label>
-                <span>{locale === "zh" ? "优先级" : "Priority"}</span>
-                <SelectControl locale={locale}
-                  value={video.priority}
-                  onChange={(event) => update(video.id, { priority: event.target.value })}
-                >
-                  <option value="standard">{locale === "zh" ? "普通" : "Standard"}</option>
-                  <option value="high">{locale === "zh" ? "高" : "High"}</option>
-                  <option value="urgent">{locale === "zh" ? "紧急" : "Urgent"}</option>
-                </SelectControl>
-              </label>
-              <label>
-                <span>{locale === "zh" ? "截止日期" : "Due date"}</span>
-                <input
-                  type="date"
-                  min={new Date().toISOString().slice(0, 10)}
-                  value={video.dueDate}
-                  onChange={(event) => update(video.id, { dueDate: event.target.value })}
-                />
-              </label>
-              <label className="video-brief-field">
-                <span>{locale === "zh" ? "该视频需求" : "Video brief"}</span>
-                <textarea
-                  rows={2}
-                  value={video.brief}
-                  onChange={(event) => update(video.id, { brief: event.target.value })}
-                />
-              </label>
-            </div>
-            <fieldset className="video-language-picker">
-              <legend>{locale === "zh" ? "语言版本 *" : "Language versions *"}</legend>
-              <div>
-                {projectLanguageOptions.map(([code, zh, en]) => (
-                  <label key={code}>
-                    <input
-                      type="checkbox"
-                      checked={video.languages.includes(code)}
-                      onChange={(event) =>
-                        update(video.id, {
-                          languages: event.target.checked
-                            ? [...video.languages, code]
-                            : video.languages.filter((item) => item !== code),
-                        })
-                      }
-                    />
-                    <span>{locale === "zh" ? zh : en}</span>
-                  </label>
-                ))}
-              </div>
-            </fieldset>
-          </article>
-        ))}
-      </div>
-    </section>
-  );
 }
 
 function ProjectEditModal({
@@ -5038,7 +4802,48 @@ function downloadProjectExport(rows: Row[], locale: Locale) {
   URL.revokeObjectURL(url);
 }
 
-function ProjectRequestsPage({
+/** A Deseret Book project in the PM intake queue (D-IA-2). Intake itself stays on the project's publisher tab. */
+function DeseretIntakeTableRow({ item, platform, locale, open, languages }: {
+  item: DeseretIntakeRow; platform: Platform; locale: Locale; open: () => void; languages: string[];
+}) {
+  const zh = locale === "zh";
+  const videos = platform.videos.filter(video => s(video.project_id) === item.project_id);
+  const label = ({
+    submitted: zh ? "待受理" : "Pending intake",
+    needs_supplement: zh ? "待出版社补充" : "Awaiting publisher materials",
+    accepted: zh ? "已受理" : "Accepted",
+  } as Record<string, string>)[item.status];
+  const owner = s(item.project_owner_name || item.project_owner_email);
+  const action = item.status === "submitted" ? (zh ? "去受理" : "Review intake") : (zh ? "查看" : "View");
+  return (
+    <tr className="deseret-intake-row" tabIndex={0} onClick={open}
+      onKeyDown={event => { if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); open(); } }}>
+      <td>
+        <strong><BusinessText value={localizedVideoTitle({ name: item.title, name_zh: item.title_zh, name_en: item.title_en }, locale)} /></strong>
+        <span className="intake-source request-source-tag">Deseret Book</span>
+        <small>{owner ? `${zh ? "负责人：" : "Owner: "}${owner}` : (zh ? "未指定负责人" : "No owner assigned")}</small>
+      </td>
+      <td>{s(item.client_name)}<small>{s(item.sales_name || item.sales_email)}</small></td>
+      <td>
+        <div className="request-task-summary"><strong>{zh ? `${videos.length} 个视频 · 出版社已拆分` : `${videos.length} video(s) · planned by publisher`}</strong></div>
+        <div className="request-language-list compact">{languages.map(name => <span key={name}>{name}</span>)}</div>
+      </td>
+      <td>
+        <span className={isPastDue(item.due_date, item.status === "accepted" ? "已交付" : "") ? "overdue-date" : ""}>{formatDate(item.due_date, locale)}</span>
+        <small>{formatDate(item.updated_at, locale)} {zh ? "更新" : "updated"}</small>
+      </td>
+      <td>{item.status === "inactive" ? <Status value={item.project_status} locale={locale} /> : <Status value={item.status} locale={locale} label={label} />}</td>
+      <td><div className="table-actions"><button className={item.status === "submitted" ? "row-action" : undefined} onClick={event => { event.stopPropagation(); open(); }}>{action}</button></div></td>
+    </tr>
+  );
+}
+
+function salesBriefClients(platform: Pick<Platform, "account" | "permissions" | "clients" | "hubspot">) {
+  if (platform.account.access !== "client" || !platform.permissions["requests.create"] || !hubspotIntakeActive(platform.hubspot)) return [];
+  return platform.clients.filter(client => client.status !== "Disabled" && client.owner_email === platform.account.email);
+}
+
+export function ProjectRequestsPage({
   platform,
   locale,
   act,
@@ -5046,8 +4851,8 @@ function ProjectRequestsPage({
   refresh,
   toast,
   onOpen,
-  createOnly = false,
-  onCloseCreate,
+  onOpenPublisher,
+  embedded = false,
 }: {
   platform: Platform;
   locale: Locale;
@@ -5059,13 +4864,17 @@ function ProjectRequestsPage({
   refresh: () => void;
   toast: (message: string, kind?: "success" | "error") => void;
   onOpen: (id: string) => void;
-  createOnly?: boolean;
-  onCloseCreate?: () => void;
+  /** Rendered inside the PM project-management section; the host owns the page heading (TECH_SPEC §7.1). */
+  embedded?: boolean;
+  /** Opens a Deseret Book project on its publisher-brief tab (D-IA-2). */
+  onOpenPublisher?: (projectId: string) => void;
 }) {
   const t = text[locale];
   const sales = platform.account.access === "client";
+  // PM queue merges Deseret Book intake with project_requests (TECH_SPEC §7.1, D-IA-2); Sales sees only own requests.
+  const queue = sales ? platform.projectRequests : pmIntakeQueue(platform.projectRequests, platform.projects, platform.languages);
   const [deleteRequest, setDeleteRequest] = useState<Row | null>(null);
-  const [formMode, setFormMode] = useState<"new" | "edit" | null>(createOnly ? "new" : null);
+  const [editingRequest, setEditingRequest] = useState(false);
   const [selectedId, setSelectedId] = useState("");
   const [decision, setDecision] = useState<"accept" | "return" | null>(null);
   const [saving, setSaving] = useState(false);
@@ -5074,7 +4883,10 @@ function ProjectRequestsPage({
     "analyze" | "confirm" | null
   >(null);
   const [requestDocuments, setRequestDocuments] = useState<File[]>([]);
-  const [formClientId, setFormClientId] = useState("");
+  const [briefTarget, setBriefTarget] = useState<string | null>(null);
+  const eligibleClients = salesBriefClients(platform);
+  const briefClient = eligibleClients.find(client => client.id === briefTarget);
+  if (briefTarget !== null && (!eligibleClients.length || (briefTarget && !briefClient))) setBriefTarget(null);
   const [languageError, setLanguageError] = useState("");
   const [requestVideos, setRequestVideos] = useState<VideoPlanDraft[]>([
     newVideoPlan(),
@@ -5110,7 +4922,7 @@ function ProjectRequestsPage({
   const translationRefresh = useRef(refresh);
   useEffect(() => { translationRefresh.current = refresh; }, [refresh]);
   const [translationRetry, setTranslationRetry] = useState(0);
-  const [tab, setTab] = useState("all");
+  const [tab, setTab] = useState(sales ? "all" : "submitted");
   const [query, setQuery] = useState("");
   const [clientFilter, setClientFilter] = useState("");
   const [salesFilter, setSalesFilter] = useState("");
@@ -5119,6 +4931,12 @@ function ProjectRequestsPage({
   const [sortBy, setSortBy] = useState("updated-desc");
   const selected =
     platform.projectRequests.find((item) => s(item.id) === selectedId) ?? null;
+  const selectedLink = selected && hubspotLinkForRequest(platform.hubspot, selected.id);
+  const linkedProject = selected && platform.projects.find(project => project.id === (selected.project_id || selectedLink?.projectId));
+  // One label for the sticky footer submit and the planning guidance that points to it.
+  const acceptRequestLabel = locale === "zh"
+    ? (selected?.project_id ? "受理需求并更新项目与任务" : "受理需求并创建项目与视频任务")
+    : (selected?.project_id ? "Accept & update project and tasks" : "Accept & create project and video tasks");
   const returned = (item: Row) =>
     ["rejected", "needs_supplement"].includes(s(item.status));
   const requestStatus = (value: unknown, mode?: unknown) => {
@@ -5138,7 +4956,7 @@ function ProjectRequestsPage({
     return (
       (
         {
-          submitted: "Pending review",
+          submitted: "Pending intake",
           accepted: "Accepted",
           rejected: "More information needed",
           needs_supplement: "More information needed",
@@ -5147,19 +4965,10 @@ function ProjectRequestsPage({
     );
   };
   const languageLabels = (value: unknown) =>
-    parseJson<string[]>(value, []).map(
-      (code) =>
-        projectLanguageOptions.find(([item]) => item === code)?.[
-          locale === "zh" ? 1 : 2
-        ] ?? code,
-    );
+    parseJson<string[]>(value, []).map((code) => languageLabel(code, "", locale));
   const decisionNote = (value: unknown) => {
     const note = s(value);
-    if (locale === "zh") {
-      if (note === "Accepted") return "已受理";
-      if (note === "Requirements confirmed for linked project")
-        return "关联项目需求已确认";
-    }
+    if (["Accepted", "Requirements confirmed for linked project", "项目负责人直接立项。"].includes(note)) return "";
     return note;
   };
   const matchesTab = (item: Row) =>
@@ -5173,7 +4982,7 @@ function ProjectRequestsPage({
       ? [...new Set(videos.flatMap(video => video.languages || []))]
       : parseJson<string[]>(item.language_codes, []);
   };
-  const visible = platform.projectRequests
+  const visible = queue
     .filter((item) => {
       const due = s(item.due_date).slice(0, 10);
       const overdue = isPastDue(
@@ -5208,11 +5017,11 @@ function ProjectRequestsPage({
       return s(right.updated_at).localeCompare(s(left.updated_at));
     });
   const counts = {
-    submitted: platform.projectRequests.filter(
+    submitted: queue.filter(
       (item) => item.status === "submitted",
     ).length,
-    supplement: platform.projectRequests.filter(returned).length,
-    accepted: platform.projectRequests.filter(
+    supplement: queue.filter(returned).length,
+    accepted: queue.filter(
       (item) => item.status === "accepted",
     ).length,
   };
@@ -5314,13 +5123,20 @@ function ProjectRequestsPage({
   const submittedVideoPlansForRequest = (item: Row) => {
     // Accepted briefs display live video names, including reviewed translations,
     // rather than stale Chinese-only copies from the original intake JSON.
-    const linked = item.status === "accepted" ? platform.videos.filter(video => video.project_id === item.project_id) : [];
+    const projectId = item.status === "accepted" && (item.project_id || hubspotLinkForRequest(platform.hubspot, item.id)?.projectId);
+    const linked = projectId ? platform.videos.filter(video => video.project_id === projectId) : [];
     if (linked.length) return linked.map(video => ({ ...newVideoPlan(),
       id: s(video.id), name: s(video.source_name || video.name), nameZh: s(video.name_zh), nameEn: s(video.name_en),
+      durationSeconds: s(video.duration_seconds),
+      aspectRatio: s(video.aspect_ratio),
+      priority: s(video.priority) || "standard",
+      dueDate: s(video.due_date).slice(0, 10),
+      brief: s(video.specification),
       languages: platform.languages.filter(task => task.video_id === video.id).map(task => s(task.language_code)),
     }));
     return parseJson<Array<Record<string, unknown>>>(item.videos_json, []).length ? requestVideoPlans(item.videos_json) : [];
   };
+  const selectedVideos = selected ? submittedVideoPlansForRequest(selected) : [];
   const storedPlanning = parseJson<Record<string, unknown>>(selected?.planning_json, {});
   const validStoredPlanning = Number(storedPlanning.requestRevision) === n(selected?.revision);
   const analysisToken = analysisReviewToken(selectedAnalysisData);
@@ -5366,19 +5182,16 @@ function ProjectRequestsPage({
       return null;
     } finally { setSaving(false); }
   };
-  const openForm = (mode: "new" | "edit", item?: Row) => {
-    setFormClientId(item ? s(item.client_id) : "");
-    setSelectedId(item ? s(item.id) : "");
-    setFormMode(mode);
+  const openEditForm = (item: Row) => {
+    setSelectedId(s(item.id));
+    setEditingRequest(true);
     setLanguageError("");
     setRequestDocuments([]);
-    setRequestVideos(
-      item ? videoPlansForRequest(item) : [newVideoPlan()],
-    );
+    setRequestVideos(videoPlansForRequest(item));
   };
   const submitRequest = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (saving) return;
+    if (saving || !selected) return;
     const form = new FormData(event.currentTarget);
     const languages = [
       ...new Set(requestVideos.flatMap((video) => video.languages)),
@@ -5396,13 +5209,12 @@ function ProjectRequestsPage({
     }
     setLanguageError("");
     setSaving(true);
-    const edit = formMode === "edit" && selected;
     const result = await actResult(
-      edit ? "sales.project_request.resubmit" : "project.create",
+      "sales.project_request.resubmit",
       {
-        requestId: edit ? s(selected.id) : "",
-        expectedRevision: edit ? s(selected.revision || 1) : "",
-        clientId: s(form.get("clientId")),
+        requestId: s(selected.id),
+        expectedRevision: s(selected.revision || 1),
+        clientId: s(selected.client_id),
         name: s(form.get("name")),
         requirements: s(form.get("requirements")),
         dueDate: s(form.get("dueDate")),
@@ -5438,16 +5250,12 @@ function ProjectRequestsPage({
       }
       refresh();
       setSaving(false);
-      setFormMode(null);
+      setEditingRequest(false);
       setSelectedId("");
       setRequestDocuments([]);
-      const baseMessage = edit
-        ? locale === "zh"
+      const baseMessage = locale === "zh"
           ? `需求单 R${n(selected.revision) + 1} 已重新提交。`
-          : `Request R${n(selected.revision) + 1} resubmitted.`
-        : locale === "zh"
-          ? "项目已创建，可进入项目分配视频任务。"
-          : "Project created. Open it to assign video tasks.";
+          : `Request R${n(selected.revision) + 1} resubmitted.`;
       toast(
         failed
           ? `${baseMessage} ${locale === "zh" ? `${uploaded} 份文档上传成功，${failed} 份失败。` : `${uploaded} document(s) uploaded; ${failed} failed.`}`
@@ -5455,7 +5263,6 @@ function ProjectRequestsPage({
             ? `${baseMessage} ${locale === "zh" ? `${uploaded} 份文档已保存。` : `${uploaded} document(s) saved.`}`
             : baseMessage,
       );
-      if (createOnly) onCloseCreate?.();
       return;
     }
     setSaving(false);
@@ -5650,54 +5457,51 @@ function ProjectRequestsPage({
       );
     }
   };
-  const tabs = [
-    {
-      id: "all",
-      zh: "全部",
-      en: "All",
-      count: platform.projectRequests.length,
-    },
-    { id: "submitted", zh: "历史待受理", en: "Legacy pending", count: counts.submitted },
-    {
-      id: "supplement",
-      zh: "历史待补充",
-      en: "Legacy needs info",
-      count: counts.supplement,
-    },
-    { id: "accepted", zh: "已立项", en: "Projects created", count: counts.accepted },
+  const allTab = { id: "all", zh: "全部", en: "All", count: queue.length };
+  const submittedTab = { id: "submitted", zh: "待受理需求", en: "Pending intake", count: counts.submitted };
+  const supplementTab = { id: "supplement", zh: "待补充资料", en: "Needs information", count: counts.supplement };
+  const acceptedTab = {
+    id: "accepted",
+    zh: sales ? "已立项需求" : "历史已立项",
+    en: sales ? "Accepted requests" : "Accepted archive",
+    count: counts.accepted,
+  };
+  const tabs = sales
+    ? [allTab, submittedTab, supplementTab, acceptedTab]
+    : [submittedTab, supplementTab, acceptedTab, allTab];
+  const summaryCards = [
+    sales ? { ...submittedTab, zh: "待负责人受理", en: "Awaiting PM review" } : submittedTab,
+    supplementTab,
+    acceptedTab,
   ];
   return (
     <>
-      {!createOnly && <>
-      <Heading
+      {!embedded && <Heading
         locale={locale}
         title={t.requests}
-        action={!sales && platform.permissions["projects.manage"] ? <button className="primary-button" onClick={() => openForm("new")}>{locale === "zh" ? "新增项目" : "Create project"}</button> : undefined}
-      />
+        action={eligibleClients.length > 0 ? <button className="primary-button" onClick={() => setBriefTarget(eligibleClients.length === 1 ? s(eligibleClients[0].id) : "")}>{locale === "zh" ? "新建需求" : "New request"}</button> : undefined}
+      />}
+      {briefTarget === "" && eligibleClients.length > 0 && <ProjectModal title={locale === "zh" ? "选择客户" : "Choose a customer"} onClose={() => setBriefTarget(null)}>
+        <label>{t.customer}<SelectControl locale={locale} value="" onChange={e => setBriefTarget(e.target.value)}>
+          <option value="">{t.select}</option>{eligibleClients.map(client => <option key={s(client.id)} value={s(client.id)}>{s(client.name)}</option>)}
+        </SelectControl></label></ProjectModal>}
+      {briefClient && <SalesProjectBriefModal key={s(briefClient.id)} client={briefClient} hubspot={platform.hubspot} locale={locale}
+        close={() => setBriefTarget(null)} submit={async project => {
+          const result = await createProjectBrief(platform, actResult, s(briefClient.id), project);
+          if (!result.ok) return false;
+          refresh();
+          toast(result.failed ? (locale === "zh" ? `需求已提交，${result.failed} 份附件上传失败。` : `Request submitted. ${result.failed} attachments failed.`) :
+            (locale === "zh" ? "需求已提交给项目负责人。" : "Request submitted to the project manager."));
+          return true;
+        }} />}
       <HubSpotIntakePanel summary={platform.hubspot} clients={platform.clients} locale={locale} refresh={refresh} localize={message => localizedError(message, locale)} showStaging={!sales} />
       <section className="request-summary-grid">
-        <article>
-          <span>
-            {sales
-              ? locale === "zh"
-                ? "历史待项目负责人处理"
-                : "Legacy awaiting PM"
-              : locale === "zh"
-                ? "历史待我受理"
-                : "Legacy awaiting me"}
-          </span>
-          <strong>{counts.submitted}</strong>
-        </article>
-        <article>
-          <span>
-            {locale === "zh" ? "历史待销售补充" : "Legacy awaiting sales update"}
-          </span>
-          <strong>{counts.supplement}</strong>
-        </article>
-        <article>
-          <span>{locale === "zh" ? "已创建项目" : "Projects created"}</span>
-          <strong>{counts.accepted}</strong>
-        </article>
+        {summaryCards.map(card => (
+          <article key={card.id}>
+            <span>{locale === "zh" ? card.zh : card.en}</span>
+            <strong>{card.count}</strong>
+          </article>
+        ))}
       </section>
       <Panel dataList
         title={
@@ -5706,8 +5510,8 @@ function ProjectRequestsPage({
               ? "客户项目资料"
               : "Customer project briefs"
             : locale === "zh"
-              ? "客户项目立项"
-              : "Customer project intake"
+              ? "客户需求队列"
+              : "Customer request queue"
         }
         meta={`${visible.length}`}
       >
@@ -5716,6 +5520,7 @@ function ProjectRequestsPage({
             <button
               key={item.id}
               className={tab === item.id ? "active" : ""}
+              aria-pressed={tab === item.id}
               onClick={() => setTab(item.id)}
             >
               {locale === "zh" ? item.zh : item.en}
@@ -5758,7 +5563,7 @@ function ProjectRequestsPage({
               <span>{locale === "zh" ? "销售负责人" : "Sales owner"}</span>
               <SelectControl locale={locale} value={salesFilter} onChange={event => setSalesFilter(event.target.value)}>
                 <option value="">{t.all}</option>
-                {salesOwnerOptions(platform.projectRequests).map(person => <option key={person.email} value={person.email}>{person.name}</option>)}
+                {salesOwnerOptions(queue).map(person => <option key={person.email} value={person.email}>{person.name}</option>)}
               </SelectControl>
             </label>}
             <label>
@@ -5835,12 +5640,18 @@ function ProjectRequestsPage({
                 <th>{t.customer}</th>
                 <th>{locale === "zh" ? "项目语言 / 任务拆分" : "Project languages / task planning"}</th>
                 <th>{t.due}</th>
-                <th>{t.status}</th>
+                <th>{locale === "zh" ? "立项状态" : "Intake status"}</th>
                 <th>{t.actions}</th>
               </tr>
             </thead>
             <tbody>
-              {visible.map((item) => (
+              {visible.map(item => {
+                if (isDeseretIntakeRow(item)) return <DeseretIntakeTableRow key={item.id} item={item} platform={platform} locale={locale}
+                  open={() => (onOpenPublisher ?? onOpen)(item.project_id)} languages={languageLabels(item.language_codes)} />;
+                const link = hubspotLinkForRequest(platform.hubspot, item.id);
+                const hint = link && hubspotIntakeHint(link, item, locale);
+                const manualNote = decisionNote(item.decision_notes);
+                return (
                 <tr
                   key={s(item.id)}
                   tabIndex={0}
@@ -5856,8 +5667,10 @@ function ProjectRequestsPage({
                 >
                   <td>
                     <strong>{<BusinessText value={s(item.title)} />}</strong>
+                    {link && <button type="button" className="hs-source request-source-tag" onClick={event => { event.stopPropagation(); setSelectedId(s(item.id)); }}>
+                      HubSpot{link.ticketId ? ` #${link.ticketId}` : ""}</button>}
                     <small>
-                      <b>R{n(item.revision) || 1}</b> · {<BusinessText value={hubspotSanitizeText(item.requirements, locale)} />}
+                      {n(item.revision) > 1 && <b>R{n(item.revision)} · </b>}{<BusinessText value={hubspotSanitizeText(item.requirements, locale)} />}
                     </small>
                   </td>
                   <td>
@@ -5907,31 +5720,16 @@ function ProjectRequestsPage({
                   </td>
                   <td>
                     <Status
-                      value={requestStatus(item.status, item.creation_mode)}
+                      value={item.status}
                       locale={locale}
+                      label={requestStatus(item.status, item.creation_mode)}
                     />
-                    {!sales && analysisForRequest(item) ? (
-                      <span
-                        className={`request-row-ai-status ${s(analysisForRequest(item)?.status)}`}
-                      >
-                        {s(analysisForRequest(item)?.status) === "processing"
-                          ? locale === "zh"
-                            ? `解析中 ${Math.max(5, n(analysisForRequest(item)?.progress_percent) || 5)}%`
-                            : `Analyzing ${Math.max(5, n(analysisForRequest(item)?.progress_percent) || 5)}%`
-                          : analysisProgressLabel(
-                              analysisForRequest(item)?.status,
-                            )}
-                      </span>
-                    ) : null}
-                    {item.decision_notes ? (
-                      <small className="request-note">
-                        {decisionNote(item.decision_notes)}
-                      </small>
-                    ) : null}
-                    {(() => { const link = hubspotLinkForRequest(platform.hubspot, item.id); return link ? <HubSpotLinkActions link={link} locale={locale} refresh={refresh} localize={message => localizedError(message, locale)} badges /> : null; })()}
+                    {hint && <div className="request-status-hint"><span className="hs-pill warn">{hint}</span></div>}
+                    {manualNote && <small className="request-note">{manualNote}</small>}
                   </td>
                   <td>
                     <div className="table-actions">
+                      {link && <HubSpotLinkActions link={link} locale={locale} refresh={refresh} localize={message => localizedError(message, locale)} />}
                       <button
                         onClick={(event) => {
                           event.stopPropagation();
@@ -5951,7 +5749,7 @@ function ProjectRequestsPage({
                           className="row-action"
                           onClick={(event) => {
                             event.stopPropagation();
-                            openForm("edit", item);
+                            openEditForm(item);
                           }}
                         >
                           {locale === "zh" ? "补充并重提" : "Update & resubmit"}
@@ -5971,17 +5769,16 @@ function ProjectRequestsPage({
                     </div>
                   </td>
                 </tr>
-              ))}
+              ); })}
             </tbody>
           </table>
         </DataListTable>
-        {!visible.length ? <Empty locale={locale} /> : null}
+        {!visible.length && (tab !== "all" || query || clientFilter || salesFilter || languageFilter || dueFilter) ? <Empty locale={locale} /> : null}
       </Panel>
-      </>}
       {reviseRequest && hubspotLinkForRequest(platform.hubspot, reviseRequest.id) ? <HubSpotReviseDialog request={reviseRequest} link={hubspotLinkForRequest(platform.hubspot, reviseRequest.id)!} locale={locale}
         act={async (action, payload) => { const ok = await act(action, payload); if (ok) toast(locale === "zh" ? "修订已提交，等待项目负责人受理。" : "Revision submitted for project manager review."); return ok; }} onClose={() => setReviseRequest(null)} /> : null}
       {deleteRequest && <BusinessDeleteDialog kind="request" item={deleteRequest} locale={locale} close={() => setDeleteRequest(null)} saved={() => {setSelectedId("");refresh();}} />}
-      {selected && !formMode && !decision ? (
+      {selected && !editingRequest && !decision ? (
         <div className="modal-backdrop">
           <section
             className="modal-card request-detail-modal"
@@ -5992,14 +5789,17 @@ function ProjectRequestsPage({
             <header>
               <div>
                 <span className="eyebrow">
-                  {locale === "zh" ? "项目需求详情" : "PROJECT REQUEST"} · R
-                  {n(selected.revision) || 1}
+                  {locale === "zh" ? "项目需求详情" : "PROJECT REQUEST"}
+                  {n(selected.revision) > 1 ? ` · R${n(selected.revision)}` : ""}
                 </span>
                 <h2 id="request-detail-title">{<BusinessText value={s(selected.title)} />}</h2>
-                <p>
-                  {s(selected.client_name)} ·{" "}
-                  {s(selected.sales_name || selected.sales_email)}
-                </p>
+                {[s(selected.client_name), s(selected.sales_name || selected.sales_email)].filter(Boolean).length ? (
+                  <p>
+                    {[s(selected.client_name), s(selected.sales_name || selected.sales_email)]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </p>
+                ) : null}
               </div>
               <button
                 type="button"
@@ -6012,10 +5812,11 @@ function ProjectRequestsPage({
             <div className="request-detail-body">
               <div className="request-detail-main">
                 <div className="request-detail-status">
-                  <Status
-                    value={requestStatus(selected.status, selected.creation_mode)}
+                  {!selectedLink && <Status
+                    value={selected.status}
                     locale={locale}
-                  />
+                    label={requestStatus(selected.status, selected.creation_mode)}
+                  />}
                   <span>
                     {locale === "zh" ? "提交于" : "Submitted"}{" "}
                     {formatDate(selected.created_at, locale)}
@@ -6025,7 +5826,11 @@ function ProjectRequestsPage({
                     {formatDate(selected.updated_at, locale)}
                   </span>
                 </div>
-                {selected.decision_notes ? (
+                {selectedLink && platform.hubspot && <HubSpotRequestComparison summary={platform.hubspot} link={selectedLink}
+                  localStatus={requestStatus(selected.status, selected.creation_mode)}
+                  progress={linkedProject ? labelStatus(projectDisplayStatus(linkedProject), locale) : ""}
+                  locale={locale} refresh={refresh} localize={message => localizedError(message, locale)} />}
+                {decisionNote(selected.decision_notes) ? (
                   <aside
                     className={
                       returned(selected)
@@ -6133,7 +5938,7 @@ function ProjectRequestsPage({
                     </p>
                   )}
                 </section>
-                {!sales ? (
+                {!sales && (platform.ai.configured || Boolean(selectedAnalysis)) ? (
                   <section className="request-ai-review">
                     <div className="request-section-heading">
                       <div>
@@ -6296,9 +6101,7 @@ function ProjectRequestsPage({
                                         <VideoAspect value={item.aspectRatio} locale={locale} />
                                         {languages.map((code) => (
                                           <span key={code}>
-                                            {projectLanguageOptions.find(
-                                              ([value]) => value === code,
-                                            )?.[locale === "zh" ? 1 : 2] || code}
+                                            {languageLabel(code, "", locale)}
                                           </span>
                                         ))}
                                         {s(item.dueDate) ? (
@@ -6383,14 +6186,13 @@ function ProjectRequestsPage({
                       </div>
                     ) : null}
                     <div className="request-ai-actions">
-                      <button
+                      {platform.ai.configured && <button
                         type="button"
                         className="secondary-button"
                         disabled={
                           analysisBusy ||
                           (selected.status !== "submitted" && !n(selected.direct_editable)) ||
-                          selectedAnalysisProcessing ||
-                          !platform.ai.configured
+                          selectedAnalysisProcessing
                         }
                         onClick={() => void runAnalysis("analyze")}
                       >
@@ -6405,7 +6207,7 @@ function ProjectRequestsPage({
                             : locale === "zh"
                               ? "用智谱提炼需求"
                               : "Extract with Zhipu"}
-                      </button>
+                      </button>}
                       {s(selectedAnalysis?.status) === "ready" ? (
                         <button
                           type="button"
@@ -6420,15 +6222,17 @@ function ProjectRequestsPage({
                   </section>
                 ) : null}
                 {!sales && selected.status === "submitted" ? <section className="request-planning">
-                  <header><div><h3>{locale === "zh" ? "视频任务规划" : "Video task planning"}</h3><p>{locale === "zh" ? "由项目负责人调整视频与语言版本，保存后可继续补充。" : "The PM plans each video and language version. Save a draft to continue later."}</p></div>
+                  <header><div><h3>{locale === "zh" ? "视频任务规划" : "Video task planning"}</h3><p>{locale === "zh"
+                    ? `在下方拆分视频与语言版本，并设置内部交付日期与优先级；「保存规划草稿」仅暂存进度，确认无误后请点击底部「${acceptRequestLabel}」提交。`
+                    : `Configure each video, target languages, due date and priority below. “Save planning draft” saves progress only; click “${acceptRequestLabel}” at the bottom to submit.`}</p></div>
                     <button type="button" className="secondary-button" disabled={saving || analysisUnconfirmed || Boolean(pendingPlan)} onClick={() => void savePlanning()}>{locale === "zh" ? "保存规划草稿" : "Save planning draft"}</button></header>
-                  <DraftNotice locale={locale} draft={{
+                  {(Boolean(pendingPlan) || planningStorageFailed || currentPlanning.dirty) && <DraftNotice locale={locale} hasFileUploads={false} draft={{
                     pending: pendingPlan ? { at: pendingPlan.savedAt || 0 } : null,
                     failed: planningStorageFailed, dirty: currentPlanning.dirty, at: currentPlanning.savedAt || 0,
                     restore: () => { setPlanningDrafts(current => ({ ...current, [planningKey]: pendingPlan })); dropPendingPlan(); },
                     clear: dropPendingPlan,
-                  }} />
-                  {analysisUnconfirmed ? <p className="request-empty-copy">{locale === "zh" ? "请先核对并确认上方 提炼结果，再调整视频规划。" : "Review and confirm the extraction above before planning videos."}</p> : <div inert={Boolean(pendingPlan) || saving}>
+                  }} />}
+                  {analysisUnconfirmed ? <p className="request-empty-copy">{locale === "zh" ? "请先核对并确认上方 提炼结果，再调整视频规划。" : "Review and confirm the extraction above before planning videos."}</p> : <div className="request-planning-body" inert={Boolean(pendingPlan) || saving}>
                     {currentPlanning.version !== n(selected.plan_version) && <p className="field-error" role="status">{locale === "zh" ? "规划已在其他页面更新。当前输入仍保留，请核对后载入最新保存版本。" : "Planning changed in another page. Your input is preserved; review and load the latest saved version."} <button type="button" className="link-button" onClick={() => { if (window.confirm(locale === "zh" ? "载入最新保存版本并替换当前页面的规划？" : "Load the latest saved version and replace this page's plan?")) setPlanningDrafts(current => { const next = { ...current }; delete next[planningKey]; return next; }); }}>{locale === "zh" ? "载入最新规划" : "Load latest plan"}</button></p>}
                     {aiVideos.length > 0 && <button type="button" className="link-button" onClick={() => { if (window.confirm(locale === "zh" ? "用 建议替换当前视频规划？" : "Replace the current video plan with suggestions?")) setPlanning({ videos: aiVideos }); }}>{locale === "zh" ? "重新带入 视频建议" : "Reload video suggestions"}</button>}
                     <VideoPlanEditor locale={locale} videos={currentPlanning.videos} onChange={videos => setPlanning({ videos })} />
@@ -6438,39 +6242,68 @@ function ProjectRequestsPage({
                       <label className="full-field"><span>{locale === "zh" ? "内部受理备注" : "Internal acceptance note"}</span><textarea rows={3} value={currentPlanning.notes} onChange={event => setPlanning({ notes: event.target.value })} /></label>
                     </div>
                   </div>}
-                  {blockers.length > 0 && <p role="status" className="field-error">{locale === "zh" ? `还有 ${blockers.length} 项内容冲突或销售补充待处理，请在上方填写结论，或选择“要求补充资料”。` : `${blockers.length} conflict(s) or sales follow-ups remain. Record a resolution above or request more information.`}</p>}
+                  {blockers.length > 0 && <p role="status" className="field-error">{locale === "zh" ? `还有 ${blockers.length} 项内容冲突或销售补充待处理，请在上方填写结论，或选择“退回销售补充资料”。` : `${blockers.length} conflict(s) or sales follow-ups remain. Record a resolution above or return to sales for details.`}</p>}
+                  {!analysisUnconfirmed && <p className="request-planning-hint">
+                    <span><b>{locale === "zh" ? "保存规划草稿" : "Save planning draft"}</b>{locale === "zh" ? "：仅暂存，可稍后继续" : ": saves progress only"}</span>
+                    <span><b>{locale === "zh" ? "正式提交" : "Submit"}</b>{locale === "zh" ? `：点击底部「${acceptRequestLabel}」` : `: click “${acceptRequestLabel}” below`}</span>
+                  </p>}
                 </section> : <section className="request-video-summary">
-                  <h3>
-                    {locale === "zh" ? "视频任务规划" : "Video task planning"}
-                  </h3>
-                  {submittedVideoPlansForRequest(selected).length ? (
+                  <header className="request-video-summary-head">
+                    <h3>{locale === "zh" ? "视频任务规划" : "Video task planning"}</h3>
+                    {selectedVideos.length > 0 && <span className="request-video-count">
+                      {locale === "zh" ? `${selectedVideos.length} 个视频` : `${selectedVideos.length} ${selectedVideos.length === 1 ? "video" : "videos"}`}
+                    </span>}
+                  </header>
+                  {selectedVideos.length ? (
                     <>
-                      <p className="request-empty-copy">
-                        {locale === "zh"
-                          ? selected.status === "accepted" ? "以下视频已由项目负责人核对并创建，可进入项目查看各语言任务。" : "以下为视频建议，受理时由项目负责人核对和调整。"
-                          : selected.status === "accepted" ? "These videos were reviewed and created by the PM. Open the project to view their language tasks." : "These are suggested videos. The PM reviews and adjusts them during intake."}
+                      <p className="request-video-summary-note">
+                        {selected.status === "accepted"
+                          ? locale === "zh" ? "项目负责人已核对并创建以下视频。可在项目中查看各语言任务。" : "The PM reviewed and created these videos. Open the project to view their language tasks."
+                          : locale === "zh" ? "项目负责人将在受理时核对和调整以下视频建议。" : "The PM reviews and adjusts these suggested videos during intake."}
                       </p>
-                      {submittedVideoPlansForRequest(selected).map((video, index) => (
-                        <article key={`${video.name}-${index}`}>
-                          <strong><BusinessText value={localizedVideoTitle({ name: video.name, name_zh: video.nameZh, name_en: video.nameEn }, locale)} /></strong>
-                          <span>
-                            {video.languages
-                              .map(
-                                (code) =>
-                                  projectLanguageOptions.find(([item]) => item === code)?.[
-                                    locale === "zh" ? 1 : 2
-                                  ] ?? code,
-                              )
-                              .join(" / ")}
-                          </span>
-                        </article>
-                      ))}
+                      <div className="request-video-list">
+                        {selectedVideos.map((video, index) => {
+                          const zh = locale === "zh";
+                          const specs = [
+                            { label: zh ? "画幅" : "Aspect ratio", value: video.aspectRatio },
+                            { label: zh ? "时长" : "Duration", value: video.durationSeconds && `${video.durationSeconds} ${zh ? "秒" : "s"}` },
+                            { label: zh ? "优先级" : "Priority", value: video.priority && priorityLabel(video.priority, locale) },
+                            { label: zh ? "截止日期" : "Due date", value: video.dueDate && formatDate(video.dueDate, locale) },
+                          ].filter(spec => spec.value);
+                          return (
+                            <article className="request-video-card" key={video.id}>
+                              <span className="request-video-index">V{index + 1}</span>
+                              <div className="request-video-body">
+                                <header className="request-video-card-head">
+                                  <strong><BusinessText value={localizedVideoTitle({ name: video.name, name_zh: video.nameZh, name_en: video.nameEn }, locale)} /></strong>
+                                  <span className="request-video-state">
+                                    {selected.status === "accepted"
+                                      ? zh ? "已创建任务" : "Tasks created"
+                                      : zh ? "待确认" : "Pending confirmation"}
+                                  </span>
+                                </header>
+                                {specs.length > 0 && <dl className="request-video-meta">
+                                  {specs.map(spec => <div key={spec.label}><dt>{spec.label}</dt><dd>{spec.value}</dd></div>)}
+                                </dl>}
+                                {video.languages.length > 0 && <div className="request-video-langs">
+                                  {video.languages.map((code, languageIndex) => (
+                                    <span className="request-lang-chip" key={`${code}-${languageIndex}`}>
+                                      {languageLabel(code, "", locale)}
+                                    </span>
+                                  ))}
+                                </div>}
+                                {video.brief && <p className="request-video-brief"><BusinessText value={video.brief} /></p>}
+                              </div>
+                            </article>
+                          );
+                        })}
+                      </div>
                     </>
                   ) : (
                     <p className="request-empty-copy">
-                      {locale === "zh"
-                        ? "视频任务由项目负责人根据项目概要、原始文档和 提炼结果统一规划。"
-                        : "The PM plans video tasks using the project overview, source documents and extraction."}
+                      {!platform.ai.configured && !selectedAnalysis
+                        ? locale === "zh" ? "视频任务由项目负责人根据项目概要与原始文档人工规划。" : "The PM plans video tasks using the project overview and source documents."
+                        : locale === "zh" ? "视频任务由项目负责人根据项目概要、原始文档和提炼结果统一规划。" : "The PM plans video tasks using the project overview, source documents and extraction."}
                     </p>
                   )}
                 </section>}
@@ -6510,9 +6343,17 @@ function ProjectRequestsPage({
                         <strong>{<BusinessText value={s(item.title)} />}</strong>
                         <small>
                           {formatDate(item.created_at, locale)} ·{" "}
-                          {s(item.submitted_by_name || item.submitted_by)}
+                          {s(item.submitted_by) === "hubspot:ticket"
+                            ? (locale === "zh" ? "HubSpot 工单同步" : "HubSpot ticket sync")
+                            : s(item.submitted_by_name || item.submitted_by)}
                         </small>
-                        <p>{<BusinessText value={s(item.change_notes)} />}</p>
+                        <p>{<BusinessText value={
+                          s(item.change_notes) === "original_content"
+                            ? (locale === "zh" ? "同步工单原始需求" : "Synced original ticket brief")
+                            : s(item.change_notes) === "structured_fallback"
+                              ? (locale === "zh" ? "按工单字段整理摘要" : "Summary from ticket fields")
+                              : s(item.change_notes)
+                        } />}</p>
                       </div>
                     </article>
                   ))
@@ -6544,8 +6385,8 @@ function ProjectRequestsPage({
                     onClick={async () => { if (await savePlanning(false) !== null) setDecision("return"); }}
                   >
                     {locale === "zh"
-                      ? "要求补充资料"
-                      : "Request more information"}
+                      ? "退回销售补充资料"
+                      : "Return to sales for details"}
                   </button>
                   <button
                     type="button"
@@ -6558,9 +6399,7 @@ function ProjectRequestsPage({
                       setDecision("accept");
                     }}
                   >
-                    {locale === "zh"
-                      ? (selected.project_id ? "受理需求并更新项目与任务" : "受理需求并创建项目与视频任务")
-                      : (selected.project_id ? "Accept & update project and tasks" : "Accept & create project and video tasks")}
+                    {acceptRequestLabel}
                   </button>
                 </>
               ) : null}
@@ -6568,7 +6407,7 @@ function ProjectRequestsPage({
                 <button
                   type="button"
                   className="primary-button"
-                  onClick={() => setFormMode("edit")}
+                  onClick={() => openEditForm(selected)}
                 >
                   {locale === "zh" ? "补充并重新提交" : "Update & resubmit"}
                 </button>
@@ -6586,32 +6425,21 @@ function ProjectRequestsPage({
           </DialogSections></section>
         </div>
       ) : null}
-      {formMode ? (
+      {editingRequest && selected ? (
           <ProjectFormDialog
             locale={locale}
             saving={saving}
-            edit={formMode === "edit"}
+            edit
             externalValue={JSON.stringify([requestVideos, requestDocuments.map(file => [file.name, file.size, file.lastModified])])}
             onSubmit={submitRequest}
-            onClose={() => { setFormMode(null); if (!selected) setSelectedId(""); if (createOnly) onCloseCreate?.(); }}
-            title={formMode === "edit"
-                    ? locale === "zh"
-                      ? `补充需求并提交 R${n(selected?.revision) + 1}`
-                      : `Update and submit R${n(selected?.revision) + 1}`
-                    : locale === "zh"
-                      ? "新增项目"
-                      : "Create project"}
+            onClose={() => setEditingRequest(false)}
+            title={locale === "zh" ? `补充需求并提交 R${n(selected.revision) + 1}` : `Update and submit R${n(selected.revision) + 1}`}
             basic={<>
               <label>
                 <span>{t.customer} *</span>
                 <SelectControl locale={locale}
                   name="clientId"
-                  onChange={event => setFormClientId(event.target.value)}
-                  required={formMode === "new"}
-                  disabled={formMode === "edit"}
-                  defaultValue={
-                    formMode === "edit" ? s(selected?.client_id) : ""
-                  }
+                  disabled defaultValue={s(selected.client_id)}
                 >
                   <option value="">{t.select}</option>
                   {platform.clients
@@ -6637,10 +6465,30 @@ function ProjectRequestsPage({
                   required
                 />
               </label>
-              <div className="project-form-owner"><span>{locale === "zh" ? "负责销售" : "Sales owner"}</span><strong>{(formMode === "edit" ? selected?.client_id : formClientId) ? fileUploaderName({uploaded_by:platform.clients.find(client => s(client.id) === (formMode === "edit" ? s(selected?.client_id) : formClientId))?.owner_email},platform,platform.account,locale) : (locale === "zh" ? "选择客户后显示" : "Select a customer first")}</strong><small>{locale === "zh" ? "沿用该客户已指定的负责销售。" : "Uses the sales owner already assigned to this customer."}</small></div>
+              <label className="project-form-owner">
+                <span>{locale === "zh" ? "负责销售" : "Sales owner"}</span>
+                {/* Display only: no name, so it is never part of the submitted form. */}
+                <input
+                  readOnly
+                  aria-readonly="true"
+                  autoComplete="off"
+                  value={
+                    selected.client_id
+                      ? fileUploaderName(
+                          { uploaded_by: platform.clients.find((client) => s(client.id) === s(selected.client_id))?.owner_email },
+                          platform,
+                          platform.account,
+                          locale,
+                        )
+                      : ""
+                  }
+                  placeholder={locale === "zh" ? "选择客户后显示" : "Select a customer first"}
+                />
+                <small>{locale === "zh" ? "沿用该客户已指定的负责销售。" : "Uses the sales owner already assigned to this customer."}</small>
+              </label>
             </>}
             requirements={<>
-              {formMode === "edit" && selected?.decision_notes ? <p className="full-field">{locale === "zh" ? "退回意见：" : "Return note: "}<BusinessText value={s(selected.decision_notes)} /></p> : null}
+              {selected.decision_notes ? <p className="full-field">{locale === "zh" ? "退回意见：" : "Return note: "}<BusinessText value={s(selected.decision_notes)} /></p> : null}
               <label className="full-field">
                 <span>
                   {locale === "zh" ? "项目需求概要" : "Requirement overview"} *
@@ -6665,7 +6513,7 @@ function ProjectRequestsPage({
                       : "Supports PDF, Office, text and reference images. After creation, extract and review requirements in project details. Original documents are kept in Project documents."}
                   </small>
                 </div>
-                <MultiDragFilePicker
+                <RequestDocumentPicker
                   files={requestDocuments}
                   onFiles={setRequestDocuments}
                   locale={locale}
@@ -6684,8 +6532,7 @@ function ProjectRequestsPage({
               {languageError ? (
                 <small role="alert" className="field-error full-field">{languageError}</small>
               ) : null}
-              {formMode === "edit" ? (
-                <label className="full-field">
+              <label className="full-field">
                   <span>
                     {locale === "zh" ? "本次修改说明" : "Revision summary"}
                   </span>
@@ -6698,8 +6545,7 @@ function ProjectRequestsPage({
                         : "For example: added reference materials and confirmed the delivery date"
                     }
                   />
-                </label>
-              ) : null}
+              </label>
             </>}
           />
       ) : null}
@@ -6723,7 +6569,7 @@ function ProjectRequestsPage({
                       : "Confirm acceptance details"
                     : locale === "zh"
                       ? "要求销售补充资料"
-                      : "Request more information"}
+                      : "Return to sales for details"}
                 </h2>
               </div>
               <button
@@ -6737,7 +6583,7 @@ function ProjectRequestsPage({
             {decision === "accept" ? (
               <div className="modal-grid">
                 <div className="full-field"><strong>{<BusinessText value={s(selected.title)} />}</strong><p>{locale === "zh" ? `${decisionVideos.length} 个视频 · ${decisionVideos.reduce((total, video) => total + video.languages.length, 0)} 个语言任务` : `${decisionVideos.length} videos · ${decisionVideos.reduce((total, video) => total + video.languages.length, 0)} language tasks`}</p>
-                  <ul className="intake-summary-list">{decisionVideos.map((video, index) => <li key={video.id}><strong>{String(index + 1).padStart(2, "0")} · <BusinessText value={localizedVideoTitle({ name: video.name, name_zh: video.nameZh, name_en: video.nameEn }, locale)} /></strong><span>{video.languages.map(code => projectLanguageOptions.find(item => item[0] === code)?.[locale === "zh" ? 1 : 2] || code).join(" / ")} · {formatDate(video.dueDate || currentPlanning.projectDueDate, locale)}</span><span>{<BusinessText value={video.brief} />}</span></li>)}</ul>
+                  <ul className="intake-summary-list">{decisionVideos.map((video, index) => <li key={video.id}><strong>{String(index + 1).padStart(2, "0")} · <BusinessText value={localizedVideoTitle({ name: video.name, name_zh: video.nameZh, name_en: video.nameEn }, locale)} /></strong><span>{video.languages.map(code => languageLabel(code, "", locale)).join(" / ")} · {formatDate(video.dueDate || currentPlanning.projectDueDate, locale)}</span><span>{<BusinessText value={video.brief} />}</span></li>)}</ul>
                   <p>{locale === "zh" ? "项目截止：" : "Project due: "}{formatDate(currentPlanning.projectDueDate, locale)} · {priorityLabel(currentPlanning.priority, locale)}</p>
                   {currentPlanning.notes && <p>{currentPlanning.notes}</p>}
                 </div>
@@ -6750,6 +6596,11 @@ function ProjectRequestsPage({
               </div>
             ) : (
               <div className="request-return-form">
+                {selectedLink && <p className="request-return-scope" role="note">
+                  {locale === "zh"
+                    ? "此操作仅通知 AIGC 内部负责销售补充资料与附件，不会写回或退回 HubSpot 工单。"
+                    : "This notifies the internal AIGC sales owner only and is never written back to HubSpot."}
+                </p>}
                 <fieldset>
                   <legend>
                     {locale === "zh" ? "需要补充的内容" : "Information needed"}
@@ -6845,7 +6696,6 @@ function ProjectsPage({
   act,
   toast,
   onOpen,
-  actResult,
   refresh,
   initialClientId = "",
   initialOverviewQuery = "",
@@ -6857,7 +6707,6 @@ function ProjectsPage({
   act: (action: string, payload: Record<string, string>) => Promise<boolean>;
   toast: (message: string) => void;
   onOpen: (id: string) => void;
-  actResult: (action: string, payload: Record<string, string>) => Promise<Row | null>;
   refresh: () => void;
   initialClientId?: string;
   initialOverviewQuery?: string;
@@ -6877,10 +6726,9 @@ function ProjectsPage({
   const sourceKey = projectListSourceKey(initialClientId, initialOverviewQuery);
   const restored = platform.account.access === "client" && listSnapshot?.sourceKey === sourceKey ? listSnapshot : null;
   const canManage = platform.account.access === "project";
-  const [creatingProject, setCreatingProject] = useState(false);
   const [editingProject, setEditingProject] = useState<Row | null>(null);
   const [addingVideoProject, setAddingVideoProject] = useState<Row | null>(null);
-  const [newProjectVideo, setNewProjectVideo] = useState<VideoPlanDraft[]>([newVideoPlan(0)]);
+  const [newProjectVideo, setNewProjectVideo] = useState<VideoPlanDraft[]>([newVideoPlan(0, ["en-US"])]);
   const [clientId, setClientId] = useState(restored?.clientId ?? initialClientId);
   const [salesFilter, setSalesFilter] = useState("");
   const [region, setRegion] = useState("");
@@ -7041,7 +6889,7 @@ function ProjectsPage({
     });
     if (ok) {
       setAddingVideoProject(null);
-      setNewProjectVideo([newVideoPlan(0)]);
+      setNewProjectVideo([newVideoPlan(0, ["en-US"])]);
       toast(locale === "zh" ? "视频及语言版本已添加。" : "Video and language versions added.");
       refresh();
     }
@@ -7076,16 +6924,6 @@ function ProjectsPage({
       <Heading
         locale={locale}
         title={t.projects}
-        action={
-          canManage && platform.permissions["projects.manage"] ? (
-            <button
-              className="primary-button"
-              onClick={() => setCreatingProject(true)}
-            >
-              {locale === "zh" ? "新增项目" : "Create project"}
-            </button>
-          ) : undefined
-        }
       />
       {canManage ? (
         <section className="project-pulse" aria-label={locale === "zh" ? "项目态势" : "Project pulse"}>
@@ -7107,11 +6945,6 @@ function ProjectsPage({
           </div>
         </section>
       ) : null}
-      {creatingProject && canManage && platform.permissions["projects.manage"] && <ProjectRequestsPage
-        platform={platform} locale={locale} act={act} actResult={actResult}
-        refresh={refresh} toast={toast} onOpen={onOpen} createOnly
-        onCloseCreate={() => setCreatingProject(false)}
-      />}
       <section className={`dashboard-filters${platform.account.access === "client" ? " sales-project-filters" : ""}`} aria-label={locale === "zh" ? "项目筛选" : "Project filters"}>
           <div className="filter-row primary-row">
             <label className="search-control"><span aria-hidden="true"><SearchIcon /></span><input aria-label={locale === "zh" ? "搜索项目" : "Search projects"} value={query} onChange={(event) => { setQuery(event.target.value); setPage(1); }} placeholder={locale === "zh" ? "搜索项目、客户或视频名称…" : "Search projects, customers or videos…"} /></label>
@@ -7264,7 +7097,7 @@ function ProjectsPage({
                         <button onClick={() => openListedProject(id)}>{t.open}</button>
                         {canManage ? (
                           <>
-                            <button onClick={() => { setAddingVideoProject(item); setNewProjectVideo([newVideoPlan(n(item.video_count))]); }}>{locale === "zh" ? "添加视频" : "Add video"}</button>
+                            <button onClick={() => { setAddingVideoProject(item); setNewProjectVideo([newVideoPlan(n(item.video_count), ["en-US"])]); }}>{locale === "zh" ? "添加视频" : "Add video"}</button>
                             <button onClick={() => setEditingProject(item)}>
                               {locale === "zh" ? "编辑" : "Edit"}
                             </button>
@@ -9536,15 +9369,20 @@ function TaskConclusion({ language, final, locale, act, toast, initialNotes = ""
   const lock = useRef(false), active = useRef(true);
   useLayoutEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
   useDraftRisk(Boolean(notes.trim()) || busy);
-  const hubspotClose = useHubSpotDelivery(delivery ? hubspot : undefined, language, languages, locale);
+  // Both final paths close the HubSpot ticket. A customer approval may only close it as Accepted.
+  const hubspotClose = useHubSpotDelivery(hubspot, language, languages, locale, { allowPartial: delivery });
   const changed = fileId !== target.fileId || revision !== target.revision;
   async function submit(decision: "revision" | "confirmed" | "delivery") {
     if (lock.current || changed || !active.current || (decision === "revision" && !notes.trim())) return;
-    const closePayload = decision === "delivery" ? hubspotClose.payload() : {};
+    // A revision request never validates or sends close fields.
+    const closePayload = decision === "revision" ? {} : hubspotClose.payload();
     if (!closePayload) return;
-    if (decision !== "revision" && !window.confirm(decision === "delivery"
+    // Only an Accepted ready close writes Completed; Partially Accepted is local delivery plus PM review.
+    const closeNote = hubspotDeliveryConfirmNote(hubspotClose.context, closePayload, locale);
+    const writeNote = closeNote ? "\n\n" + closeNote : "";
+    if (decision !== "revision" && !window.confirm((decision === "delivery"
       ? (zh ? "确认客户已收到这版成片？" : "Confirm that the customer received this final?")
-      : (zh ? "确认客户已通过这版成片？" : "Confirm that the customer approved this final?"))) return;
+      : (zh ? "确认客户已通过这版成片？" : "Confirm that the customer approved this final?")) + writeNote)) return;
     lock.current = true;
     setBusy(true);
     const payload: Record<string, string> = { fileId };
@@ -9552,7 +9390,7 @@ function TaskConclusion({ language, final, locale, act, toast, initialNotes = ""
     try {
       const saved = decision === "delivery"
         ? await act("project.deliver", { ...payload, notes: notes.trim(), ...closePayload })
-        : await act("sales.customer_feedback", { ...payload, languageProjectId: s(language.id), decision, comments: notes.trim() });
+        : await act("sales.customer_feedback", { ...payload, languageProjectId: s(language.id), decision, comments: notes.trim(), ...(decision === "confirmed" ? closePayload : {}) });
       if (active.current && saved) {
         setNotes("");
         toast(decision === "revision" ? (zh ? "修改意见已提交。" : "Revision request submitted.")
@@ -9570,7 +9408,7 @@ function TaskConclusion({ language, final, locale, act, toast, initialNotes = ""
       <textarea rows={3} value={notes} onChange={event => setNotes(event.target.value)}
         placeholder={delivery ? undefined : zh ? "退回修改时，请填写需要调整的内容" : "Describe the changes needed for a revision"} />
     </label>
-    {delivery && hubspotClose.render(busy)}
+    {hubspotClose.render(busy)}
     {changed && <p role="alert">{zh ? "成片或任务状态已更新。" : "The final or task status has changed."} <button type="button"
       onClick={()=>setTarget({fileId, revision})}>{zh ? "已核对当前成片" : "I reviewed the current final"}</button></p>}
     <div className="sales-decision-row">{delivery ?
@@ -10351,7 +10189,7 @@ function ProjectDetailPage({
   const [teamWorkloadOpen, setTeamWorkloadOpen] = useState(false);
   const [addVideoOpen, setAddVideoOpen] = useState(false);
   const [newVideoDraft, setNewVideoDraft] = useState<VideoPlanDraft[]>([
-    newVideoPlan(),
+    newVideoPlan(0, ["en-US"]),
   ]);
   const access = platform.account.access;
   const backId = access === "quality" ? "quality" : "projects";
@@ -10792,7 +10630,7 @@ function ProjectDetailPage({
                   type="button"
                   className="secondary-button"
                   onClick={() => {
-                    setNewVideoDraft([newVideoPlan(projectVideos.length)]);
+                    setNewVideoDraft([newVideoPlan(projectVideos.length, ["en-US"])]);
                     setAddVideoOpen(true);
                   }}
                 >
@@ -11507,7 +11345,7 @@ function ProjectDetailPage({
               });
               if (ok) {
                 setAddVideoOpen(false);
-                setNewVideoDraft([newVideoPlan(projectVideos.length + 1)]);
+                setNewVideoDraft([newVideoPlan(projectVideos.length + 1, ["en-US"])]);
                 toast(
                   locale === "zh"
                     ? "视频及其语言任务、文件目录已创建。"
@@ -22719,6 +22557,7 @@ function Workspace({
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [account.email, logout, refreshPlatform]);
+  // Only Sales has a requests menu; the PM intake queue lives inside project management (TECH_SPEC §7.1).
   const requestsNavAvailable = hubspotRequestsNavEnabled(account.access, platform?.hubspot);
   useEffect(() => {
     const handle = () => {
@@ -22746,7 +22585,14 @@ function Workspace({
         window.history.replaceState(window.history.state, "", `/?${params.toString()}`);
         if (resolved.retired) setToastMessage(locale === "zh" ? "岗位管理已下线，已返回工作台。" : "Position management has been retired. Returned to the workspace.");
       }
-      const requestedView = resolved.view === "requests" && account.access === "project" && !requestsNavAvailable ? "projects" : resolved.view;
+      // Legacy PM links (incl. Gate 5 `?view=requests`) open the intake section of project management.
+      if (!projectId && !assetId && resolved.view === "requests" && account.access === "project") {
+        for (const key of [...params.keys()]) params.delete(key);
+        params.set("view", "projects");
+        params.set("section", "intake");
+        window.history.replaceState(window.history.state, "", `/?${params.toString()}`);
+      }
+      const requestedView = resolved.view === "requests" && account.access === "project" ? "projects" : resolved.view;
       const safeView = allowedNav[account.access].includes(requestedView) || (requestedView === "requests" && requestsNavAvailable)
         ? requestedView
         : "dashboard";
@@ -22852,6 +22698,7 @@ function Workspace({
     languageId = "",
     focus: "" | "delivery" = "",
     fromCustomer = "",
+    extra: { projectTab?: "publisher"; returnSection?: "intake" } = {},
   ) => {
     if (!mayLeaveDrafts(locale)) return;
     setSelectedProjectId(projectId);
@@ -22864,6 +22711,8 @@ function Workspace({
     if (languageId) projectParams.set("language", languageId);
     if (account.access === "client") fromCustomer = s(platform?.projects.find(item => s(item.id) === projectId)?.client_id);
     if (fromCustomer) projectParams.set("fromCustomer", fromCustomer);
+    if (extra.projectTab) projectParams.set("projectTab", extra.projectTab);
+    if (extra.returnSection) projectParams.set("returnSection", extra.returnSection);
     setProjectOverviewQuery(projectParams.toString());
     const query = projectParams.size ? `?${projectParams.toString()}` : "";
     const hash = focus === "delivery" ? "#delivery-workflow" : "";
@@ -23050,8 +22899,8 @@ function Workspace({
     )
       return openProject(targetId);
     if (targetType === "request") {
+      if (account.access === "project") return navigate("projects", platform.permissions["projects.manage"] ? { section: "intake" } : {});
       if (nav.includes("requests")) return navigate("requests");
-      if (account.access === "project") return navigate("projects");
       if (account.access === "client" && nav.includes("customers"))
         return navigate("customers");
     }
@@ -23075,7 +22924,8 @@ function Workspace({
   const returnFromProject = () => {
     if (returnCustomerId) return navigate("customers", {customer: returnCustomerId});
     if (account.access === "client") return navigate("customers");
-    navigate("projects");
+    // Projects opened from the intake queue return to it (TECH_SPEC §7.1, D-IA-2).
+    navigate("projects", new URLSearchParams(projectOverviewQuery).get("returnSection") === "intake" ? { section: "intake" } : {});
   };
   const render = () => {
     switch (active) {
@@ -23124,7 +22974,14 @@ function Workspace({
         );
       case "projects":
 if (account.access === "project") return <ProjectManagementWorkspace platform={platform} locale={locale} search={search} initialClientId={projectClientFilter} onOpen={openProject} onBack={()=>navigate("projects")} onProjectDeleted={refresh} refreshPlatform={refreshPlatform} mutate={projectActResult} toast={toast} renderFile={file=><ProjectFileActions file={file} locale={locale}/>}
-          projectExtras={hubspotActive(platform.hubspot) ? project => <HubSpotProjectLinks summary={platform.hubspot} project={project} languages={platform.languages} locale={locale} refresh={refresh} accountEmail={platform.account.email} localize={message => localizedError(message, locale)} /> : undefined}/>;
+          projectExtras={hubspotActive(platform.hubspot) ? project => <HubSpotProjectLinks summary={platform.hubspot} project={project} languages={platform.languages} locale={locale} refresh={refresh} accountEmail={platform.account.email} localize={message => localizedError(message, locale)} /> : undefined}
+          listSection={new URLSearchParams(projectOverviewQuery).get("section") === "intake" ? "intake" : "projects"}
+          onListSection={section => navigate("projects", section === "intake" ? { section: "intake" } : {})}
+          intakeQueue={platform.permissions["projects.manage"] ? {
+            count: pmIntakeQueue(platform.projectRequests, platform.projects, platform.languages).filter(row => row.status === "submitted").length,
+            render: () => <ProjectRequestsPage embedded platform={platform} locale={locale} act={act} actResult={actResult} refresh={refresh} toast={toast} onOpen={openProject}
+              onOpenPublisher={projectId => openProject(projectId, "", "", "", { projectTab: "publisher", returnSection: "intake" })} />,
+          } : undefined}/>;
         return account.access === "production" ? (
           <ProductionTasksPage
             key={`${editorListOwner}:${editorListRouteVersion}`}
@@ -23143,7 +23000,6 @@ if (account.access === "project") return <ProjectManagementWorkspace platform={p
             act={act}
             toast={toast}
             onOpen={openProject}
-            actResult={actResult}
             refresh={refresh}
             initialClientId={projectClientFilter}
             initialOverviewQuery={projectOverviewQuery}

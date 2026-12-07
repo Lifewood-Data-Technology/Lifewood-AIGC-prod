@@ -280,6 +280,9 @@ dialog.editor-prototype-drawer.modal-card:has(>.dialog-scroll-body) {
 .app-shell dialog.editor-prototype-drawer.modal-card>header button { font-size:calc(14 * var(--editor-unit)); min-height:calc(32 * var(--editor-unit)); padding:calc(5 * var(--editor-unit)); flex:none; }
 .app-shell dialog.editor-prototype-drawer>.dialog-scroll-body { padding:calc(22 * var(--editor-unit)) calc(26 * var(--editor-unit)); }
 .app-shell dialog.editor-prototype-drawer>:is(footer,[data-dialog-footer],[data-dialog-toolbar]) { padding:calc(14 * var(--editor-unit)) calc(26 * var(--editor-unit)); font-size:calc(12 * var(--editor-unit)); line-height:normal; }
+/* The bordered result notice is a toolbar row of an unpadded, edge-to-edge drawer: inset it by
+   the drawer gutter so its border and radius stay inside the drawer instead of being clipped. */
+.app-shell dialog.editor-prototype-drawer>.production-result[data-dialog-toolbar] { margin:calc(10 * var(--editor-unit)) calc(26 * var(--editor-unit)) 0; padding:calc(12 * var(--editor-unit)) calc(16 * var(--editor-unit)); min-width:0; overflow-wrap:anywhere; }
 .app-shell dialog.editor-prototype-drawer .editor-report-fields label,.app-shell dialog.editor-prototype-drawer fieldset>label { font-size:calc(13 * var(--editor-unit)); font-weight:600; line-height:1.6; }
 .editor-prototype-drawer .production-media>video { width:100%; aspect-ratio:16/9; max-height:65vh; object-fit:contain; background:#06100c; }
 @media(min-width:1600px) {

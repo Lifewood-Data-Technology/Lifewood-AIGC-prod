@@ -14,7 +14,7 @@ export function accountRoleCounts(accounts: Row[]) {
 
 export const accountPermissionLabels = {
   "customers.manage": ["客户资料管理", "Manage customers"],
-  "requests.create": ["补充历史项目资料", "Update legacy project briefs"],
+  "requests.create": ["提报与补充项目需求", "Create and update project briefs"],
   "integrations.hubspot.bind": ["历史工单绑定", "Link historical tickets"],
   "projects.manage": ["项目管理", "Manage projects"],
   "standards.manage": ["客户素材标准", "Manage client standards"],

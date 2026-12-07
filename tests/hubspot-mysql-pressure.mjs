@@ -42,6 +42,10 @@ async function exercise(db, c, state) {
   await assert.rejects(link('collision','other',null,null,'request'),{code:'ER_DUP_ENTRY'});
   await link('unassigned1','free1',null,null);
   await link('unassigned2','free2',null,null);
+  // Delivery (sign-off) scope: the project's Sales sees exactly its project link; project-less
+  // links never appear, and an account that is not the project's Sales sees nothing.
+  assert.deepEqual((await run('L12','conn',sales)).map(row=>row.id),['link']);
+  assert.equal((await run('L12','conn',pm)).length,0);
   await run('A01','primary','conn','ticket','link','primary');
   for (let i=0; i<32; i++) await run('A01','m'+i,'conn','m'+i,'link','merged');
   await assert.rejects(run('A01','other-alias','conn','m1','unassigned1','merged'),{code:'ER_DUP_ENTRY'});

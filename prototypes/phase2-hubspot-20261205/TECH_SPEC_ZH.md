@@ -2,6 +2,8 @@
 
 Gate 2 评审稿 · 2026-12-05　基线 `feat/hubspot-integration @ cdb41b02bab30a94a1183e0cf237d4ed617c1203`。本文的接口、DDL、预算及验收断言供 Gate 3 实施。图库只使用人工合成的工单、人员代号、项目和公司。
 
+2026-12-07 补订：新增 §7.1 导航与页面结构（含决策记录 D-IA-1、D-IA-2）及 §8 对应验收行，其余章节不变。
+
 ## 1　证据与基线差异
 
 联合方案记录 Portal 246959968 的 94 条 Ticket。视频 86、SEO 3、网站 2、其他 1、空服务 2。Completed 62、Draft 11、In Progress / Client Review / Rework 各 6、Not Started 2、Ready for Delivery 1。78 条历史交期、17 条有正文、0 条有片数、16 条缺语种。阶段活跃候选最多 21 条，仍须逐单校验服务和归属。属性依据用户提供的 hubspot-ticket-properties-schema.json，导出于 2026-12-05T06:35:27.538Z，SHA-256 为 `01cfa320ff2485864b56ed544bc85e054592ce89a5f13715a86cea03c9ca07a3`。条件必填来自 Gate 1 Chrome 勘察，Create 弹窗必填仍待确认。aigc_language 为单选，门户有自定义对象「关联项目」。Gate 5 评估它的 objectTypeId、主键、Ticket 关联方向/基数及最小只读权限，作为项目级锚点。上线前以人工核准的本地项目和语言任务作为绑定范围。
@@ -19,7 +21,7 @@ Gate 2 评审稿 · 2026-12-05　基线 `feat/hubspot-integration @ cdb41b02bab3
 | migrations.mjs、schema-contract.json、verify-schema、cleanup-inventory | 基线注册到 0013，旧设计以 0008 收尾 | 从基线追加 0014、契约及清理登记 |
 | 已发布 0001–0013 | 0009 Deseret 接入、0010 归档、0011 状态修复、0012 来源追踪、0013 task-share-review。0013 发布摘要 9b34a55fe093a0658dc88462c259509507199fea9a31fff01d62b1f2f59f1457 | 冻结原字节、编号和摘要；禁引入旧 0008/0009 方案 |
 
-视觉锚点为 SalesProjectBriefModal（WorkbenchClient.tsx:3612）和 ProjectRequestsPage（5027）。工单信息、交付规格和文档作为现有弹窗分区；状态徽章、差异弹窗、附属来源标签嵌入 AIGC 工作台。纸底 #FAFAF7、主绿 #045538、深底 #15231E、墨色 #18342A、暖提示 #FFF0D4 / #744516。移动端单列，弹窗内容独立滚动。
+视觉锚点为 SalesProjectBriefModal（WorkbenchClient.tsx:3612）和 ProjectRequestsPage（5027）。工单信息、交付规格和文档作为现有弹窗分区；状态徽章、差异弹窗、附属来源标签嵌入 AIGC 工作台。纸底 #FAFAF7、主绿 #045538、深底 #15231E、墨色 #18342A、暖提示 #FFF0D4 / #744516。移动端单列，弹窗内容独立滚动。视觉锚点只约束组件外观，不约束页面归属与菜单位置，后者以 §7.1 为准。
 
 ## 2　Ticket ↔ AIGC 字段与状态
 
@@ -450,6 +452,58 @@ DELETE FROM hubspot_deleted_tombstones WHERE external_object_type='ticket' AND e
 
 **首版 UI 契约（仅本次 HubSpot 接入）。** 移除独立跨系统「更新交付阶段（返修 / 完成 / 挂起）」弹窗。销售返修沿用 sales.customer_feedback，直接记录修改意见，零出站入队；本地暂停沿用原项目状态。将「同步结单至 HubSpot」收拢至 project.deliver 已关联 Ticket 的交付区，仅展示只读交付回执日、已确认的 Accepted 验收状态与可选验收日。队列用只读外部阶段徽章，Rework 提示核对，On Hold 显示「HubSpot 外部挂起」。连接状态栏只读展示实际模式；默认掩码在受控双向下显示「当前写回策略：仅最终交付写回 Completed」。只读或关闭时如实标明写回停用。四个内部工序不提供同步按钮，里程碑配置没有前端入口。保留差异核对及待核详情。
 
+### 7.1　导航与页面结构
+
+本节与上述首版 UI 契约同级，属于验收项。凡改动菜单、页面归属、面包屑或新建入口，先改本节或追加决策记录，再改代码；实测修复也不例外。
+
+**原则**
+
+1. 一类业务对象只有一个归属页面。需求（project_requests）是项目的前置阶段，受理队列与项目列表同属「项目管理」。
+2. 一类对象只有一个新建流程。可以在上下文中另设入口（例如客户详情内提交项目资料），但必须打开同一个对话框，不得分叉成不同流程。
+3. 一级菜单只随角色和部署级能力开关变化，不随数据条数、客户归属等运行数据出现或消失；数量变化用分区角标表达。
+4. 菜单与页面标题不使用「项目立项」。立项是受理或新建的结果，不是一个独立页面。
+
+**各角色结构**
+
+| 角色 | 一级菜单（本接入相关） | 页面内结构 | 新建入口 |
+|---|---|---|---|
+| PM（project） | 项目管理。无独立需求菜单 | 列表页标题下设两个分区：「项目列表」「需求受理」，后者角标为当前可办的待受理条数（需求 submitted + Deseret 待受理，见 D-IA-2）；名称与原型页面标题「需求受理」一致，避免与分区内的「待受理需求」状态页签重名。「需求受理」分区须具备 projects.manage，与 HubSpot 开关无关：HubSpot 需求能力开启时，分区内显示连接状态栏、同步、暂存与差异核对；关闭时列销售提报的需求。无论 HubSpot 是否开启，Deseret Book 项目的受理状态都并入本分区（D-IA-2） | 项目管理页头唯一「新增项目」（UnifiedProjectCreateDialog），两个分区共用；受理队列内不再放新建项目按钮 |
+| Sales（client） | 我的制作需求。HubSpot 需求能力开启（hubspotIntakeActive）时显示；交付专用视图（requestsAccess=false）不显示 | 本人需求列表、状态、submitted 修订 | 「我的制作需求」页头「新建需求」；客户页「提交项目资料」为上下文入口，二者共用 SalesProjectBriefModal |
+| Editor、QC、system | 不变，无需求入口 | 不变 | 不变 |
+
+**地址与跳转**
+
+| 地址或来源 | 角色 | 结果 |
+|---|---|---|
+| `/?view=projects` | PM | 项目列表分区 |
+| `/?view=projects&section=intake` | PM | 需求受理分区；无 projects.manage 时显示项目列表 |
+| `/?view=requests` | PM | 原地替换为 `/?view=projects&section=intake`，兼容旧书签与 Gate 5 链接 |
+| `/?view=requests` | Sales | 我的制作需求；HubSpot 需求能力关闭时回到工作台 |
+| 通知 targetType=request | PM / Sales | PM 进入需求受理分区；Sales 进入我的制作需求，不可用时进入客户管理 |
+
+分区切换写入地址栏，浏览器后退可回到上一分区。离开含未保存规划草稿的分区时，沿用现有草稿离开确认。
+
+**决策记录**
+
+D-IA-1（2026-12-07）：撤回 Gate 5 提交 `f3ce585` 为 PM 新增的一级菜单「项目立项」，受理队列并入项目管理的「需求受理」分区。
+
+- 依据：原型 `intake.js` 的面包屑为「项目管理 / 待受理需求」；需求文档 2026-12-04 第 18、190 行写的是「项目管理/待受理需求队列」。
+- 偏离成因：需求文档第 55 行称「PM 在 ProjectRequestsPage 查看 project_requests」，与当时代码不符（`a3e6372` 中 PM 无该菜单，`view=requests` 重定向到项目管理）；本规格 §1 只把 ProjectRequestsPage 列为视觉锚点，未定页面归属；Gate 5 修复未回写规格。
+- 附带修复：未开 HubSpot 时，客户页显示「待受理 N」，但 PM 没有可进入的受理页面。分区不再受 HubSpot 开关控制后，该缺口一并消除。
+- Sales 菜单更名为「我的制作需求」，与原型销售页标题一致；显示条件去掉与 hubspotIntakeActive 重复的客户归属判断，只随部署级能力开关变化。
+
+D-IA-2（2026-12-07）：Deseret Book 项目的受理状态并入「需求受理」分区，形成汇总受理视图。后端与数据模型不变。
+
+- 分区定位：项目列表回答「有哪些项目」，需求受理回答「哪份资料在等谁处理」。同一项目可以同时出现在两个分区，但在受理队列内只有一行。
+- 现状：Deseret 入站即由 intakeOwnerEmail 调用 project.create 建成原生项目（`db/deseret-integration.ts`），受理状态存于集成 state_json，前端受理在项目详情「出版社资料与审核」页签。project.create 同一事务会写一条 `accepted / pm_direct` 的 project_requests（`db/backend.ts` 立项写入），导致受理负责人在出版社资料仍待受理时就于「历史已立项」看到该项目。该显示错误由本决策一并修正。
+- 合并规则（`lib/intake-queue.ts`，仅前端展示）：PM 视图中，按 project_id 折叠 Deseret 项目对应的 pm_direct 记录，改以集成状态归栏。pending →「待受理需求」，状态「待受理」，操作「去受理」；needsSupplement →「待补充资料」，状态「待出版社补充」，操作「查看」；accepted →「历史已立项」，状态「已受理」。项目已暂停、交付、归档或终止且未受理的，只出现在「全部」，不计入可办数。
+- 计数：分区角标、摘要卡与页签均基于折叠后的同一份结果。角标只计可办的待受理（需求 submitted + Deseret 待受理）。
+- 权限：沿用各来源现有可见范围与服务端校验，不改写权限。需求按 pm_email 为本人或空；Deseret 项目按项目可见范围对 PM 开放，团队共享，行内显示项目负责人。受理动作仍在项目详情内完成，服务端照旧校验 projects.manage、阶段与版本。
+- 排序：Deseret 行以集成 updated_at（受理状态变更时间）参与「最近更新」排序，项目查询为此只读补出 `deseret_updated_at`。合并后再筛选、排序。
+- 跳转：Deseret 行打开 `/projects/:id?projectTab=publisher&returnSection=intake`。从该项目返回时回到需求受理分区；分区内的筛选条件不保留。
+- 生命周期：出版社有效补件使同一项目回到待受理，不新增行；重复推送不产生重复行。
+- 待办（本次不做）：PM 目前收不到 Deseret 到达及补件的站内通知（建项通知只发销售）。如需提醒，另立需求。
+
 对未认证返 401，角色禁用 403，越出本人范围 404，版本、合并、占用冲突 409，字段错误 422。按 authorityGuard + guardedMutation 的语义在同一原生事务内执行等价断言复查账号、能力、项目归属、客户状态和回收锁；UI 隐藏不构成授权。历史原文仅按业务范围访问，日志保留关联 ID 与结果码。
 
 已派发写请求按 §5 白名单使用 J13。确认整次未生效的 429 → retry，next_ms 计入 Retry-After（秒数或 HTTP-date）及抖动；确认未生效的 401/403 或 400/422 字段预校验拒收 → blocked，记录结果码并处理权限或字段问题。J13 只接受 retry、blocked。其他含糊的写响应、超时、连接中断、5xx 和响应丢失一律保留 dispatched_ms，进入 uncertain，只读对账。只读请求的瞬态失败可限次指数退避（1 秒起至 15 分钟，8 次后人工处理）。401/403 关闭受影响能力并告警，读权限不足暂停游标，Note 权限不足只阻断该 Note。合并碰撞、墓碑、归档一律停止发送。管理员降回 readonly_poll 时使连接租约失效，未发送作业冻结，重新开写逐笔复核；已在途作业记录 uncertain 并对账，不批量补发历史单。
@@ -470,6 +524,7 @@ DELETE FROM hubspot_deleted_tombstones WHERE external_object_type='ticket' AND e
 | 4 · 独立复核 | Opus 核锁、租约、权限、生命周期、SQL 和 UI，Gemini 独立构建/隔离回归 | 记录被审 revision、缺陷修复及复测证据 |
 | 5 · 专用 Ticket | 验 Create 必填、时区、Workflow 签名、主公司、授权范围；评估门户自定义对象「关联项目」的 ID、基数、可读能力及与项目级锚点的吻合度。验证唯一 aigc_request_id 上线前外建关闭；授权后只读→专用单受控双向，验证写入历史和回滚 | 比对本地/远端回执、范围、Note 隐私与读写开关；业务用户确认后再扩大范围 |
 | 5 · 直结与预留位 | 专用 Ticket 首先验证 Not Started → Completed，保存回执及 propertiesWithHistory。启用 Bit 1 或 Bit 2 前，逐条盘点门户 65 条 Workflow 对 hs_pipeline_stage 的触发、重入及后续写阶段规则；查明 2026-11-21 与 2026-12-01sourceType=INTEGRATION 写入方的 sourceId、归属及碰撞规则 | 留存触发器清单、写入方与阶段归属、碰撞处理和专用单验证记录。任一写入方或依赖未查明，两位均保持关闭；证据齐全后按 C03 双审、按位启用。直结被拒保持人工核对，不以补写中间阶段通过验收 |
+| 5 · 导航与页面结构（2026-12-07 补） | 五个角色分别在 HubSpot 关闭、readonly_poll、controlled_bidirectional 下截取菜单；PM 列表两个分区、角标、唯一「新增项目」；PM 无 projects.manage 时的分区回退；旧 `view=requests` 替换；通知跳转；后退恢复分区；与原型 `intake.js` 的面包屑和分区对照截图。D-IA-2：混合 HubSpot、销售与 Deseret 数据，Deseret 首次入站只计一条、退补减一、有效重提加一，pending Deseret 不出现在「历史已立项」，暂停或终止的未受理项目不计数；本人、其他 PM、无 projects.manage 三种身份；中英文与窄屏 | 菜单与页面结构和 §7.1 表格逐项一致；任何偏离先有决策记录，再改代码 |
 
 Gate 2 已定案的六项为专项补绑能力及 5 分钟双审计票据、四个默认语种映射、基于工单范围签批和 Accepted 的闭环、唯一 aigc_request_id、默认本地 Note、三项实测 SQL 红线。后续门控验证实现与门户配置。
 

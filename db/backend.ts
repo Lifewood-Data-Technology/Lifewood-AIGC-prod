@@ -1890,9 +1890,13 @@ const renderOutputDirectories = [
     order: 2,
   },
 ] as const;
+// `name` feeds stored task names and new folder stable names (`${code}_${name}`), so
+// en-GB keeps "English" and only its zh/en display labels say UK. `ar` stays valid for
+// historical records but is no longer offered for selection (new Arabic work uses ar-SA,
+// which is listed first so a legacy name lookup of "Arabic" resolves to it).
 const supportedLanguages = [
-  { code: "en-GB", name: "English", zh: "英语", en: "English" },
   { code: "en-US", name: "English (US)", zh: "英语（美国）", en: "English (US)" },
+  { code: "en-GB", name: "English", zh: "英语（英国）", en: "English (UK)" },
   { code: "zh-CN", name: "Chinese", zh: "中文", en: "Chinese" },
   { code: "ms-MY", name: "Bahasa Melayu", zh: "马来语", en: "Bahasa Melayu" },
   { code: "th-TH", name: "Thai", zh: "泰语", en: "Thai" },
@@ -1909,7 +1913,7 @@ const supportedLanguages = [
   { code: "fr-FR", name: "French", zh: "法语", en: "French" },
   { code: "de-DE", name: "German", zh: "德语", en: "German" },
   { code: "it-IT", name: "Italian", zh: "意大利语", en: "Italian" },
-  { code: "ar", name: "Arabic (Unspecified region)", zh: "阿拉伯语（未指定地区）", en: "Arabic (Unspecified region)" },
+  { code: "ar", name: "Arabic", zh: "阿拉伯语", en: "Arabic" },
   { code: "hi-IN", name: "Hindi", zh: "印地语", en: "Hindi" },
 ] as const;
 const customerRegions = new Set<string>(customerRegionOptions.map(([value]) => value));
@@ -2596,7 +2600,7 @@ export async function getPlatformData(email: string) {
   const projects = (
     await db
       .prepare(
-        `SELECT p.*, CASE WHEN integration.id IS NOT NULL THEN 'deseret_book' ELSE NULL END AS source_system, json_extract(integration.state_json,'$.intake') AS deseret_intake, json_extract(integration.state_json,'$.stage') AS deseret_stage, c.name AS client_name, sales.name AS sales_name, manager.name AS project_owner_name, cp.region, cp.industry, cp.contact_name, cp.contact_email, cp.contact_phone FROM projects p JOIN clients c ON c.id = p.client_id LEFT JOIN deseret_project_links integration ON integration.id=p.id LEFT JOIN accounts sales ON sales.email = p.sales_email LEFT JOIN accounts manager ON manager.email = p.project_owner_email LEFT JOIN client_profiles cp ON cp.client_id = c.id WHERE ${scope.sql} ORDER BY p.updated_at DESC`,
+        `SELECT p.*, CASE WHEN integration.id IS NOT NULL THEN 'deseret_book' ELSE NULL END AS source_system, json_extract(integration.state_json,'$.intake') AS deseret_intake, json_extract(integration.state_json,'$.stage') AS deseret_stage, integration.updated_at AS deseret_updated_at, c.name AS client_name, sales.name AS sales_name, manager.name AS project_owner_name, cp.region, cp.industry, cp.contact_name, cp.contact_email, cp.contact_phone FROM projects p JOIN clients c ON c.id = p.client_id LEFT JOIN deseret_project_links integration ON integration.id=p.id LEFT JOIN accounts sales ON sales.email = p.sales_email LEFT JOIN accounts manager ON manager.email = p.project_owner_email LEFT JOIN client_profiles cp ON cp.client_id = c.id WHERE ${scope.sql} ORDER BY p.updated_at DESC`,
       )
       .bind(...scope.values)
       .all<Record<string, unknown>>()
@@ -3213,11 +3217,18 @@ export async function getPlatformData(email: string) {
   ];
   const nameTranslations = translationIds.length ? (await db.prepare(`SELECT * FROM business_name_translations WHERE id IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(translationIds)).all<Record<string, unknown>>()).results : [];
   const hubspotRole = account.access;
-  const canReadHubspot = (hubspotRole === "client" && capabilities["requests.create"]) ||
-    (hubspotRole === "project" && capabilities["projects.manage"]);
+  // Intake view: Sales with requests.create or a PM with projects.manage. Delivery view: Sales who
+  // sign off finals (delivery.manage) see the close card for their own projects, nothing else.
+  const canReadIntake = Boolean((hubspotRole === "client" && capabilities["requests.create"]) ||
+    (hubspotRole === "project" && capabilities["projects.manage"]));
+  const canReadDelivery = Boolean(hubspotRole === "client" && capabilities["delivery.manage"]);
+  const canReadHubspot = canReadIntake || canReadDelivery;
   const hubspot = canReadHubspot && (hubspotRole === "client" || hubspotRole === "project") && process.env.HUBSPOT_ENABLED==="1"
-    ? await hubSpotPlatformSummary(env.DB,{email:account.email,role:hubspotRole,guards:[await mutationAuthority(db,account,
-        hubspotRole === "client" ? "requests.create" : "projects.manage")]},clients.map(c=>String(c.id)),capabilities["integrations.hubspot.bind"],readHubSpotConfig())
+    ? await hubSpotPlatformSummary(env.DB,{email:account.email,role:hubspotRole,guards:[
+        ...(canReadIntake ? [await mutationAuthority(db,account,hubspotRole === "client" ? "requests.create" : "projects.manage")] : []),
+        ...(canReadDelivery ? [await mutationAuthority(db,account,"delivery.manage")] : [])]},
+      canReadIntake ? clients.map(c=>String(c.id)) : [],capabilities["integrations.hubspot.bind"],readHubSpotConfig(),
+      {intake:canReadIntake,delivery:canReadDelivery})
     : undefined;
   return {
     account,
@@ -3821,6 +3832,8 @@ function languageScopedRequirement(value: string, language: string) {
     "Arabic",
     "英语",
     "英语（美国）",
+    "英语（英国）",
+    "English (UK)",
     "中文",
     "马来语",
     "泰语",
@@ -5589,6 +5602,14 @@ async function signoffAuthority(db: Database, actor: PublicAccount) {
   };
 }
 
+/** Shared HubSpot close hook for every final-delivery path. It runs inside the delivery
+ * transaction, after the local delivery rows, so a rejected close rolls back the delivery. */
+function hubspotDeliveryHook(projectId: string, taskId: string, receiptId: string, status: string | undefined, acceptanceDate: string | undefined) {
+  const config = readHubSpotConfig();
+  return config ? {after: (c: import("mysql2/promise").PoolConnection) =>
+    recordHubSpotDelivery(c, config, projectId, taskId, receiptId, status, acceptanceDate)} : undefined;
+}
+
 function checkSignoffRevision(expected: string | undefined, current: unknown) {
   if (expected !== undefined && String(expected) !== String(current))
     throw new PublicError("The task changed. Review the current final before saving.", 409, "STALE_RECORD");
@@ -6320,6 +6341,7 @@ export async function analyzeProjectRequest(
       );
     }
     const supportedLanguageText = supportedLanguages
+      .filter((item) => item.code !== "ar")
       .map((item) => `${item.code}: ${item.zh} / ${item.en}`)
       .join(", ");
     const prompt = `You are a senior AIGC video production project manager. Extract a factual, implementation-ready project brief from the sales overview and source documents below. Do not invent missing details. Put missing or ambiguous details in uncertainties, and contradictions in conflicts. Return both Chinese and English summaries. Deliverables are individual videos; each video may have multiple language versions. Use only these language codes when possible: ${supportedLanguageText}. Use YYYY-MM-DD dates or an empty string when unknown. Use 0 for unknown duration. Every source reference must name the originating document.\n\nSales overview:\nProject: ${request.title}\nRequirements: ${request.requirements}\nDue date: ${request.due_date}\nRequested languages: ${request.language_codes}\n\n${documentTexts.join("\n\n") || "Use only the sales overview."}`;
@@ -11212,6 +11234,11 @@ export async function runWorkflowAction(
       (payload.decision === "confirmed" ? "Customer confirmed the final." : "");
     if (payload.decision === "revision" && !summary)
       throw new PublicError("Customer revision notes are required.");
+    // A revision never closes the HubSpot ticket; a customer approval closes it only as Accepted.
+    if (payload.decision === "revision" && (payload.acceptance_status !== undefined || payload.acceptance_date !== undefined))
+      throw new PublicError("Acceptance details apply only to a customer approval.", 422, "HUBSPOT_ACCEPTANCE_NOT_APPLICABLE");
+    if (payload.decision === "confirmed" && payload.acceptance_status !== undefined && payload.acceptance_status !== "Accepted")
+      throw new PublicError("A customer approval closes the HubSpot ticket only as Accepted.", 422, "HUBSPOT_ACCEPTANCE_INVALID");
     const target = await db
       .prepare(
         `SELECT lp.id, lp.project_id, lp.status AS workflow_status, lp.revision AS workflow_revision, lp.language, p.name AS project_name, p.client_id, p.project_owner_email, pf.id AS file_id, pf.status AS file_status FROM language_projects lp JOIN projects p ON p.id = lp.project_id JOIN project_files pf ON pf.id = ? AND pf.project_id = p.id AND pf.language_project_id = lp.id WHERE lp.id = ? AND (${scope.sql})`,
@@ -11231,6 +11258,7 @@ export async function runWorkflowAction(
       "待客户预览", Number(target.workflow_revision), scope);
     const feedbackId = crypto.randomUUID();
     const confirmed = payload.decision === "confirmed";
+    const deliveredReceiptId = crypto.randomUUID();
     const nextStatus = confirmed ? "已交付" : "待最终确认";
     const feedbackStatus = confirmed ? "Delivered" : "Pending PM review";
     const remaining = confirmed
@@ -11325,7 +11353,7 @@ export async function runWorkflowAction(
             `INSERT INTO deliveries (id, project_id, language_project_id, file_id, owner_email, status, notes, delivered_at, created_at) VALUES (?, ?, ?, ?, ?, 'Delivered', ?, ?, ?)`,
           )
           .bind(
-            crypto.randomUUID(),
+            deliveredReceiptId,
             target.project_id,
             target.id,
             target.file_id,
@@ -11369,7 +11397,8 @@ export async function runWorkflowAction(
           ),
       );
     await guardedMutation(db, `${authority.sql} AND ${targetGuard.sql} AND NOT EXISTS (SELECT 1 FROM deseret_project_links WHERE id = ?)`,
-      [...authority.values, ...targetGuard.values, String(target.project_id)], statements);
+      [...authority.values, ...targetGuard.values, String(target.project_id)], statements,
+      confirmed ? hubspotDeliveryHook(String(target.project_id), String(target.id), deliveredReceiptId, payload.acceptance_status, payload.acceptance_date) : undefined);
     return { ok: true, feedbackId, status: nextStatus, allDelivered };
   }
   if (action === "project.customer_feedback.resolve") {
@@ -11679,10 +11708,8 @@ export async function runWorkflowAction(
     const deliveryGuard = `${authority.sql} AND ${targetGuard.sql} AND EXISTS (SELECT 1 FROM aigc_folders dest WHERE dest.id=? AND dest.language_project_id=? AND dest.folder_code='05.final' AND ${liveFolderSql("dest.id")})`;
     const deliveryValues = [...authority.values,...targetGuard.values,finalFolder.id,String(file.language_project_id)];
     const deliveredReceiptId = crypto.randomUUID();
-    const hubspotConfig = readHubSpotConfig();
-    const hubspotHooks = hubspotConfig ? {after:(c:import("mysql2/promise").PoolConnection)=>
-      recordHubSpotDelivery(c,hubspotConfig,String(file.project_id),String(file.language_project_id),deliveredReceiptId,
-        payload.acceptance_status,payload.acceptance_date)} : undefined;
+    const hubspotHooks = hubspotDeliveryHook(String(file.project_id), String(file.language_project_id), deliveredReceiptId,
+      payload.acceptance_status, payload.acceptance_date);
     const deliveryStatements: DatabaseStatement[] = [
       db
         .prepare(

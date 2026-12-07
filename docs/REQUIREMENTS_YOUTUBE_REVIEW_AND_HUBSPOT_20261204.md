@@ -53,6 +53,7 @@
 4. **销售需求录入与 PM 项目管理**
    - 销售通过 `ClientModal` / `SalesProjectBriefModal`（[WorkbenchClient.tsx](../app/WorkbenchClient.tsx#L3281-L3705)）提交需求至 `project_requests` + `project_request_revisions` + `project_request_documents`。
    - PM（`project`）在 `ProjectRequestsPage` 查看 `project_requests`，调用智谱 AI 提炼并核对后受理生成 `projects` / `project_videos` / `language_projects`，随后在 [ProjectManagementWorkspace.tsx](../app/ProjectManagementWorkspace.tsx) 管理项目。
+     - **更正（2026-12-07）**：上句与当时代码不符。基线中 PM 没有可进入 `ProjectRequestsPage` 的菜单，`view=requests` 会重定向到项目管理。页面归属以 [技术规格 §7.1](../prototypes/phase2-hubspot-20261205/TECH_SPEC_ZH.md) 为准：受理队列是项目管理内的「需求受理」分区。
    - 系统管理员（`system`）菜单与数据范围严格限定于账号、权限、日志、菜单、运维配置（`allowedNav.system` 见 [WorkbenchClient.tsx](../app/WorkbenchClient.tsx#L1781-L1793)）。
 5. **MySQL 结构与迁移约束**
    - 已发布迁移固定为 `0001`–`0008`（[scripts/mysql/migrations.mjs](../scripts/mysql/migrations.mjs)），严禁改写已发布迁移文件或校验和。

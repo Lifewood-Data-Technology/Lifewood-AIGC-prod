@@ -1,7 +1,7 @@
 /* Role-specific query arrangements; business controls and workspaces retain their behavior. */
 .app-shell .pm-project-list .pm-list-filters {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
 }
 .app-shell .pm-project-list .pm-list-filters > .data-list-field {
@@ -10,6 +10,17 @@
   margin: 0;
 }
 .app-shell .pm-project-list .pm-list-filters .select-control { min-width: 0; }
+.app-shell .pm-project-list .data-list-primary {
+  --query-reset-height: 34px;
+  --query-reset-padding: 4px 14px;
+}
+.app-shell .main-content .pm-project-list .data-list-toolbar .data-list-primary :is(.pm-search, button.query-reset-button) {
+  min-height: 34px;
+  height: 34px;
+}
+@media (min-width: 1120px) {
+  .app-shell .pm-project-list .pm-list-filters { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
 .app-shell .pm-project-list .data-list-summary-content { flex: 1 0 180px; }
 .app-shell .pm-project-list .pm-project-table td:nth-child(2) { min-width: 180px; max-width: 300px; }
 .app-shell .pm-project-list .pm-project-table td:nth-child(3) { min-width: 160px; max-width: 240px; }

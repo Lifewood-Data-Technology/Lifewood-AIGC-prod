@@ -123,6 +123,8 @@ html:has(.modal-backdrop), body:has(.modal-backdrop) { overflow: hidden; }
 }
 .production-workspace-modal:not(.editor-prototype-drawer)>header { border-bottom-color:var(--line); }
 .production-workspace-modal:not(.editor-prototype-drawer)>[data-dialog-toolbar] { background:color-mix(in srgb,var(--surface-2) 42%,var(--surface)); border-bottom-color:var(--line); }
+/* A bordered result notice must not span the dialog edge to edge. */
+.production-workspace-modal:not(.editor-prototype-drawer)>.production-result[data-dialog-toolbar] { margin:10px 24px 0; min-width:0; overflow-wrap:anywhere; }
 .production-workspace-modal:not(.editor-prototype-drawer)>.dialog-scroll-body { background:var(--surface); }
 .production-workspace-modal:not(.editor-prototype-drawer)>[data-dialog-footer] { border-top-color:var(--line); }
 .production-workspace-modal:not(.editor-prototype-drawer) .production-search-toolbar>input { border:1px solid var(--line); background:var(--surface); }
@@ -206,6 +208,7 @@ html:has(.modal-backdrop), body:has(.modal-backdrop) { overflow: hidden; }
 @media (max-width: 600px) {
   .app-shell .operation-dialog.modal-card > header { padding: 16px; }
   .app-shell .operation-dialog.modal-card > footer { padding: 12px 16px; }
+  :is(.modal-card, .account-access-dialog):has(> .dialog-scroll-body) > :is(footer, [data-dialog-footer]) { max-height: min(260px, 42dvh); }
   .app-shell .modal-card > footer > button { flex: 0 0 auto; width: 100%; }
   .app-shell .operation-notice { inset: auto 16px 16px; width: auto; padding: 14px 16px; }
 }

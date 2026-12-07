@@ -89,10 +89,147 @@ test.after(async()=>{await act(async()=>root.unmount());dom.window.close();});
 test("portfolio matches the prototype hierarchy and keeps sales, exports and statuses logically placed",async()=>{
  await render();assert.equal(document.querySelector(".pm-pulse"),null);assert.ok(document.querySelector(".data-list-toolbar"));assert.ok(document.querySelector('select[aria-label="项目范围"]'));assert.ok(document.querySelector(".pm-project-table"));assert.equal(document.querySelector(".project-summary"),null);assert.equal(document.querySelector(".project-prototype-drawer"),null);assert.equal(document.querySelector(".page-heading p"),null);assert.equal([...document.querySelectorAll("option")].some(option=>["待补充资料","待交付"].includes(option.value)),false);assert.match(document.querySelector(".pm-project-table tbody").textContent,/销售：Sales A/);assert.doesNotMatch(document.querySelector(".pm-project-table tbody").textContent,/PRJ-HIDDEN|PM/);assert.equal(button("导出所选").disabled,true);const rowCheck=document.querySelector('.pm-project-table tbody input[type="checkbox"]');await act(async()=>rowCheck.click());assert.equal(button("导出所选").disabled,false);assert.ok(button("导出所选").closest(".data-list-result-actions"));await click("Brand launch");assert.equal(opened,project.id);
 });
-test("project, video and language forms are distinct native dialogs",async()=>{
- await render();await click("新增项目");assert.equal(dialog().querySelector("h2").textContent,"新建项目");assert.equal(dialog().querySelectorAll("input[type=checkbox]").length,0,"Create the project before its videos");assert.equal(dialog().querySelectorAll("select").length,2);await click("取消",dialog());assert.equal(dialog(),undefined);
- await render({selectedProjectId:project.id});assert.ok(document.querySelector(".pm-overview-strip"));assert.ok(document.querySelector(".pm-task-table"));assert.equal(document.querySelector(".project-stage-map"),null);await click("编辑视频");assert.equal(dialog().querySelector("h2").textContent,"编辑视频");assert.ok(dialog().querySelector('input[type=number]'));assert.equal(dialog().querySelector('input[type=date]'),null,"Editing a video must not overwrite task deadlines");await click("取消",dialog());await click("添加语言版本");assert.equal(dialog().querySelector("h2").textContent,"新建语言版本");assert.equal(dialog().querySelectorAll('input[type=checkbox]').length,20,"Integrated language catalog retains R15 and Deseret options; R15 adds Cantonese, Spanish, Portuguese and Arabic");assert.deepEqual([...dialog().querySelectorAll('.pm-checks label')].map(label=>label.textContent).filter(name=>["粤语","西班牙语","葡萄牙语","阿拉伯语"].includes(name)),["粤语","西班牙语","葡萄牙语","阿拉伯语"]);assert.equal(dialog().querySelector('input[type=checkbox]').disabled,true,"Existing languages cannot be duplicated");
+test("project list actions live in the page header", async () => {
+ await render();
+ const heading = document.querySelector(".page-heading");
+ assert.ok(button("人员负载", heading)?.classList.contains("secondary-button"));
+ assert.ok(button("新增项目", heading)?.classList.contains("primary-button"));
+ const toolbar = document.querySelector(".data-list-toolbar");
+ assert.equal(button("人员负载", toolbar), undefined);
+ assert.equal(button("新增项目", toolbar), undefined);
+ assert.equal(toolbar.querySelectorAll(".pm-list-filters > label").length, 8);
 });
+test("project, video and language forms are distinct native dialogs",async()=>{
+ await render();await click("新增项目");assert.equal(dialog().querySelector("h2").textContent,"新增项目");assert.deepEqual([...dialog().querySelectorAll(".project-form-steps li")].map(li=>li.textContent),["1基本信息","2需求与资料","3视频规划与确认"]);assert.equal(dialog().querySelectorAll("[data-form-step=\"0\"] select").length,2);await click("取消",dialog());assert.equal(dialog(),undefined);
+ await render({selectedProjectId:project.id});assert.ok(document.querySelector(".pm-overview-strip"));assert.ok(document.querySelector(".pm-task-table"));assert.equal(document.querySelector(".project-stage-map"),null);await click("编辑视频");assert.equal(dialog().querySelector("h2").textContent,"编辑视频");assert.ok(dialog().querySelector('input[type=number]'));assert.equal(dialog().querySelector('input[type=date]'),null,"Editing a video must not overwrite task deadlines");await click("取消",dialog());await click("添加语言版本");assert.equal(dialog().querySelector("h2").textContent,"新建语言版本");assert.equal(dialog().querySelectorAll('input[type=checkbox]').length,19,"Integrated language catalog retains R15 and Deseret options; R15 adds Cantonese, Spanish, Portuguese and Arabic; legacy region-less Arabic is not selectable");const languageNames=[...dialog().querySelectorAll('.pm-checks label')].map(label=>label.textContent);assert.deepEqual(languageNames.slice(0,2),["英语（美国）","英语（英国）"],"US English first, UK English explicitly labelled second");assert.equal(languageNames.includes("英语"),false);assert.equal(languageNames.some(name=>/未指定地区/.test(name)),false);assert.deepEqual(languageNames.filter(name=>["粤语","西班牙语","葡萄牙语","阿拉伯语"].includes(name)),["粤语","西班牙语","葡萄牙语","阿拉伯语"]);const languageChecks=dialog().querySelectorAll('.pm-checks input[type=checkbox]');assert.equal(languageChecks[1].disabled,true,"Existing languages (fixture task is en-GB) cannot be duplicated");assert.equal(languageChecks[0].disabled,false);
+});
+async function editField(field, value) {
+ const prototype = Object.getPrototypeOf(field);
+ await act(async () => {
+   Object.getOwnPropertyDescriptor(prototype, "value").set.call(field, value);
+   field.dispatchEvent(new Event(field.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
+ });
+}
+
+async function prepareProject(files = []) {
+ await click("新增项目");
+ await click("下一步", dialog());
+ assert.equal(dialog().querySelector("[aria-current=step]").textContent, "1基本信息");
+ await editField(dialog().querySelector('[name=clientId]'), "client-1");
+ await editField(dialog().querySelector('[name=name]'), "New film");
+ await editField(dialog().querySelector('[name=dueDate]'), "2099-12-31");
+ await editField(dialog().querySelector('[name=priority]'), "urgent");
+ await click("下一步", dialog());
+ await editField(dialog().querySelector('[name=requirements]'), "Customer brief");
+ if (files.length) {
+   const picker = dialog().querySelector('input[type=file]');
+   Object.defineProperty(picker, "files", { configurable: true, value: files });
+   await act(async () => picker.dispatchEvent(new Event("change", { bubbles: true })));
+ }
+ await click("下一步", dialog());
+ assert.equal(dialog().querySelector("[aria-current=step]").textContent, "3视频规划与确认");
+}
+
+test("three-step creation requires an explicit language and persists project priority", async () => {
+ await render();
+ await prepareProject();
+ const card = dialog().querySelector(".video-plan-card");
+ const languages = [...card.querySelectorAll("input[type=checkbox]")];
+ assert.ok(languages.length > 1 && languages.every(input => !input.checked));
+ await click("确认创建项目", dialog());
+ assert.equal(mutations.length, 0);
+ await editField(card.querySelector("input"), "Launch video");
+ await click("确认创建项目", dialog());
+ assert.match(dialog().querySelector("[role=alert]").textContent, /至少一种语言/);
+ assert.equal(mutations.length, 0);
+ await act(async () => languages[0].click());
+ await click("确认创建项目", dialog());
+ assert.equal(dialog(), undefined);
+ const [{action,payload}] = mutations;
+ assert.equal(action, "project.create");
+ assert.equal(payload.priority, "urgent");
+ assert.equal(payload.requirements, "Customer brief");
+ assert.equal(JSON.parse(payload.videos)[0].name, "Launch video");
+ assert.deepEqual(JSON.parse(payload.languages), ["en-US"], "the first language choice is US English");});
+
+test("step 1 shows the customer's sales owner in a read-only field aligned with the other inputs", async () => {
+ await render({platform:{...data,clients:[{id:"client-1",name:"Fixture customer",owner_email:"sales@example.test"}]}});
+ await click("新增项目");
+ const owner = dialog().querySelector('[data-form-step="0"] label.project-form-owner > input');
+ assert.ok(owner, "the sales owner is an input inside a label, like its neighbours");
+ assert.equal(owner.closest("label").querySelector(":scope > span").textContent, "负责销售");
+ assert.doesNotMatch(dialog().querySelector('[data-form-step="0"]').textContent, /只读/);
+ assert.equal(owner.readOnly, true);
+ assert.equal(owner.getAttribute("aria-readonly"), "true");
+ assert.equal(owner.hasAttribute("name"), false);
+ assert.equal(owner.required, false);
+ assert.equal(owner.value, "");
+ assert.equal(owner.placeholder, "选择客户后显示");
+ assert.equal(owner.closest("label").querySelector("small").textContent, "沿用该客户已指定的负责销售。");
+ await editField(dialog().querySelector('[name=clientId]'), "client-1");
+ assert.equal(owner.value, "Sales A");
+ assert.equal([...new FormData(dialog().querySelector("form")).values()].includes("Sales A"), false);
+ assert.equal(dialog().querySelector('[name=clientId]').required, true, "customer stays required");
+});
+
+test("closing an unfinished creation keeps the draft until discard is confirmed", async () => {
+ const originalConfirm = window.confirm;
+ try {
+   await render();
+   await prepareProject();
+   window.confirm = () => false;
+   await click("取消", dialog());
+   assert.equal(dialog().querySelector('[name=name]').value, "New film");
+   window.confirm = () => true;
+   await click("取消", dialog());
+   assert.equal(dialog(), undefined);
+   assert.equal(mutations.length, 0);
+ } finally { window.confirm = originalConfirm; }
+});
+
+test("deferring video planning preserves the draft and creates a project without videos", async () => {
+ await render({platform:{...data, videos:[], languages:[]}});
+ assert.match(document.querySelector(".pm-project-table tbody").textContent, /待规划视频/);
+ await prepareProject();
+ const toggle = dialog().querySelector(".project-planning-toggle input");
+ assert.equal(toggle.checked, false);
+ await editField(dialog().querySelector(".video-plan-card input"), "Keep draft");
+ await act(async () => toggle.click());
+ assert.equal(dialog().querySelector(".video-plan-card"), null);
+ await act(async () => toggle.click());
+ assert.equal(dialog().querySelector(".video-plan-card input").value, "Keep draft");
+ await act(async () => toggle.click());
+ await click("确认创建项目", dialog());
+ assert.equal(mutations.length, 1);
+ const {payload} = mutations[0];
+ assert.deepEqual([payload.planningOnly,payload.priority,payload.requirements,payload.videos,payload.languages], ["true","urgent","Customer brief","[]","[]"]);
+ await render({platform:{...data,languages:[]}});
+ assert.match(document.querySelector(".pm-project-table tbody").textContent, /待添加语言版本/);
+});
+
+test("document retries upload only failed files against the original request", async () => {
+ const originalFetch = globalThis.fetch, uploads = [];
+ let attempts = 0;
+ globalThis.fetch = async (url, init) => {
+   assert.equal(String(url), "/api/request-documents");
+   const name = init.body.get("file").name;
+   uploads.push([init.body.get("requestId"), name]);
+   const failed = name === "two.txt" && attempts++ === 0;
+   return Response.json(failed ? {error:"Temporary failure"} : {ok:true,id:name}, {status:failed ? 503 : 200});
+ };
+ try {
+   await render({mutate:async(action,payload)=>{mutations.push({action,payload});return {requestId:"new-request"};}});
+   await prepareProject(["one.txt","two.txt"].map(name=>new dom.window.File(["Brief"],name,{type:"text/plain"})));
+   await act(async()=>dialog().querySelector(".project-planning-toggle input").click());
+   await click("确认创建项目",dialog());
+   assert.match(dialog().querySelector("[role=alert]").textContent,/已上传 1 份文档，1 份上传失败.*two.txt/);
+   await click("重试失败文档",dialog());
+   assert.deepEqual(uploads,[["new-request","one.txt"],["new-request","two.txt"],["new-request","two.txt"]]);
+   assert.equal(mutations.length,1);
+   assert.match(document.querySelector(".pm-feedback").textContent,/2 份文档已上传/);
+ } finally { globalThis.fetch = originalFetch; }
+});
+
 test("legacy material status is normalized in the visible list and sales filter uses the sales account",async()=>{
  await render({platform:{...data,projects:[{...project,workflow_status:"待补充资料",status:"待补充资料"}]}});
  assert.equal(document.querySelector('.pm-status').textContent,"待分配");
@@ -103,12 +240,12 @@ test("legacy material status is normalized in the visible list and sales filter 
  assert.equal(document.querySelectorAll('.pm-project-table tbody tr').length,1);
 });
 test("language save uses a compact in-page confirmation instead of the global result modal",async()=>{
- await render({selectedProjectId:project.id});await click("添加语言版本");const choices=dialog().querySelectorAll('input[type="checkbox"]');await act(async()=>choices[1].click());await act(async()=>dialog().querySelector("form").requestSubmit());assert.equal(dialog(),undefined);assert.match(document.querySelector(".pm-feedback").textContent,/配置已保存/);assert.equal(document.querySelector(".operation-dialog"),null);
+ await render({selectedProjectId:project.id});await click("添加语言版本");const choices=dialog().querySelectorAll('input[type="checkbox"]');await act(async()=>choices[0].click());await act(async()=>dialog().querySelector("form").requestSubmit());assert.equal(dialog(),undefined);assert.match(document.querySelector(".pm-feedback").textContent,/配置已保存/);assert.equal(document.querySelector(".operation-dialog"),null);
 });
 test("project forms retain their input and display the exact API error inline",async()=>{
  await render({selectedProjectId:project.id,mutate:async()=>{throw new Error("请填写今天或之后的有效截止日期。");}});
  await click("添加语言版本");
- await act(async()=>dialog().querySelectorAll('input[type=checkbox]')[1].click());
+ await act(async()=>dialog().querySelectorAll('input[type=checkbox]')[0].click());
  await act(async()=>dialog().querySelector('form').requestSubmit());
  assert.equal(document.querySelectorAll('dialog[open]').length,1);
  assert.match(dialog().querySelector('[role=alert]').textContent,/请填写今天或之后的有效截止日期/);
@@ -149,7 +286,7 @@ test("route changes dismiss the old task dialogs without discarding list filters
  await act(async()=>root.render(React.createElement(Workspace,{...base,selectedProjectId:""})));
  assert.equal(dialog(),undefined);assert.ok(document.querySelector(".pm-project-table"));
  await act(async()=>root.render(React.createElement(Workspace,{...base,selectedProjectId:project.id,selectedLanguageId:task.id})));
- assert.equal(dialog().querySelector("h2").textContent,"Launch film · 英语");
+ assert.equal(dialog().querySelector("h2").textContent,"Launch film · 英语（英国）");
 });
 test("modal geometry and scroll reservation remain scoped to project management",async()=>{
  const css=await readFile(new URL("../app/pm-workspace.css",import.meta.url),"utf8");
@@ -161,7 +298,7 @@ test("modal geometry and scroll reservation remain scoped to project management"
 });
 test("English project controls preserve the same independent workflows",async()=>{
  await render({locale:"en"});assert.equal(document.querySelector("h1").textContent,"Project management");
- await click("Create project");assert.equal(dialog().querySelector("h2").textContent,"New project");await click("Cancel",dialog());
+ await click("Create project");assert.equal(dialog().querySelector("h2").textContent,"Create project");await click("Cancel",dialog());
  await render({locale:"en",selectedProjectId:project.id});await click("Track progress");
  assert.deepEqual([...dialog().querySelectorAll('[role=tab]')].map(node=>node.textContent),["Overview","Client review and discussion","Production workflow","Daily reports","Task files","Assignment & handovers"]);
 });

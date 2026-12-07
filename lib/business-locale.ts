@@ -13,8 +13,9 @@ export function originalBusinessName(row: Row, kind: string = "project") {
   const keys = nameFields(kind);
   return str(row[keys.source] || row[keys.field]);
 }
+/** Selectable production languages, in picker order. */
 export const languageLabels = [
-  ["en-GB", "英语", "English"], ["en-US", "英语（美国）", "English (US)"], ["zh-CN", "中文", "Chinese"],
+  ["en-US", "英语（美国）", "English (US)"], ["en-GB", "英语（英国）", "English (UK)"], ["zh-CN", "中文", "Chinese"],
   ["ms-MY", "马来语", "Bahasa Melayu"], ["th-TH", "泰语", "Thai"],
   ["id-ID", "印度尼西亚语", "Indonesian"], ["vi-VN", "越南语", "Vietnamese"],
   ["ja-JP", "日语", "Japanese"], ["ko-KR", "韩语", "Korean"],
@@ -22,12 +23,25 @@ export const languageLabels = [
   ["pt-BR", "葡萄牙语", "Portuguese"], ["ar-SA", "阿拉伯语", "Arabic"],
   ["zh-TW", "繁体中文", "Chinese (Traditional)"], ["es-419", "西班牙语（拉丁美洲）", "Spanish (Latin America)"],
   ["fr-FR", "法语", "French"], ["de-DE", "德语", "German"], ["it-IT", "意大利语", "Italian"],
-  ["ar", "阿拉伯语（未指定地区）", "Arabic (Unspecified region)"], ["hi-IN", "印地语", "Hindi"],
+  ["hi-IN", "印地语", "Hindi"],
 ] as const;
+// Codes no longer offered for selection that historical tasks may still carry.
+const legacyLanguageLabels = [["ar", "阿拉伯语", "Arabic"]] as const;
+// Earlier labels and codes, resolved to what the picker offers today.
+const legacyLanguageAliases: Record<string, string> = {
+  english: "en-US", "英语": "en-US", ar: "ar-SA", "arabic (unspecified region)": "ar-SA", "阿拉伯语（未指定地区）": "ar-SA",
+};
+/** Resolve a code or a current/legacy language name to a selectable code. */
+export function selectableLanguageCode(raw: unknown) {
+  const value = str(raw).trim().toLowerCase();
+  return languageLabels.find(row => row.some(v => v.toLowerCase() === value))?.[0] ?? legacyLanguageAliases[value];
+}
 export function languageLabel(code: unknown, fallback: unknown, locale: BusinessLocale) {
   const key = str(code).toLowerCase();
-  const value = str(fallback).trim();
-  const match = languageLabels.find(row => row[0].toLowerCase() === key || row.some(v => v.toLowerCase() === value.toLowerCase()));
+  const value = str(fallback).trim().toLowerCase();
+  const rows = [...languageLabels, ...legacyLanguageLabels];
+  // Code wins over stored names: "Arabic" is both ar-SA's and legacy ar's name.
+  const match = rows.find(row => row[0].toLowerCase() === key) ?? (value ? rows.find(row => row.some(v => v.toLowerCase() === value)) : undefined);
   if (match) return match[locale === "zh" ? 1 : 2];
   if (key === "und") return locale === "zh" ? "待确认语言" : "Language needs review";
   return value || str(code);

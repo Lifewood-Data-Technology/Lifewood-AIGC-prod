@@ -32,8 +32,19 @@ html:has(.project-form-dialog[open]), body:has(.project-form-dialog[open]) { ove
 .app-shell .project-form-body [hidden] { display: none; }
 .project-form-help { font-size: .875rem; line-height: 1.6; color: var(--muted); margin: 0 0 16px; }
 .project-form-owner { display: grid; align-content: start; gap: 8px; min-width: 0; }
-.project-form-owner strong { overflow-wrap: anywhere; }
-.project-form-owner small { color: var(--muted); }
+.project-form-owner small { color: var(--muted); font-size: .8125rem; line-height: 1.4; }
+/* Read-only owner: same 44px / 10px geometry as its editable neighbours, on a recessed
+   surface derived from theme tokens so it reads as fixed in light and dark themes. */
+.app-shell .modal-grid label.project-form-owner > input[readonly][aria-readonly="true"] {
+  height: var(--control-height, 2.75rem); min-height: var(--control-height, 2.75rem); padding: 0 12px;
+  border: 1px solid var(--line); border-radius: 10px;
+  background: color-mix(in srgb, var(--line) 30%, var(--surface)); color: var(--text);
+  text-overflow: ellipsis; cursor: default; box-shadow: none;
+}
+.app-shell .modal-grid label.project-form-owner > input[readonly][aria-readonly="true"]::placeholder { color: var(--muted); opacity: 1; }
+.app-shell .modal-grid label.project-form-owner > input[readonly][aria-readonly="true"]:focus { border-color: var(--line); box-shadow: none; outline: 0; }
+.app-shell .modal-grid label.project-form-owner > input[readonly][aria-readonly="true"]:focus-visible { outline: 1px dashed color-mix(in srgb, var(--accent) 55%, var(--line)); outline-offset: 2px; }
+.app-shell .modal-grid label.project-form-owner > input[readonly][aria-readonly="true"]:-webkit-autofill { -webkit-text-fill-color: var(--text); box-shadow: 0 0 0 1000px color-mix(in srgb, var(--line) 30%, var(--surface)) inset; }
 .project-form-review { display: grid; gap: 8px; padding: 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); overflow-wrap: anywhere; }
 .project-form-review p { margin: 0; max-height: 100px; overflow-y: auto; white-space: pre-wrap; }
 .project-form-dialog form > footer { display: flex; justify-content: space-between; flex-shrink: 0; flex-wrap: wrap; gap: 12px; padding: 16px 24px; border-top: 1px solid var(--line); background: var(--surface); }
@@ -46,3 +57,11 @@ html:has(.project-form-dialog[open]), body:has(.project-form-dialog[open]) { ove
   .project-form-dialog form > header, .project-form-dialog form > footer, .project-form-body { padding: 16px; }
   .app-shell .project-form-body .modal-grid { grid-template-columns: minmax(0,1fr); }
 }
+
+.project-form-dialog .project-planning-toggle { display: flex; flex-direction: row; align-items: center; gap: 8px; }
+.project-form-dialog .project-planning-toggle input { width: auto; flex: none; }
+.app-shell .modal-grid .upload-dropzone > .upload-drop-icon { display: grid; place-items: center; justify-content: center; width: 48px; height: 48px; font-size: 26px; color: var(--accent); margin: 0; }
+.app-shell .project-form-dialog form > footer button.primary-button { border-color: var(--accent); background: var(--accent); color: #fff; }
+.app-shell .project-form-dialog form > footer button.primary-button:hover:not(:disabled) { border-color: var(--accent-2); background: var(--accent-2); color: #fff; }
+.app-shell[data-theme="dark"] .project-form-dialog form > footer button.primary-button,
+.app-shell[data-theme="dark"] .project-form-dialog form > footer button.primary-button:hover:not(:disabled) { color: #10281b; }

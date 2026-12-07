@@ -3,7 +3,7 @@ import { hubspotSql as sql } from "./hubspot-sql";
 import { carryHubSpotDocuments,hsRows,hsWrite,one,updateHubSpotLink,enqueueHubSpotCompletion,enqueueHubSpotNote,type HubSpotConfig,type HubSpotDatabase } from "./hubspot-integration";
 import { recheck, type Actor } from "./hubspot-api-access";
 import { validCalendarDate } from "../lib/employee-workflow";
-import { hubspotStageName,canCloseHubSpotStage,mapHubSpotLanguage } from "../lib/hubspot-contract";
+import { hubspotStageName,canCloseHubSpotStage,mapHubSpotLanguage,sameHubSpotLanguage } from "../lib/hubspot-contract";
 import { readHubSpotDeliveryProof } from "./hubspot-delivery";
 import { PublicError } from "../lib/security-controls";
 
@@ -57,7 +57,7 @@ export async function acceptedHubSpotScope(c:PoolConnection,requestId:string,pro
   if(!code || !Number.isSafeInteger(confirmedQuantity) || confirmedQuantity < 1 || ["Draft","Rework","On Hold","Completed"].includes(hubspotStageName(props?.hs_pipeline_stage)??"Draft"))
     throw new PublicError("Confirm production language, quantity and Ticket stage.",409);
   const tasks=await hsRows(c,"SELECT id,language_code FROM language_projects WHERE project_id=? ORDER BY id FOR UPDATE",projectId);
-  const eligible=tasks.filter(t=>t.language_code===code);
+  const eligible=tasks.filter(t=>sameHubSpotLanguage(t.language_code,code));
   let languageProjectId:string|null;
   if(choice==="project" && tasks.length && eligible.length===tasks.length) languageProjectId=null;
   else if(explicitTask && eligible.some(t=>t.id===explicitTask)) languageProjectId=explicitTask;
@@ -75,24 +75,29 @@ export async function recordHubSpotDelivery(c:PoolConnection,config:HubSpotConfi
   for(const scope of await hsRows(c,sql.L04,projectId)){
     if(scope.language_project_id && scope.language_project_id!==taskId)continue;
     const [link]=await hsRows(c,sql.L02,scope.id);
-    if(!["synced","outbox_pending"].includes(link.sync_state))continue;
+    if(!link || !["synced","outbox_pending"].includes(link.sync_state))continue;
+    // An unfinished scope (other language tasks still open) never blocks the local delivery.
     const proof=await readHubSpotDeliveryProof(c,projectId,scope.language_project_id);
     if(!proof)continue;
-    if(status==="Partially Accepted"){
-      const remote=JSON.parse(link.raw_snapshot_json);
-      await updateHubSpotLink(c,link,{sync_state:"pending_review",conflict_snapshot_json:JSON.stringify({
-        base:remote,remote,local:{receiptId,acceptance_status:status},changeRequest:"partial_acceptance"})});
-      continue;
-    }
-    if(!status)continue;
-    if(status!=="Accepted" || acceptanceDate && (!validCalendarDate(acceptanceDate) || acceptanceDate<proof.actualCompletionDate))throw new PublicError("Confirm acceptance and use a date on or after delivery.",422);
-    // The original sign-off guard already requires customer acceptance and current-version delivery.
-    const snapshot=JSON.parse(link.raw_snapshot_json),stage=hubspotStageName(snapshot.properties?.hs_pipeline_stage);
-    if(!canCloseHubSpotStage(snapshot.properties?.hs_pipeline_stage) && stage!=="Completed"){
+    // Remote stage decides before acceptance input: a Completed ticket needs no write (inbound
+    // polling verifies its receipt), and a held/reworked/draft ticket goes to PM review.
+    const snapshot=JSON.parse(link.raw_snapshot_json),stageId=snapshot.properties?.hs_pipeline_stage;
+    if(hubspotStageName(stageId)==="Completed")continue;
+    if(!canCloseHubSpotStage(stageId)){
       const base=link.conflict_snapshot_json || JSON.stringify({base:snapshot,local:{receiptId,...proof},remote:snapshot});
       await updateHubSpotLink(c,link,{sync_state:"pending_review",conflict_snapshot_json:base});
       continue;
     }
+    if(status==="Partially Accepted"){
+      await updateHubSpotLink(c,link,{sync_state:"pending_review",conflict_snapshot_json:JSON.stringify({
+        base:snapshot,remote:snapshot,local:{receiptId,acceptance_status:status},changeRequest:"partial_acceptance"})});
+      continue;
+    }
+    // Automatic close is ready: the operator must state the acceptance explicitly. Throwing rolls
+    // back the whole delivery transaction, so the task stays in its previous state.
+    if(!status)throw new PublicError("Choose the customer's acceptance status before closing the HubSpot ticket.",422,"HUBSPOT_ACCEPTANCE_REQUIRED");
+    if(status!=="Accepted" || acceptanceDate && (!validCalendarDate(acceptanceDate) || acceptanceDate<proof.actualCompletionDate))throw new PublicError("Confirm acceptance and use a date on or after delivery.",422);
+    // The original sign-off guard already requires customer acceptance and current-version delivery.
     await enqueueHubSpotCompletion(c,config,link.id,receiptId,{...proof,...(acceptanceDate?{acceptanceDate}:{})});
     if(config.noteEnabled)await enqueueHubSpotNote(c,config,link.id,receiptId);
   }

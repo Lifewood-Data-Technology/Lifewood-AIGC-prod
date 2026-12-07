@@ -302,3 +302,50 @@ test("platform summary omits archived projects without failing healthy links, av
   assert.deepEqual(view.links[0].actions,["diff","reconcile"]);
   assert.equal(executed.includes(sql.J10),false);
 });
+test("delivery-only Sales summary lists only its sign-off links read-only, without requests access, actions or intake data",async()=>{
+  const sales:Actor={role:"client",email:"courier@example.test",guards:[{sql:"delivery_grant",values:[]}]};
+  const executed:{query:string;args:unknown[]}[]=[];
+  const signOff={id:"own",client_id:"client",project_id:"p-own",connection_id:"conn",language_project_id:null,external_object_id:"81",binding_mode:"auto_intake",
+    request_id:"secret-request",sync_state:"synced",head_sequence_no:null,conflict_snapshot_json:null,revision:3,intake_flags_json:"[]",
+    raw_snapshot_json:JSON.stringify({properties:{hs_pipeline_stage:"4243065534",subject:"Confidential subject",content:"Original private brief",hold_reason:null}})};
+  const db={async transaction<T>(fn:(c:PoolConnection)=>Promise<T>){return fn({execute:async(query:string,args:unknown[]=[])=>{
+    executed.push({query,args});
+    if(query===sql.C01) return [[{id:"conn",portal_id:"1",pipeline_id:"22",revision:1,mode:"controlled_bidirectional",outbound_milestones:1}]];
+    if(query.startsWith("SELECT 1 AS ok WHERE")) return [[{ok:1}]];
+    if(query===sql.L12) return [args[1]===sales.email?[signOff]:[]];
+    if(query===sql.L07) return [[signOff]];
+    if(query===sql.L02) return [[signOff]];
+    throw Error("Unexpected SQL in delivery summary test: "+query.slice(0,40));
+  }} as unknown as PoolConnection);}};
+  const view=await hubSpotPlatformSummary(db,sales,[],false,{createEnabled:true,uniqueRequestPropertyVerified:true},{intake:false,delivery:true});
+  assert.equal(view.requestsAccess,false);assert.equal(view.createEnabled,false);assert.deepEqual(view.actions,[]);
+  assert.equal(view.links.length,1);
+  const [link]=view.links;
+  assert.deepEqual([link.id,link.projectId,link.ticketId,link.stage,link.syncState,link.actions],["own","p-own","81","Not Started","synced",[]]);
+  assert.equal(link.requestId,null);assert.equal(link.subject,null);assert.equal(link.description.original,null);
+  assert.doesNotMatch(JSON.stringify(view),/Confidential subject|Original private brief|secret-request|raw_snapshot/);
+  // Delivery-only never walks the intake (customer-owner) path; the query is keyed by connection and signer.
+  assert.equal(executed.some(({query})=>query===sql.L07),false);
+  assert.deepEqual(executed.find(({query})=>query===sql.L12)?.args,["conn",sales.email]);
+  // The sign-off query covers only live projects the actor signs off, never project-less staging or recycled links.
+  for(const clause of ["JOIN projects p ON p.id=l.project_id","p.sales_email=?","l.sync_state<>'paused_recycled'","p.status NOT IN ('已归档','已终止')",
+    "cl.status<>'Disabled'","business_deletion_locks","lp.status<>'已终止'"]) assert.ok(sql.L12.includes(clause),clause);
+  assert.doesNotMatch(sql.L12,/FOR UPDATE/);
+  // Default callers keep the intake view unchanged.
+  assert.equal((await hubSpotPlatformSummary(db,{...sales,guards:[]},[],false)).requestsAccess,true);
+});
+test("Sales with intake and delivery merges sign-off links of customers owned by others without granting them actions",async()=>{
+  const {state,service}=fixture("controlled_bidirectional");
+  state.links.push({id:"intake",client_id:"client",project_id:"p",connection_id:"conn",language_project_id:null,external_object_id:"80",
+    sync_state:"pending_review",head_sequence_no:null,conflict_snapshot_json:'{"base":{"properties":{}},"remote":{"properties":{}}}',
+    raw_snapshot_json:'{"properties":{"hs_pipeline_stage":"4243065534"}}',intake_flags_json:"[]",revision:1});
+  const other={id:"other-owner",client_id:"other-client",project_id:"p-other",connection_id:"conn",language_project_id:null,external_object_id:"82",
+    binding_mode:"auto_intake",sync_state:"synced",head_sequence_no:null,conflict_snapshot_json:null,revision:1,intake_flags_json:"[]",
+    raw_snapshot_json:'{"properties":{"hs_pipeline_stage":"4243065535"}}'};
+  const db={async transaction<T>(fn:(c:PoolConnection)=>Promise<T>){return service.db.transaction(c=>fn({execute:async(query:string,args:unknown[]=[])=>
+    query===sql.L12?[[state.links[0],other]]:c.execute(query,args as never)} as unknown as PoolConnection));}};
+  const sales:Actor={role:"client",email:"sales@example.test",guards:[{sql:"intake_grant",values:[]},{sql:"delivery_grant",values:[]}]};
+  const view=await hubSpotPlatformSummary(db,sales,["client"],false,null,{intake:true,delivery:true});
+  assert.equal(view.requestsAccess,true);assert.deepEqual(view.actions,["sync"]);
+  assert.deepEqual(view.links.map(link=>[link.id,link.actions]),[["intake",["diff"]],["other-owner",[]]]);
+});

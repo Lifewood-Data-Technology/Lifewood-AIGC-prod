@@ -8193,6 +8193,18 @@ button.brief-status-action {
   gap: 14px;
   padding: 17px;
 }
+/* Quiet scope note: returning a HubSpot-synced request stays inside AIGC. */
+.request-return-scope {
+  margin: 0;
+  padding: 9px 11px;
+  border-left: 3px solid var(--info, var(--accent));
+  border-radius: 7px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
 .request-return-form fieldset {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -11387,3 +11399,12 @@ button.brief-status-action {
 }
 
 .metric-bars > .overview-readout, .chart-legend > .overview-readout { cursor: default; }
+/* Request-queue source tags (HubSpot button, Deseret Book label) share one compact size so the
+   title / tag / note rhythm is identical on every row (TECH_SPEC §7.1, D-IA-2). */
+.app-shell .main-content .request-table td .request-source-tag { display: inline-flex; align-items: center; box-sizing: border-box; height: 24px; min-height: 24px; margin: 6px 0 2px; padding: 0 8px; border: 0; border-radius: 5px; font-size: 12px; font-weight: 500; line-height: 1; white-space: nowrap; box-shadow: none; }
+.app-shell .main-content .request-table td .request-source-tag.intake-source { background: var(--line-soft); color: var(--text); }
+.app-shell .main-content .request-table td .request-source-tag.hs-source { background: var(--accent-soft); color: var(--accent); }
+.request-table .deseret-intake-row { cursor: pointer; }
+/* The legacy `.table-actions button:last-child` rule assumes the last action is destructive. In the request
+   queue only the explicit `.danger` delete action is red; "Open project" / "Review intake" stay accent. */
+.request-table .table-actions button:last-child:not(.danger) { color: var(--accent); }
