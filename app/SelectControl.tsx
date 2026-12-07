@@ -53,15 +53,20 @@ export default function SelectControl({ locale = "zh", children, className = "",
     const button = trigger.current;
     const field = button && queryControlAnchor(button);
     const clickField = (event: MouseEvent) => {
-      if (!button || button.contains(event.target as Node) || event.target === element) return;
+      // defaultPrevented: an inner host already handled this click (label nested in another anchor).
+      if (!button || event.defaultPrevented || button.contains(event.target as Node) || event.target === element) return;
       event.preventDefault();
       button.focus();
       button.click();
     };
-    if (field && field !== button) field.addEventListener("click", clickField);
+    // A wrapping <label> forwards clicks on its caption to the hidden native select, which opens the
+    // browser's own picker (narrow, unstyled, anchored at the value). Every enclosing label is therefore
+    // intercepted too, whatever the menu anchor is, so a caption click always opens this control's menu.
+    const hosts = [...new Set([field, button?.closest("label")].filter((node): node is HTMLElement => Boolean(node) && node !== button))];
+    hosts.forEach(host => host.addEventListener("click", clickField));
     return () => {
       element.form?.removeEventListener("reset", reset);
-      if (field && field !== button) field.removeEventListener("click", clickField);
+      hosts.forEach(host => host.removeEventListener("click", clickField));
     };
   }, [locale]);
   useEffect(() => {
