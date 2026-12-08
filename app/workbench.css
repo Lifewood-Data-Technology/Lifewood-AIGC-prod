@@ -3358,6 +3358,18 @@
   align-self: flex-end;
   margin-top: auto;
 }
+/* In-form confirmation of a customer approval or delivery (replaces the native browser confirm). */
+.sales-confirm-strip {
+  margin-top: auto;
+  border: 1px solid var(--warn);
+  border-radius: 8px;
+  background: var(--warn-soft);
+  padding: 10px 12px;
+  display: grid;
+  gap: 8px;
+}
+.sales-confirm-strip p { margin: 0; font-size: 13px; color: var(--text); }
+.sales-confirm-strip .sales-decision-row { margin-top: 0; }
 .workflow-message {
   margin: 14px;
   border: 1px solid var(--line);

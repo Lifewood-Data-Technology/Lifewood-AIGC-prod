@@ -146,7 +146,7 @@ for(const accepted of [true,false])test(`menu preview serializes submission and 
 });
 test('menu delivery protects an in-flight submission even without optional notes',async()=>{
  let resolve,calls=0;const parameters={...dialogProps('delivery'),act:async()=>{calls++;return new Promise(done=>resolve=done);}};
- window.confirm=()=>true;await render(h(ReviewActionDialog,parameters));await click(exactButton('确认已交付客户'));assert.equal(calls,1);
+ window.confirm=()=>true;await render(h(ReviewActionDialog,parameters));await click(exactButton('确认已交付客户'));assert.equal(calls,0,'the first click only asks for confirmation inside the form');await click(exactButton('确认提交'));assert.equal(calls,1);
  window.confirm=()=>false;assert.equal(mayLeaveDrafts('zh'),false);await act(async()=>resolve(false));assert.equal(mayLeaveDrafts('zh'),true);window.confirm=()=>true;
 });
 test('preview and delivery summaries choose a video final, matching the dialog despite a newer audio version',async()=>{
@@ -210,4 +210,20 @@ test('shared final selection keeps language, MIME and previous per-entry status 
  assert.equal(salesFinalFile([...files,revision,delivered],'task',salesPreviewStatuses).id,'revision');
  assert.equal(salesFinalFile([...files,revision,delivered],'task',salesDeliveryStatuses).id,'delivered');
  assert.equal(salesFinalFile([{...video,mime_type:'audio/wav'}],'task'),undefined);
+});
+
+for(const mode of ['preview','delivery'])test(`UAT S4: menu ${mode} confirms inside the form, never with a native box, and closes the dialog after saving`,async()=>{
+ const previous=window.confirm;window.confirm=()=>{throw Error('native confirm must not be used for a final decision');};
+ try {
+  let calls=0,closed=0;const parameters={...dialogProps(mode),act:async()=>{calls++;return true;},close:()=>closed++};
+  await render(h(ReviewActionDialog,parameters));
+  const primary=mode==='preview'?'确认客户通过':'确认已交付客户';
+  await click(exactButton(primary));
+  assert.equal(calls,0);assert.ok(document.querySelector('.sales-confirm-strip'));
+  assert.match(document.querySelector('.sales-confirm-strip').textContent,mode==='preview'?/确认客户已通过这版成片/:/确认客户已收到这版成片/);
+  assert.equal(exactButton(primary),undefined,'the decision buttons are replaced while confirming');
+  await click(exactButton('返回修改'));assert.equal(document.querySelector('.sales-confirm-strip'),null);assert.equal(calls,0);
+  await click(exactButton(primary));await click(exactButton('确认提交'));
+  assert.equal(calls,1);assert.equal(closed,1,'the dialog closes after a saved decision');
+ } finally {window.confirm=previous;}
 });

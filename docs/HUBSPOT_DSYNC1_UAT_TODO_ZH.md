@@ -34,14 +34,14 @@
 
 ## 1. 前置条件
 
-- [ ] PRE-1 生产已部署 D-SYNC-1（3c5950e），迁移到 0016。（已完成）
-- [ ] PRE-2 HubSpot 测试数据已建：公司 378030854845、Project 929903283961、存量 Ticket 366705531623。（已完成）
-- [ ] PRE-3 Project 语种映射修复（"Mandarin Chinese" 等）已提交、推送并部署。**待用户授权**
+- [x] PRE-1 生产已部署 D-SYNC-1（3c5950e），迁移到 0016。（已完成；当前运行 `5b52d1d`）
+- [x] PRE-2 HubSpot 测试数据已建：公司 378030854845、Project 929903283961、存量 Ticket 366705531623。（已完成）
+- [x] PRE-3 Project 语种映射修复（"Mandarin Chinese" 等）已提交、推送并部署。（随 `46b010a` 部署）
 - [x] PRE-4 生产「客户管理」里已建客户「UAT TEST - Lifewood AIGC Sync」，负责人为 `george@lifewood.com`（sales）；处理 PM 为 `sunny@lifewood.com`。提前告知两人；PM 公共池上线前，新需求会分给最近登录的 PM，测试前请 sunny 先登录。**待用户操作**
 - [x] PRE-5 已配置环境变量：`HUBSPOT_INTAKE_PROJECT_ALLOWLIST=929903283961`（只收 UAT Project，§9.17）、`HUBSPOT_COMPANY_CLIENTS`、`HUBSPOT_INTAKE_UNIT=project`、`HUBSPOT_ENABLED=1`，连接保持 `readonly_poll`。脚本：`enable-project-readonly.sh`（须先加上白名单）。
 - [x] PRE-9 删除 12-07 Ticket 受理试运行留下的 17 条纯暂存 Ticket 链接（2026-12-08 完成，已备份）。
-- [ ] PRE-6 已确认 HubSpot Workflows 对 UAT 记录的副作用（见第 8 节），尤其是 Acceptance Status=Accepted 触发的开票通知。
-- [ ] PRE-8 写模式前设置 `HUBSPOT_WRITE_PROJECT_ALLOWLIST` 为 UAT 项目的本地 AIGC 项目 ID，确保其他项目只读。
+- [x] PRE-6 已确认 HubSpot Workflows 对 UAT 记录的副作用（见第 8 节），尤其是 Acceptance Status=Accepted 触发的开票通知。（2026-12-08，见 W-1 至 W-4）
+- [x] PRE-8 写模式前设置 `HUBSPOT_WRITE_PROJECT_ALLOWLIST` 为 UAT 项目的本地 AIGC 项目 ID，确保其他项目只读。
 - [ ] PRE-7 仿真代理已补齐写接口：属性定义（可切换 `hasUniqueValue`）、建 Ticket（可注入 409 冲突、超时、5xx）、Project 的建和改、按 `aigc_origin_key` / `aigc_project_id` 搜索。
 
 ## 2. S1 Project 受理（生产 + 仿真）
@@ -113,7 +113,7 @@
 ## 4. S3 按语言任务建 Ticket
 
 **生产（没有唯一属性）**
-- [ ] S3-F1 `HUBSPOT_CREATE_ENABLED=0` 时，不建单，没有任何 HTTP 写请求。
+- [x] S3-F1 `HUBSPOT_CREATE_ENABLED=0` 时，不建单，没有任何 HTTP 写请求。（2026-12-08：S1/S2 期间一直是 CREATE=0 的只读模式，`hubspot_sync_jobs` 始终为 0 条，HubSpot 中也没有 AIGC 写入的记录。）
 - [ ] S3-F2 只开 CREATE、不开 UNIQUE_VERIFIED，或者两个都开但属性不存在：拒绝建单，返回 `CREATE_UNAVAILABLE` 或预检失败，没有任何 HTTP 写请求。证据：审计和出站日志。**需授权进入写模式后才能测**
 
 **生产（唯一属性建好、已设白名单、已授权进入写模式后）**
@@ -151,7 +151,11 @@
 
 ## 5. S4 Project 完成回写（需另行授权进入写模式）
 
-- [ ] S4-P1 全部任务交付且 Ticket 关闭后，Project 只 PATCH 一次，改为 Completed 并写入 `actual_completion_date`，回读核验结果为 `APPLIED_VERIFIED`。
+- [x] S4-P1 全部任务交付且 Ticket 关闭后，Project 只 PATCH 一次，改为 Completed 并写入 `actual_completion_date`，回读核验结果为 `APPLIED_VERIFIED`。（2026-12-08 通过，`5b52d1d`。
+  准备（用户批准）：撤回 S2-B4/B5 的移动，两张 Ticket 回到 UAT Project 和原公司，sunny 确认差异后恢复 `synced`；env `HUBSPOT_PROJECT_COMPLETE_ENABLED=1`；双审切换完成位 0 → 1（连接 revision 3）。
+  流程：sunny 将 3 个语言任务分配给剪辑 brook、质检 ian-qa；brook 为每个任务上传 5 秒占位成片（“UAT TEST placeholder <语种>”）并提交质检；ian-qa 8 项清单全部通过；george 在「客户预览 → 提交结论」中选择验收状态 Accepted 并确认客户通过。
+  结果：每次确认后几秒内生成对应的关单作业：英语 #2、日语 #3、中文 #4，均为 `APPLIED_VERIFIED`；HubSpot 回读三张 Ticket 都是 Completed / Accepted / actual_completion_date 2026-12-08，写入方为 INTEGRATION 65259733。最后一个任务交付后生成 `project_complete`，结果 `APPLIED_VERIFIED`；UAT Project 929903283961 阶段为 Completed（d742ec1d…），actual_completion_date 为 2026-12-08，阶段历史只有一次 AIGC 写入。期间没有其他作业，日志 0 错误。按 W-1 结论，UAT Project 没有关联 Deal，Accepted 不会触发开票通知。）
+  - **体验问题（一次操作套了 4 层）：** “提交结论”弹窗本身已经是确认（必选验收状态，并有明确按钮），之后又弹出浏览器原生 `window.confirm`（`app/WorkbenchClient.tsx:9392`）、成功后的“操作结果”模态框（9405），而原弹窗没有自动关闭。建议去掉原生确认框，把“将写回 HubSpot Completed”的说明放在弹窗按钮旁；成功后自动关闭弹窗，改用自动消失的提示。
 - [ ] S4-B1 期间新出现一个手工 Ticket：阻止结项。（P1-2）
 - [ ] S4-B2 Ticket 被移出 Project，或者链接只剩历史（history-only）：不能算作完成证明，退回到交付证据判断。（第 4 轮）
 - [ ] S4-B3 结项后又新增任务：标记 `task_added_after_completion`。
@@ -186,10 +190,10 @@
 
 ## 8. HubSpot 侧副作用核对（测前完成）
 
-- [ ] W-1 「Acceptance Status = Accepted → 开票通知」Workflow 是否排除名称含 UAT 的记录？未排除的话，S4 关闭 UAT Ticket 时可能真的给财务发邮件，需要请管理员临时加排除条件。
-- [ ] W-2 Date Change Alert 已排除名称含 UAT 的记录。（已确认）
+- [x] W-1 「Acceptance Status = Accepted → 开票通知」Workflow 是否排除名称含 UAT 的记录？未排除的话，S4 关闭 UAT Ticket 时可能真的给财务发邮件，需要请管理员临时加排除条件。（2026-12-08 在 HubSpot 网页只读核对：Workflow 为 “AIGC Custom Project Accepted Ticket Invoice Notification”（新版编辑器，对象类型显示 N/A，已发布）。触发：任意 Ticket 的 Acceptance Status 变为 Accepted，**没有 UAT 排除**。流程：Ticket → 关联 Project（0-970）→ 该 Project 的 Deal（0-3）→ 分支：Deal 的 “AEO / GEO Service Model” 为 Custom Project 时，给 HS Revenue 发内部邮件“Custom project ticket accepted for invoice creation”；否则走 Fallback，不做任何事。API 核实：UAT Project 929903283961、930340470509 以及两家测试公司都没有关联 Deal，因此 UAT Ticket 被设为 Accepted 时不会发邮件。**上线提示：** 正式项目若关联了 Custom Project 的 Deal，AIGC 自动结单会触发这封给财务的开票通知，这正是业务预期，需提前告知财务。对象类型为 N/A 的其他 Workflow 涉及发票创建、联系表单、Lead 和 Deal，都不由 Ticket 或 Project 触发。）
+- [x] W-2 Date Change Alert 已排除名称含 UAT 的记录。（已确认；条件为 “Ticket name doesn't contain exactly UAT”）
 - [ ] W-3 「Closed Won → Project」只由 Deal 触发；测试中不建 Deal，所以不会触发。
-- [ ] W-4 「S-WF01 Draft → Not Started」对 AIGC 自动建的 Ticket 有什么影响（仿真无法验证，生产 S3 补测时观察）。
+- [x] W-4 「S-WF01 Draft → Not Started」对 AIGC 自动建的 Ticket 有什么影响（仿真无法验证，生产 S3 补测时观察）。（2026-12-08 观察 AIGC 建的 Ticket 366696295154 的属性历史：除 HubSpot 自动维护的字段外，只有 “Service Forecast | Initialize Calendar Date” 设置了 `service_forecast_as_of_date`；阶段仍为 Not Started，AIGC 关心的字段没有变化，AIGC 链接仍为 `synced`，没有标记。当前 Workflow 列表中已没有 S-WF01。另：私有应用在 HubSpot 中显示为 “BL4 Production Integration - Read Only”，但已具备写权限，名称容易误导，建议管理员改名。）
 
 ## 9. 收尾清理（需用户放行）
 

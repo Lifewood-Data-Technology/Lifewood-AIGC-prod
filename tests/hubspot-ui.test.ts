@@ -558,7 +558,10 @@ describe("touchpoint C · final delivery closes in HubSpot", () => {
     assert.match(source, /useHubSpotDelivery\(hubspot, language, languages, locale, \{ allowPartial: delivery \}\)/);
     assert.match(source, /const closePayload = decision === "revision" \? \{\} : hubspotClose\.payload\(\);/);
     assert.match(source, /\.\.\.\(decision === "confirmed" \? closePayload : \{\}\)/);
-    assert.match(source, /const closeNote = hubspotDeliveryConfirmNote\(hubspotClose\.context, closePayload, locale\);/);
+    // UAT S4: the HubSpot write note is shown in the in-form confirmation, not in a native browser box.
+    assert.match(source, /setConfirming\(\{ decision, note: hubspotDeliveryConfirmNote\(hubspotClose\.context, closePayload, locale\) \}\);/);
+    const conclusion = source.slice(source.indexOf("function TaskConclusion"), source.indexOf("type ReviewAction ="));
+    assert.doesNotMatch(conclusion, /window\.confirm/);
     assert.doesNotMatch(source, /\{delivery && hubspotClose\.render\(busy\)\}/);
   });
   for (const locale of ["zh", "en"] as const) it(`renders the blocked state with read-only reasons and disabled fields (${locale})`, async () => {

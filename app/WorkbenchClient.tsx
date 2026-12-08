@@ -9366,8 +9366,10 @@ function signoffAvailable(platform: Platform, project: Row | undefined, task: Ro
     (platform.permissions.canManageProjects && project.project_owner_email === platform.account.email);
 }
 
-function TaskConclusion({ language, final, locale, act, toast, initialNotes = "", hubspot, languages }: {
+function TaskConclusion({ language, final, locale, act, toast, initialNotes = "", hubspot, languages, onDone }: {
   language: Row; final: Row; initialNotes?: string; hubspot?: HubSpotPlatformSummary; languages?: Row[];
+  /** Called after a saved approval or delivery, so a dialog host can close itself. */
+  onDone?: () => void;
 } & Pick<ReviewPageProps, "locale" | "act" | "toast">) {
   const zh = locale === "zh";
   const delivery = language.status === "待交付";
@@ -9375,23 +9377,25 @@ function TaskConclusion({ language, final, locale, act, toast, initialNotes = ""
   const [target, setTarget] = useState({ fileId, revision });
   const [notes, setNotes] = useState(initialNotes);
   const [busy, setBusy] = useState(false);
+  // UAT S4: the final decision is confirmed inside this form (no native browser box); the HubSpot write is stated here.
+  const [confirming, setConfirming] = useState<{ decision: "confirmed" | "delivery"; note: string } | null>(null);
   const lock = useRef(false), active = useRef(true);
   useLayoutEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
   useDraftRisk(Boolean(notes.trim()) || busy);
   // Both final paths close the HubSpot ticket. A customer approval may only close it as Accepted.
   const hubspotClose = useHubSpotDelivery(hubspot, language, languages, locale, { allowPartial: delivery });
   const changed = fileId !== target.fileId || revision !== target.revision;
-  async function submit(decision: "revision" | "confirmed" | "delivery") {
+  const pending = changed ? null : confirming;
+  async function submit(decision: "revision" | "confirmed" | "delivery", confirmed = false) {
     if (lock.current || changed || !active.current || (decision === "revision" && !notes.trim())) return;
     // A revision request never validates or sends close fields.
     const closePayload = decision === "revision" ? {} : hubspotClose.payload();
     if (!closePayload) return;
-    // Only an Accepted ready close writes Completed; Partially Accepted is local delivery plus PM review.
-    const closeNote = hubspotDeliveryConfirmNote(hubspotClose.context, closePayload, locale);
-    const writeNote = closeNote ? "\n\n" + closeNote : "";
-    if (decision !== "revision" && !window.confirm((decision === "delivery"
-      ? (zh ? "确认客户已收到这版成片？" : "Confirm that the customer received this final?")
-      : (zh ? "确认客户已通过这版成片？" : "Confirm that the customer approved this final?")) + writeNote)) return;
+    if (decision !== "revision" && !confirmed) {
+      // Only an Accepted ready close writes Completed; Partially Accepted is local delivery plus PM review.
+      setConfirming({ decision, note: hubspotDeliveryConfirmNote(hubspotClose.context, closePayload, locale) });
+      return;
+    }
     lock.current = true;
     setBusy(true);
     const payload: Record<string, string> = { fileId };
@@ -9402,8 +9406,10 @@ function TaskConclusion({ language, final, locale, act, toast, initialNotes = ""
         : await act("sales.customer_feedback", { ...payload, languageProjectId: s(language.id), decision, comments: notes.trim(), ...(decision === "confirmed" ? closePayload : {}) });
       if (active.current && saved) {
         setNotes("");
+        setConfirming(null);
         toast(decision === "revision" ? (zh ? "修改意见已提交。" : "Revision request submitted.")
           : decision === "delivery" ? text[locale].deliverySaved : (zh ? "客户通过已记录。" : "Customer approval recorded."));
+        if (decision !== "revision") onDone?.();
       }
     } catch {
       if (active.current) toast(text[locale].error);
@@ -9414,17 +9420,25 @@ function TaskConclusion({ language, final, locale, act, toast, initialNotes = ""
   }
   return <fieldset className="sales-final-actions" disabled={busy}>
     <label className="sales-feedback-field">{delivery ? (zh ? "交付备注（选填）" : "Delivery note (optional)") : (zh ? "客户意见" : "Customer feedback")}
-      <textarea rows={3} value={notes} onChange={event => setNotes(event.target.value)}
+      <textarea rows={3} value={notes} readOnly={Boolean(pending)} onChange={event => setNotes(event.target.value)}
         placeholder={delivery ? undefined : zh ? "退回修改时，请填写需要调整的内容" : "Describe the changes needed for a revision"} />
     </label>
-    {hubspotClose.render(busy)}
+    {hubspotClose.render(busy || Boolean(pending))}
     {changed && <p role="alert">{zh ? "成片或任务状态已更新。" : "The final or task status has changed."} <button type="button"
       onClick={()=>setTarget({fileId, revision})}>{zh ? "已核对当前成片" : "I reviewed the current final"}</button></p>}
+    {pending ? <div className="sales-confirm-strip" role="group" aria-label={zh ? "确认提交" : "Confirm submission"}>
+      <p><strong>{pending.decision === "delivery" ? (zh ? "确认客户已收到这版成片？" : "Confirm that the customer received this final?")
+        : (zh ? "确认客户已通过这版成片？" : "Confirm that the customer approved this final?")}</strong>{pending.note && <span> {pending.note}</span>}</p>
+      <div className="sales-decision-row">
+        <button type="button" className="secondary-button" onClick={()=>setConfirming(null)}>{zh ? "返回修改" : "Go back"}</button>
+        <button type="button" className="primary-button" onClick={()=>void submit(pending.decision, true)}>{zh ? "确认提交" : "Confirm and submit"}</button>
+      </div>
+    </div> :
     <div className="sales-decision-row">{delivery ?
       <button type="button" className="primary-button" disabled={changed} onClick={()=>void submit("delivery")}>{zh ? "确认已交付客户" : "Confirm customer delivery"}</button> : <>
       <button type="button" className="secondary-button" disabled={changed || !notes.trim()} onClick={()=>void submit("revision")}>{zh ? "退回修改" : "Request changes"}</button>
       <button type="button" className="primary-button" disabled={changed} onClick={()=>void submit("confirmed")}>{zh ? "确认客户通过" : "Confirm customer approval"}</button>
-    </>}</div>
+    </>}</div>}
   </fieldset>;
 }
 
@@ -9470,7 +9484,8 @@ function ReviewActionDialog({ platform, languageId, kind, notes, locale, act, to
         <Status value={publisherTaskDisplayStatus(project.source_system, language.status, language.deseret_stage ?? project.deseret_stage)} locale={locale}/>
       </div>{final && signoffAvailable(platform, project, language, final) &&
         <TaskConclusion key={platform.account.email + ":" + platform.account.access + ":" + languageId + ":" + s(language.status)}
-          language={language} final={final} locale={locale} act={act} toast={toast} initialNotes={notes} hubspot={platform.hubspot} languages={platform.languages}/>}</div>}
+          language={language} final={final} locale={locale} act={act} toast={toast} initialNotes={notes} hubspot={platform.hubspot} languages={platform.languages}
+          onDone={close}/>}</div>}
   </DialogSections></dialog>;
 }
 
