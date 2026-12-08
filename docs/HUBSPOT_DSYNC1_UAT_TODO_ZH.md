@@ -34,7 +34,7 @@
 
 ## 1. 前置条件
 
-- [x] PRE-1 生产已部署 D-SYNC-1（3c5950e），迁移到 0016。（已完成；当前运行 `5b52d1d`）
+- [x] PRE-1 生产已部署 D-SYNC-1（3c5950e），迁移到 0016。（已完成；UAT 结束时运行 `30a0bb8`）
 - [x] PRE-2 HubSpot 测试数据已建：公司 378030854845、Project 929903283961、存量 Ticket 366705531623。（已完成）
 - [x] PRE-3 Project 语种映射修复（"Mandarin Chinese" 等）已提交、推送并部署。（随 `46b010a` 部署）
 - [x] PRE-4 生产「客户管理」里已建客户「UAT TEST - Lifewood AIGC Sync」，负责人为 `george@lifewood.com`（sales）；处理 PM 为 `sunny@lifewood.com`。提前告知两人；PM 公共池上线前，新需求会分给最近登录的 PM，测试前请 sunny 先登录。**待用户操作**
@@ -155,10 +155,10 @@
   准备（用户批准）：撤回 S2-B4/B5 的移动，两张 Ticket 回到 UAT Project 和原公司，sunny 确认差异后恢复 `synced`；env `HUBSPOT_PROJECT_COMPLETE_ENABLED=1`；双审切换完成位 0 → 1（连接 revision 3）。
   流程：sunny 将 3 个语言任务分配给剪辑 brook、质检 ian-qa；brook 为每个任务上传 5 秒占位成片（“UAT TEST placeholder <语种>”）并提交质检；ian-qa 8 项清单全部通过；george 在「客户预览 → 提交结论」中选择验收状态 Accepted 并确认客户通过。
   结果：每次确认后几秒内生成对应的关单作业：英语 #2、日语 #3、中文 #4，均为 `APPLIED_VERIFIED`；HubSpot 回读三张 Ticket 都是 Completed / Accepted / actual_completion_date 2026-12-08，写入方为 INTEGRATION 65259733。最后一个任务交付后生成 `project_complete`，结果 `APPLIED_VERIFIED`；UAT Project 929903283961 阶段为 Completed（d742ec1d…），actual_completion_date 为 2026-12-08，阶段历史只有一次 AIGC 写入。期间没有其他作业，日志 0 错误。按 W-1 结论，UAT Project 没有关联 Deal，Accepted 不会触发开票通知。）
-  - **体验问题（一次操作套了 4 层）：** “提交结论”弹窗本身已经是确认（必选验收状态，并有明确按钮），之后又弹出浏览器原生 `window.confirm`（`app/WorkbenchClient.tsx:9392`）、成功后的“操作结果”模态框（9405），而原弹窗没有自动关闭。建议去掉原生确认框，把“将写回 HubSpot Completed”的说明放在弹窗按钮旁；成功后自动关闭弹窗，改用自动消失的提示。
+  - **体验问题（一次操作套了 4 层）：** “提交结论”弹窗本身已经是确认（必选验收状态，并有明确按钮），之后又弹出浏览器原生 `window.confirm`（`app/WorkbenchClient.tsx:9392`）、成功后的“操作结果”模态框（9405），而原弹窗没有自动关闭。建议去掉原生确认框，把“将写回 HubSpot Completed”的说明放在弹窗按钮旁；成功后自动关闭弹窗，改用自动消失的提示。**已修复并部署（`30a0bb8`，2026-12-08 18:14 UTC+8，部署前已备份数据库）：** 去掉 `window.confirm`；第一次点击只校验并在表单内显示确认条（写回说明 +「返回修改」/「确认提交」），确认期间说明框只读；成功后关闭弹窗并用自动消失的提示。
 - [ ] S4-B1 期间新出现一个手工 Ticket：阻止结项。（P1-2）
 - [ ] S4-B2 Ticket 被移出 Project，或者链接只剩历史（history-only）：不能算作完成证明，退回到交付证据判断。（第 4 轮）
-- [ ] S4-B3 结项后又新增任务：标记 `task_added_after_completion`。
+- [-] S4-B3 结项后又新增任务：标记 `task_added_after_completion`。（2026-12-08 核对：**生产无法触发，上游已阻断。** sunny 打开已交付的 UAT 项目，「添加语言版本」按钮为禁用；服务端 `project.language.add` 和 `project.video.add` 对 已交付/已归档/已终止 的项目都返回 “Project is not available”（`db/backend.ts`）。因此正常业务流程中不会出现“结项后新增任务”。`runtime/hubspot-project-jobs.ts` 的 `task_added_after_completion` 复核是第二道防线，由 `tests/hubspot-project-sync.test.ts` 覆盖。没有为了测试在生产库里直接插入任务。）
 - [ ] S4-B4 结果不确定：对账有退避（P38），按历史记录、公司和管线核验 `provesProjectCompletion`；旧载荷缺 `companyId` 时一律不放行。
 - [ ] S4-B5 远端已被人手动改成 Completed：返回 `ALREADY_COMPLETED`；字段冲突时返回 `COMPLETED_CONFLICT`。
 - [ ] S4-B6 策略降级或撤销授权（`completion_revoked_revision`）后，不再写入。
@@ -197,8 +197,11 @@
 
 ## 9. 收尾清理（需用户放行）
 
-- [ ] C-1 删除 HubSpot 测试记录：公司、Project、全部 UAT Ticket。
-- [ ] C-2 走应用的删除流程删除 AIGC 测试客户及其项目。
-- [ ] C-3 从 env 里移除测试映射；决定 `HUBSPOT_ENABLED` 和 `HUBSPOT_INTAKE_UNIT` 的最终值。
+- [x] C-0 双审切回只读（2026-12-08 20:18:43 UTC+8）：admin@lifewood.local 执行，审批人 uat-approver-1、uat-approver-2；连接 `controlled_bidirectional` / 完成位 1 / revision 3 → `readonly_poll` / 完成位 1 / revision 4，审计 `hubspot.connection.changed`（nonce 79d54bb9…）。切换时作业 4 条，全部 `APPLIED_VERIFIED`，没有在途作业。切换后 1 秒，正在进行的那一轮轮询因连接 revision 变化而中止，日志 “HubSpot synchronization incomplete”（attempt 1），属于预期保护。
+- [x] C-3 env 恢复到 UAT 前（备份 `aigc.env.bak-uat-wrapup-20261208T121942Z`，基准 `aigc.env.bak-uat-step1-20261208T022111Z`）：`HUBSPOT_ENABLED` 1→0，`CREATE_ENABLED` 1→0，`UNIQUE_REQUEST_ID_VERIFIED` 1→0，`COMPANY_CLIENTS`、`OWNER_EMAILS` 恢复为 `{}`；删除 `INTAKE_UNIT`、`INTAKE_PROJECT_ALLOWLIST`、`WRITE_PROJECT_ALLOWLIST`、`PROJECT_COMPLETE_ENABLED`、`POLICY_APPROVERS`。保留 `HUBSPOT_SOURCE_ID=65259733`（已核实的事实，关闭时不生效）。脚本核对：除保留键外与 UAT 前完全一致。重启后首页 200，HubSpot 日志 0 条（轮询已停）。
+- [x] C-2 应用内删除 AIGC 测试客户（2026-12-08 20:24 UTC+8）：george 在「客户管理 → 更多 → 删除客户…」输入名称确认。预览：项目 1、语言任务 3、质检记录 3、交付记录 3、文件记录 6、保留共享对象 0。删除作业 `6cc9b976` 3 秒完成（`complete`，无错误）：记录 161 条，存储对象 9 个（6 个文件 + 3 份质检报告）全部 `done`。复查数据库：客户、项目、需求、视频、语言任务、文件、文件夹（71 个）、Ticket 链接、别名、同步作业均为 0。3 张 Ticket 写入墓碑（`hubspot_deleted_tombstones`）；Project 929903283961 的墓碑是保留的 `hubspot_project_links` 行（`paused_recycled`，业务引用清空，只留外部 ID），符合 §9.12 #10。审计 `business.permanent_delete_started` / `completed`。
+- [x] C-1 归档 HubSpot 测试记录（2026-12-08 20:26 UTC+8，90 天内可在 HubSpot 恢复）：先只读列出公司和 Project 上的全部关联，确认没有 Deal、Contact 或其他 Ticket，且 8 条记录名称都以 “UAT TEST” 开头。归档 Ticket 366696295154、366705531623、366712880837、366831021803，Project 929903283961、930340470509，公司 378030854845、378111807199：全部返回 204，回读全部 404。
 - [ ] C-4 考虑轮换 `HUBSPOT_BIND_HMAC_KEY`（`companies.write` 按用户决定保留）。
+- [ ] C-5 待用户决定：是否收回 sunny 的单独权限 `integrations.hubspot.bind`。
+- [ ] C-6 两把 UAT 审批密钥（`E:\aigc-ops-access\hubspot-uat-approvers\`）只用于 UAT；上线前换成两位真实审批人的公钥，UAT 私钥可销毁。
 
