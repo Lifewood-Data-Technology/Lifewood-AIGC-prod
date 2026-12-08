@@ -171,7 +171,9 @@ export async function ingestHubSpotProject(db:HubSpotDatabase,config:HubSpotConf
     let client=link.client_id ?? null,baseRevision=link.base_request_revision ?? null,basePlan=link.base_plan_version ?? null;
     // A company corrected back to the linked customer releases the ownership review (round-3 #11).
     const companyRestored=Boolean(link.client_id) && companyForClient(config,project.primaryCompanyId,link.client_id);
-    f.flags.push(...(JSON.parse(link.intake_flags_json) as string[]).filter(flag=>stickyFlags.has(flag) && !(flag==="ownership_changed" && companyRestored)));
+    // Likewise a request that is live again (restored, or repaired) releases the missing-request review (2026-12-09 audit).
+    f.flags.push(...(JSON.parse(link.intake_flags_json) as string[]).filter(flag=>stickyFlags.has(flag) &&
+      !(flag==="ownership_changed" && companyRestored) && !(flag==="local_request_missing" && request)));
     const review=(reason:string)=>{
       state="pending_review";
       if(!f.flags.includes(reason)) f.flags.push(reason);

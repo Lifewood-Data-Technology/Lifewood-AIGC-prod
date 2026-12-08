@@ -252,6 +252,7 @@ test("the transport reads a Project with its Primary company and every Ticket as
     if(path.startsWith("/crm/v4/objects/0-970/5001/associations/tickets") && !path.includes("after=")) return json({results:[{toObjectId:9001,associationTypes:[]}],paging:{next:{after:"x1"}}});
     if(path.startsWith("/crm/v4/objects/0-970/5001/associations/tickets")) return json({results:[{toObjectId:9002,associationTypes:[]},{toObjectId:9001,associationTypes:[]}]});
     if(path==="/crm/v3/objects/0-970/search") return json({results:[{id:"5001"}],paging:{next:{after:"50"}}});
+    if(path==="/crm/v3/objects/tickets/batch/read") return json({results:[{id:"9001",properties:{hs_pipeline:"31"}},{id:"9002",properties:{hs_pipeline:"31"}}]});
     throw Error("Unexpected "+path);
   }) as typeof fetch;
   const transport=createHubSpotTransport(config,"token",send);
@@ -534,4 +535,48 @@ test("2026-12-08: the workspace read limits only the wait for headers to 15 s; t
   assert.match(body,/let timer = window\.setTimeout\(\(\) => controller\.abort\(\), PLATFORM_HEADERS_TIMEOUT_MS\);\n {4}const read = \(async \(\) => \{\n {6}const response = await fetch\([^\n]+\);\n {6}window\.clearTimeout\(timer\);\n {6}timer = window\.setTimeout\(\(\) => controller\.abort\(\), PLATFORM_BODY_TIMEOUT_MS\);/);
   assert.doesNotMatch(body,/controller\.abort\(\), 15000\)/);
   assert.match(body,/finally \{\n {6}window\.clearTimeout\(timer\);/);
+});
+
+test("2026-12-09 audit: a missing local request holds the link in review, and a restored request releases it",async()=>{
+  const f=fakeDb();
+  assert.equal(await ingestHubSpotProject(f.db,config,"lease",project()),"applied");
+  const request=f.requests.pop()!;
+  // The request vanished outside the business lifecycle: the link waits for a person and never creates a second request.
+  assert.equal(await ingestHubSpotProject(f.db,config,"lease",project({hs_lastmodifieddate:"2026-12-01T01:00:00.000Z"})),"conflict");
+  assert.equal(f.links[0].sync_state,"pending_review");
+  assert.ok(JSON.parse(String(f.links[0].intake_flags_json)).includes("local_request_missing"));
+  assert.equal(f.requests.length,0);
+  // While it stays missing, a re-read keeps the reason without another write.
+  assert.equal(await ingestHubSpotProject(f.db,config,"lease",project({hs_lastmodifieddate:"2026-12-01T01:00:00.000Z"})),"ignored_echo");
+  assert.ok(JSON.parse(String(f.links[0].intake_flags_json)).includes("local_request_missing"));
+  // Once the request is live again (restored from the recycle bin or repaired), the next read releases the review.
+  f.requests.push(request);
+  assert.equal(await ingestHubSpotProject(f.db,config,"lease",project({hs_lastmodifieddate:"2026-12-01T01:00:00.000Z"})),"applied");
+  assert.equal(f.links[0].sync_state,"synced");
+  assert.ok(!JSON.parse(String(f.links[0].intake_flags_json)).includes("local_request_missing"));
+  assert.equal(f.requests.length,1);
+});
+
+test("2026-12-09 W-3: only Tickets of the AIGC service pipeline count as a Project's Tickets; an unreadable pipeline still counts",async()=>{
+  // Real portal: a Project can also carry Support, Annual Forecast Plan or Project Progress Update Tickets. They can never be
+  // bound, so they must not hold automatic creation or completion as "existing Tickets".
+  const bodies:unknown[]=[];
+  const json=(body:unknown)=>new Response(JSON.stringify(body),{status:200,headers:{"content-type":"application/json"}});
+  const send=(async(url:string|URL,init?:RequestInit)=>{
+    const path=String(url).replace("https://api.hubapi.com","");
+    if(path==="/account-info/v3/details") return json({portalId:700});
+    if(path.startsWith("/crm/v3/objects/0-970/5001?")) return json({id:"5001",properties:{hs_name:"P"}});
+    if(path.startsWith("/crm/v4/objects/0-970/5001/associations/companies")) return json({results:[{toObjectId:22,associationTypes:[{category:"HUBSPOT_DEFINED",typeId:1299,label:"Primary"}]}]});
+    if(path.startsWith("/crm/v4/objects/0-970/5001/associations/deals")) return json({results:[]});
+    if(path.startsWith("/crm/v4/objects/0-970/5001/associations/tickets")) return json({results:[{toObjectId:9001,associationTypes:[]},{toObjectId:9002,associationTypes:[]},{toObjectId:9003,associationTypes:[]}]});
+    if(path==="/crm/v3/objects/tickets/batch/read") {
+      bodies.push(JSON.parse(String(init?.body)));
+      // 9002 is a Support Ticket; 9003 is not returned (unknown pipeline).
+      return json({results:[{id:"9001",properties:{hs_pipeline:"31"}},{id:"9002",properties:{hs_pipeline:"77"}}]});
+    }
+    throw Error("Unexpected "+path);
+  }) as typeof fetch;
+  const read=await createHubSpotTransport(config,"token",send).readProject!("5001",AbortSignal.timeout(1000));
+  assert.deepEqual(read.ticketIds,["9001","9003"]);
+  assert.deepEqual(bodies,[{inputs:[{id:"9001"},{id:"9002"},{id:"9003"}],properties:["hs_pipeline"]}]);
 });

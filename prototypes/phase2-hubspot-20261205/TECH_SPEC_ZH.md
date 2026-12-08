@@ -412,7 +412,7 @@ DELETE FROM hubspot_deleted_tombstones WHERE external_object_type='ticket' AND e
 - C03 在一个带 revision 的 CAS 中更新 mode 和 outbound_milestones，推进版本并使旧连接租约失效。仅后端管理动作可改位，须有两名独立审核人的批准，记录变更前后 mode/掩码、理由、双方身份、执行结果及时间，和配置变更同事务审计。拒绝 0–7 之外的值；首版拒绝置 Bit 1 / Bit 2。Gate 5 专项批准后按位独立放行。关闭位时冻结该目标未发作业；在途作业按 §5 保留派发证据并只读对账，重新开位不批量补发。首版 UI 不提供配置控件。
 - J01 与业务事件同事务，J02 处理同键重投。新队列从空 head CAS 至首个 sequence；每次终结或取消后，以原 head 为下界执行 J12 找下一未解决项，L11 对旧值执行 NULL 安全 CAS。批量 J06 后若旧 head 仍为未定结果，保留原 head；无后续才置 NULL。J03 按非空 head 点查队首，排除暂停、回收、仅历史与暂存四种状态。L06 在 L02 锁内依据当前 head 合并入站状态；存在 head 时保留冲突或暂停原因，正常活跃链接使用 outbox_pending。L11 的 sync_state 参数取自 L02 锁内确认的业务状态，入队或清空 head 时与指针一起更新，只有无 head 且已完成同步才可记 synced。队首被发现仅代表可处理；pending_review 禁止发送，未发的冲突作业以 J05 置 blocked 待裁决，已发作业走只读核对。blocked/uncertain 挡住后续事件。队首指针维护不递增业务 revision，避免令其自身作业失效。enqueue 时 expected_revision 使用落库后的业务版本。
 - J04 回收已过期 running 时按 dispatched_ms 分流：未发送可重新领租约；已发送 create/Note 直接 uncertain；已发送 PATCH → uncertain/PATCH_READBACK，只准 GET 对账。J04 后必须按 J02 读回并验证仍为 running 且 lease_owner 为本次 token。J08 于发起 HTTP **之前独立提交**，且写入零行即停止发送。J05 仅当前有效租约可写。已派发作业用 J05 记有证据的 applied 或结果未知的 uncertain，并保留 dispatched_ms。提交派发标记后崩溃同样进入不确定路径。J06 只 supersede 未标记的任务；在途任务由 J09 转 uncertain。降级、删除与停用执行同一组规则。多个作业同时入队时执行连接 → link → job 的一致锁序。
-- J13 专用于当前派发尝试收到 HubSpot 明确拒收、且能证明整次写操作未生效的响应。应用在绑定参数前同时校验目标状态与拒收证据：429 限流可置 retry，401/403 鉴权拒绝、400/422 明确的字段预校验失败可置 blocked。只接受上述响应，须能与本次操作对应；批次部分成功、未知错误体或仅有状态码均不足为据。用 K01 当前时间、原租约 token 和原 dispatched_ms 做 CAS，影响一行时同事务审计原派发标记、结果码与拒收依据。影响零行则丢弃迟到回执，由当前租约或过期回收流程处理。超时、中断、5xx、响应丢失均保留标记，转 uncertain 并只读对账。
+- J13 专用于当前派发尝试收到 HubSpot 明确拒收、且能证明整次写操作未生效的响应。应用在绑定参数前同时校验目标状态与拒收证据：429 限流可置 retry，401/403 鉴权拒绝、400/422 明确的字段预校验失败可置 blocked。例外：唯一属性 `aigc_origin_key` / `aigc_project_id` 的唯一值冲突（HubSpot 实测返回 400 VALIDATION_ERROR “already has that value”）不是“整次未生效”的拒收，按身份冲突处理，见 §9.16「唯一值冲突」。只接受上述响应，须能与本次操作对应；批次部分成功、未知错误体或仅有状态码均不足为据。用 K01 当前时间、原租约 token 和原 dispatched_ms 做 CAS，影响一行时同事务审计原派发标记、结果码与拒收依据。影响零行则丢弃迟到回执，由当前租约或过期回收流程处理。超时、中断、5xx、响应丢失均保留标记，转 uncertain 并只读对账。
 - J10 供受权业务管理员/调和 worker 枚举不确定项。人工核对先只读匹配唯一 aigc_origin_key、Note 回执或 PATCH 的属性历史，收集证据；在锁定 link、重新校验权限后 J11 以 sequence、link、dispatched_ms、旧 result_code CAS，限定终态 applied 或 not_applied，登记远端 ID、结果码及原子审计。只有证明原请求未生效且不会迟到才可 not_applied；查不到/超时本身不构成证明。需要重做时另建具新核对收据的作业、再作写前 GET；旧 dispatched 标记永久保留。无法辨别的保持 uncertain，禁止自动重发。确认成功/缺失后才前移 head。历史外部内容有争议留 pending_review。
 - B03 接收从锁定快照派生的新规划 JSON 及服务端确定的 0/1 增量；未经改变的规划字段原样传入。staging 的入站提升须确保 link.request_id 仍为空、revision 一致，B02/B04 与 L06 同事务。历史补绑不调用 B02。各 CAS 失配全事务回滚；幂等重复与业务变更分别返回。
 
@@ -514,7 +514,7 @@ D-IA-3（2026-12-07）：需求受理队列不再显示 PM 直接新建项目时
 
 对未认证返 401，角色禁用 403，越出本人范围 404，版本、合并、占用冲突 409，字段错误 422。按 authorityGuard + guardedMutation 的语义在同一原生事务内执行等价断言复查账号、能力、项目归属、客户状态和回收锁；UI 隐藏不构成授权。历史原文仅按业务范围访问，日志保留关联 ID 与结果码。
 
-已派发写请求按 §5 白名单使用 J13。确认整次未生效的 429 → retry，next_ms 计入 Retry-After（秒数或 HTTP-date）及抖动；确认未生效的 401/403 或 400/422 字段预校验拒收 → blocked，记录结果码并处理权限或字段问题。J13 只接受 retry、blocked。其他含糊的写响应、超时、连接中断、5xx 和响应丢失一律保留 dispatched_ms，进入 uncertain，只读对账。只读请求的瞬态失败可限次指数退避（1 秒起至 15 分钟，8 次后人工处理）。401/403 关闭受影响能力并告警，读权限不足暂停游标，Note 权限不足只阻断该 Note。合并碰撞、墓碑、归档一律停止发送。管理员降回 readonly_poll 时使连接租约失效，未发送作业冻结，重新开写逐笔复核；已在途作业记录 uncertain 并对账，不批量补发历史单。
+已派发写请求按 §5 白名单使用 J13。确认整次未生效的 429 → retry，next_ms 计入 Retry-After（秒数或 HTTP-date）及抖动；确认未生效的 401/403 或 400/422 字段预校验拒收 → blocked，记录结果码并处理权限或字段问题（唯一值冲突除外，见 §9.16）。J13 只接受 retry、blocked。其他含糊的写响应、超时、连接中断、5xx 和响应丢失一律保留 dispatched_ms，进入 uncertain，只读对账。只读请求的瞬态失败可限次指数退避（1 秒起至 15 分钟，8 次后人工处理）。401/403 关闭受影响能力并告警，读权限不足暂停游标，Note 权限不足只阻断该 Note。合并碰撞、墓碑、归档一律停止发送。管理员降回 readonly_poll 时使连接租约失效，未发送作业冻结，重新开写逐笔复核；已在途作业记录 uncertain 并对账，不批量补发历史单。
 
 
 ## 8　Gate 2.5–5 验收与放行
@@ -566,7 +566,7 @@ Gate 2 已定案的六项为专项补绑能力及 5 分钟双审计票据、四�
 ### 9.3　入站：按 Project 受理（切片 S1）
 
 1. **开关。** `HUBSPOT_INTAKE_UNIT=project`（默认 `ticket`，即前文行为）。为 project 时，Ticket 入站不再新建 project_requests，§3.1 第 2 条的“提升”改由 Project 完成；Ticket 的快照、别名、墓碑、阶段徽章、Rework / On Hold 阻断和关单规则不变。
-2. **轮询。** 与 Ticket 共用连接、租约和 60 秒周期，在同一次运行内先 Project 后 Ticket。Project 游标单独保存在 `hubspot_connections.project_cursor_json`，格式与 §3.1 的 Ticket 游标相同（重叠窗、整页落库后再推进、同毫秒满页报警）。搜索条件：`hs_pipeline = 139663aa-…`，按 `hs_lastmodifieddate` 窗口。逐个 GET 时一并读取 Primary 公司（关联 1299）和关联的 Ticket ID 列表（关联 1241，只存 ID）。
+2. **轮询。** 与 Ticket 共用连接、租约和 60 秒周期，在同一次运行内先 Project 后 Ticket。Project 游标单独保存在 `hubspot_connections.project_cursor_json`，格式与 §3.1 的 Ticket 游标相同（重叠窗、整页落库后再推进、同毫秒满页报警）。搜索条件：`hs_pipeline = 139663aa-…`，按 `hs_lastmodifieddate` 窗口。逐个 GET 时一并读取 Primary 公司（关联 1299）和关联的 Ticket ID 列表（关联 1241，只存 ID）。**Ticket 列表只保留 AIGC 服务管线（`HUBSPOT_PIPELINE_ID`）的 Ticket**（2026-12-09 W-3 核对补订）：Project 还可能挂着 Support、Annual Forecast Plan、Project Progress Update 等其他管线的 Ticket，它们永远不能补绑，不得算作存量单而挡住建单、结项或出现在补绑候选里。批量读取管线；读不到管线的 Ticket 仍计入（宁可挡住，不可重复建单）。
 3. **准入（四项全满足才新建需求）。** ① 阶段为 Planning 或 Execution；② Primary 公司在 `HUBSPOT_COMPANY_CLIENTS` 中有映射且客户有效；③ 该客户的销售负责人（clients.owner_email）为启用的销售账号；④ `hs_target_due_date` 可换算为业务日历日。缺项只写 project link（staging）与缺项标记，不写需求。语言取 `language` 多选按 §2.1 映射；缺失或未映射只挂 `missing_language` 等标记，不阻塞准入，因为制作语种在受理时由 PM 定。
 4. **排除。** 带 `aigc_project_id` 的 Project（AIGC 自己建的，§9.7）不进入受理；Completed、Cancelled 首次发现即跳过；On Hold 首次发现停在 staging 并挂 `external_hold`；`business_line` 不是 AIGC 或 AEO / GEO 的跳过。Deseret Book 公司不配映射（§9.7），其手工 Project 自然停在 staging，供 PM 只读查看与手工关联。
 5. **建需求。** 准入后在单 Project 事务内写 project_requests（`creation_mode='hubspot_intake'`，修订主体 `hubspot:project`）、首条修订、审计与待受理通知，规则同 B02/B04。标题取 `hs_name`，需求正文取 `hs_description`；为空时按“项目名、语种、交期”拼摘要并标注 `[系统按项目字段拼装]`（界面显示为“项目摘要（按字段整理）”）。`videos_json='[]'`，片数与视频由 PM 在受理时核定。
@@ -674,8 +674,8 @@ S3 放宽 hubspot_object_links 的 aigc_origin 约束（§9.5）；S4、S5 让�
 本节细化 §9.4–§9.8，冲突时以本节为准。
 
 **S2 存量关联。**
-- 受理时若该 HubSpot Project 已有关联 Ticket（快照 `ticketIds` 非空），Project 链接挂 `existing_tickets_pending`。挂着这个标记时，该项目一律不自动建单（§9.5），避免把存量手工单再建一遍。
-- PM 在项目页「HubSpot 工单关联」里做两件事：逐张补绑存量 Ticket；补绑完成后点「存量工单已处理，开始自动建单」，清除该标记。没有存量 Ticket 的项目受理后直接开始自动建单。
+- ~~受理时若该 HubSpot Project 已有关联 Ticket（快照 `ticketIds` 非空），Project 链接挂 `existing_tickets_pending`。~~ **已由 §9.12 #3 取代（代码不再使用该标记）：** 改为动态门槛——Project 关联的 Ticket 中，既未补绑到本项目、也未被 PM 放行（`released_ticket_ids`）的，就是待处理存量单；只要有一张，该项目就不自动建单（§9.5，阻断码 `EXISTING_TICKETS_PENDING`），派发前再查一次，若出现新的待处理单则撤回未发出的建单作业和链接。
+- PM 在项目页「HubSpot 工单关联」里做两件事：逐张补绑存量 Ticket；补绑完成后点「其余存量工单无需关联，开始自动建单」，把当时仍未补绑的 Ticket 记入 `released_ticket_ids`（放行）。没有存量 Ticket 的项目受理后直接开始自动建单。
 - 清除动作要求 projects.manage、项目负责人身份、`integrations.hubspot.bind` 和 Project 链接的 revision，写一条审计，重复提交幂等。
 - 补绑校验（bindState）新增一条：AIGC 项目已关联 HubSpot Project 时，Ticket 必须在该 Project 最近一次同步的关联快照 `ticketIds` 里，否则 409，错误码 `TICKET_NOT_IN_PROJECT`。快照每轮轮询刷新（关联变化会改变 Project 哈希），因此不在事务内联网。
 - project 模式下，Ticket 入站时若它出现在某个已受理 Project 链接的 `ticketIds` 中，挂 `bind_candidate`，否则挂 `awaiting_project`。补绑弹窗按这份快照列出候选 Ticket，点选即填入。
@@ -683,7 +683,7 @@ S3 放宽 hubspot_object_links 的 aigc_origin 约束（§9.5）；S4、S5 让�
 **S3 自动建 Ticket。**
 - **补齐方式。** 不在受理事务内入队，改为 worker 每轮补齐，这样也能覆盖受理后新增的语言任务。同时满足以下条件的语言任务，新建一条 `aigc_origin` 链接并入队 create：
   - 连接为 controlled_bidirectional，且 `HUBSPOT_CREATE_ENABLED`、`HUBSPOT_UNIQUE_REQUEST_ID_VERIFIED` 均为 1；
-  - Project 链接已受理（有 `project_id` 和 `external_project_id`），`sync_state` 为 synced，且没有 `existing_tickets_pending`；
+  - Project 链接已受理（有 `project_id` 和 `external_project_id`），`sync_state` 为 synced，且没有待处理存量单（§9.12 #3 动态门槛）；
   - 项目未暂停、未终止、未删除；语言任务状态不是已终止、已暂停；
   - 该任务范围内没有任何链接（含整项目占位）。
   每轮最多补 20 条。
@@ -700,7 +700,7 @@ S3 放宽 hubspot_object_links 的 aigc_origin 约束（§9.5）；S4、S5 让�
 
 **S4、S5 的 Project 写入：Project 链接自带单槽发件箱。**
 - 同一个 Project 链接上，project_create 与 project_complete 先后发生、不会并发。因此不复用 Ticket 作业队列，而在 `hubspot_project_links` 上加一组单槽列（0016）：`op`、`op_state`、`op_payload_json`、`op_attempts`、`op_next_ms`、`op_lease_owner`、`op_lease_until_ms`、`op_dispatched_ms`、`op_result_code`。
-- 语义与 §5 相同：先在独立事务里写入 `op_dispatched_ms`，再发 HTTP；明确拒收（429 / 401 / 403 / 400 / 422）按 J13 分流为 retry 或 blocked；超时、5xx、断连一律 uncertain，只读对账，不自动重发。
+- 语义与 §5 相同：先在独立事务里写入 `op_dispatched_ms`，再发 HTTP；明确拒收（429 / 401 / 403 / 400 / 422）按 J13 分流为 retry 或 blocked（唯一值冲突除外，见 §9.16）；超时、5xx、断连一律 uncertain，只读对账，不自动重发。
 - 对账方式：project_create 按唯一属性 `aigc_project_id` 查询；project_complete 重新 GET 并核对阶段、日期与属性历史来源。
 
 **S4 Project 完成。**
@@ -845,6 +845,7 @@ GPT 第四轮逐项复核第三轮：9 项已修复，5 项部分修复，另提
   - 入队时记录客户、公司、Deal 和管线，前提是按权威映射该公司属于该客户；
   - 派发前四项都须与当前配置一致，否则返回 `CREATE_TARGET_CHANGED`；
   - POST、立即回读和恢复对账都按记录的目标核验，并重验当前客户和本地项目。
+- **唯一值冲突（2026-12-08 生产 UAT S3-W5 实测，`5b52d1d`）：** HubSpot 对重复的唯一值返回 **400** VALIDATION_ERROR（消息含 `propertyName=aigc_origin_key` 或 `aigc_project_id` 及 “already has that value”），而不是 409。传输层（`isUniqueValueConflict`）把这类写响应按 409 身份冲突处理，不走 J13 的 blocked：作业转 uncertain（`REMOTE_OUTCOME_UNKNOWN`），下一轮对账按唯一键查回，命中且位于记录的目标时认领为 `APPLIED_RECONCILED`。发送前查重已找到同键对象时，结果码为 `ALREADY_CREATED`。其他 400 仍按 J13 处理。
 - **读取：** Ticket 和 Project 的 GET 始终请求唯一键（属性不存在时 HubSpot 会忽略，已实测）。对已派发作业做只读核验时，不受当前开关限制。轮询中自动对账遇到 404 不中断整轮，也不会误标缺失。
 
 **已知限制：**

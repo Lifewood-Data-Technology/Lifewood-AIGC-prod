@@ -183,6 +183,17 @@ export function createHubSpotTransport(config:HubSpotConfig, token:string, send:
         const ticketId=decimal(String(row.toObjectId));
         if(!ticketIds.includes(ticketId)) ticketIds.push(ticketId);
       }
+      // W-3 (2026-12-09): a Project also carries Support, Annual Forecast Plan or Project Progress Update Tickets. Only the
+      // AIGC service pipeline can ever be bound, so only those count as the Project's Tickets (existing-Ticket gate,
+      // completion, bind candidates). A Ticket whose pipeline is not returned keeps counting, so it can never let a
+      // duplicate be created.
+      const otherPipeline=new Set<string>();
+      for(let i=0;i<ticketIds.length;i+=100) {
+        const batch=await request<{results:{id:string;properties:{hs_pipeline?:string|null}}[]}>("/crm/v3/objects/tickets/batch/read",signal,"POST",
+          {inputs:ticketIds.slice(i,i+100).map(id=>({id})),properties:["hs_pipeline"]});
+        for(const ticket of batch.results) if(ticket.properties.hs_pipeline!=null && String(ticket.properties.hs_pipeline)!==config.pipelineId) otherPipeline.add(decimal(String(ticket.id)));
+      }
+      ticketIds.splice(0,ticketIds.length,...ticketIds.filter(id=>!otherPipeline.has(id)));
     }
     return {id:decimal(raw.id),portalId:config.portalId,archived:raw.archived===true,properties:raw.properties,primaryCompanyId,ticketIds,dealIds,
       propertiesWithHistory:raw.propertiesWithHistory ?? {}};
