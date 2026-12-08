@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { hubspotProjectSql } from "../db/hubspot-project-sql.ts";
 import type { PoolConnection,RowDataPacket } from "mysql2/promise";
 import { hubspotSql as sql } from "../db/hubspot-sql.ts";
 import { hsConnection,hsNow,hsRows,hsWrite,hsAudit,ingestHubSpotTicket,one,ownedConnection,requestSnapshot,updateHubSpotLink,dateInstant,ticketIds,validHubSpotId,type HubSpotConfig,type HubSpotTicket } from "../db/hubspot-integration.ts";
@@ -61,6 +62,16 @@ export async function pollProjects(state:{opts:HubSpotWorkerOptions},owner:strin
     previous=text;cursor=next;
   };
   if(JSON.stringify(cursor)!==previous) await save(cursor);
+  // Spec §9.17: an allowlisted Project not taken in yet is read by ID each run, so adding it to the list needs no edit in HubSpot.
+  for(const id of config.intakeProjectAllowlist ?? []) {
+    check();
+    const known=await db.transaction(async c=>{const {conn}=await ownedConnection(c,config,owner);return (await hsRows(c,hubspotProjectSql.P01,conn.id,id)).length>0});
+    if(known) continue;
+    let project:HubSpotProject;
+    try {project=await transport.readProject(id,AbortSignal.timeout(10000))} catch(err) {if(isNotFoundError(err)) continue; throw err}
+    if(project.id!==id) throw Error("HubSpot read returned another Project");
+    await ingestHubSpotProject(db,config,owner,project);
+  }
   const offsets=new Set<string>();
   while(cursor.phase==="search") {
     check();
@@ -72,6 +83,9 @@ export async function pollProjects(state:{opts:HubSpotWorkerOptions},owner:strin
     for(const id of page.ids) {
       check();
       if(!validHubSpotId(id)) throw Error("Invalid Project ID in poll");
+      // Under an allowlist a Project neither listed nor already linked is never read: its faults cannot hold up the page.
+      if(config.intakeProjectAllowlist?.length && !config.intakeProjectAllowlist.includes(id) &&
+        !(await db.transaction(async c=>{const {conn}=await ownedConnection(c,config,owner);return (await hsRows(c,hubspotProjectSql.P01,conn.id,id)).length>0}))) continue;
       let project:HubSpotProject;
       try {project=await transport.readProject(id,AbortSignal.timeout(10000))}
       catch(err) {if(isNotFoundError(err)) continue; throw err}
@@ -218,7 +232,9 @@ async function pollRun(state:State,owner:string) {
           check();
           try {
             const flags:string[]=JSON.parse(String(link.intake_flags_json||"[]"));
-            if(link.head_sequence_no!=null || flags.includes("verify_completion_receipt")) await reconcileLink(state.opts,link.id,async c=>{await ownedConnection(c,config,owner)});
+            // Reconciliation reads may 404 (a returned ID not visible yet): that never marks this link's own Ticket missing.
+            if(link.head_sequence_no!=null || flags.includes("verify_completion_receipt"))
+              try {await reconcileLink(state.opts,link.id,async c=>{await ownedConnection(c,config,owner)})} catch(err) {if(!isNotFoundError(err)) throw err}
             if(link.external_object_id) await read(link.external_object_id);
           } catch(err) {
             if(!isNotFoundError(err)) throw err;

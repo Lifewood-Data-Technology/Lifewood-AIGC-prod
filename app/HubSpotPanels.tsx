@@ -162,6 +162,9 @@ export const hubspotActive = (summary: HubSpotPlatformSummary | null | undefined
 export const hubspotIntakeActive = (summary: HubSpotPlatformSummary | null | undefined): summary is HubSpotPlatformSummary =>
   hubspotActive(summary) && summary.requestsAccess !== false;
 /** Sales-only "My project requests" menu. PM intake is a section of project management (TECH_SPEC §7.1). */
+/** Sales may submit a request in AIGC only under Ticket intake; under Project intake requests come from HubSpot Projects. */
+export const hubspotSalesRequestsEnabled = (summary: HubSpotPlatformSummary | null | undefined) =>
+  hubspotIntakeActive(summary) && summary.intakeUnit !== "project";
 export const hubspotRequestsNavEnabled = (access: string, summary: HubSpotPlatformSummary | null | undefined) =>
   hubspotIntakeActive(summary) && access === "client";
 export const hubspotLinkForRequest = (summary: HubSpotPlatformSummary | null | undefined, requestId: unknown) =>
@@ -625,7 +628,7 @@ export function HubSpotReconcileDialog({ link, locale, localize, onClose, onDone
         <td className="hs-num" data-label={pick(locale, "派发时间", "Dispatched")}>{new Date(item.dispatchedMs).toISOString().slice(0, 16).replace("T", " ")} UTC</td>
         <td data-label={pick(locale, "回执", "Receipt")}>{item.resultCode ? pick(locale, "结果未确认", "Result unconfirmed") : pick(locale, "无回执", "No receipt")}{item.remoteObjectId ? <small className="hs-num">#{item.remoteObjectId}</small> : null}</td></tr>)}</tbody></table></div>}
     {message && <div className={`hs-notice ${message.tone}`} role={message.tone === "ok" ? "status" : "alert"}><strong>{message.text}</strong></div>}
-    {items && items.length > 0 && <details className="hs-advanced"><summary>{pick(locale, "提交双人签批的未生效证明", "Submit a dual-approved non-application certificate")}</summary>
+    {items && items.some(item => !(item.operation === "create" && item.remoteObjectId)) && <details className="hs-advanced"><summary>{pick(locale, "提交双人签批的未生效证明", "Submit a dual-approved non-application certificate")}</summary>
       <p className="hs-muted">{pick(locale, "仅在已核实 HubSpot 明确拒收且不会迟到生效后使用。粘贴离线签批生成的完整文件。", "Use only after confirming HubSpot definitively rejected the write. Paste the complete offline-signed file.")}</p>
       <label className="hs-field"><span>{pick(locale, "签批文件", "Signed certificate")}</span><textarea rows={4} value={certificate} onChange={event => setCertificate(event.target.value)} spellCheck={false} /></label>
       <button type="button" className="secondary-button" disabled={Boolean(busy) || !certificate.trim()} aria-busy={busy === "adjudicate" || undefined} onClick={() => void adjudicate()}>
@@ -810,7 +813,7 @@ export function hubspotDeliveryContext(summary: HubSpotPlatformSummary | null | 
   const pausedStage = !link.stage || ["Rework", "On Hold", "Draft", "Internal Review"].includes(link.stage);
   const verifyCompletion = link.flags.includes("verify_completion_receipt");
   let kind: HubSpotDeliveryKind = "ready", reason = "";
-  if (summary.mode !== "controlled_bidirectional" || !summary.completedWriteback) kind = "writebackOff";
+  if (summary.mode !== "controlled_bidirectional" || !summary.completedWriteback || (summary.writeProjects && !summary.writeProjects.includes(projectId))) kind = "writebackOff";
   // Review states win over "Completed": a Completed stage that does not match our receipt is a conflict, not "done".
   else if (pausedState || verifyCompletion || pausedStage) {
     kind = "blocked";

@@ -14,7 +14,7 @@
 
 所有运行时行为还要求 `HUBSPOT_ENABLED=1`。**它不是 Webhook 停用开关**。`outbound_milestones` 默认 1；bit 0=Completed、bit 1=Rework、bit 2=On Hold，范围 0–7。后两位仅保留扩展，不能因配置位存在便假定当前实现支持其生产写回；启用前须完成 Workflow 与未知 INTEGRATION 写入方专项验收。内部工序无写回位。首版保持 1，销售返修及本地暂停不得入队中间阶段作业。
 
-**Create=0、Unique=0、Note=0 不禁止 PATCH。** 完整停写须关 DB mode 或关 Completed bit，并调和已派发请求。策略只能由现有双审批后端动作变更（独立审批人、公钥、revision、有效期与审计）；不能用未经审计的 SQL 修改配置绕过 `completion_revoked_revision`。首次外建须在目标 Portal 核实 `aigc_request_id` 为唯一属性；未到位一直保持 Create=0/Unique=0。Note 默认关闭；开启也仅含 AIGC 受控深链和回执 ID，文件字节零中转、零回读，不含人名/文件名。
+**Create=0、Unique=0、Note=0 不禁止 PATCH。** 完整停写须关 DB mode 或关 Completed bit，并调和已派发请求。策略只能由现有双审批后端动作变更（独立审批人、公钥、revision、有效期与审计）；不能用未经审计的 SQL 修改配置绕过 `completion_revoked_revision`。首次外建须在目标 Portal 核实 `aigc_origin_key` 为唯一属性；未到位一直保持 Create=0/Unique=0。Note 默认关闭；开启也仅含 AIGC 受控深链和回执 ID，文件字节零中转、零回读，不含人名/文件名。
 
 **结单入口与验收状态（2026-12-06 起）**：普通工单（非 Deseret）在“客户预览 → 确认客户通过”（`sales.customer_feedback`，`decision=confirmed`）即完成最终交付，与 `待交付 → 确认交付`（`project.deliver`）共用同一个结单钩子：本地交付记录、交付回执 ID 与 Completed 出站作业在同一事务提交。验收状态默认未选择，必须由操作者显式选择：
 
@@ -55,9 +55,13 @@
 上线开关按以下顺序逐项打开。每一步都要用户单独授权，并在测试单上验证后再开下一步：
 1. 迁移到 0016，保持 `HUBSPOT_INTAKE_UNIT=ticket`，确认现有行为不变。
 2. 改为 `HUBSPOT_INTAKE_UNIT=project`，只读运行：核对 Project 入站、staging、已受理关联和存量工单清单。
-3. 管理员建好 Ticket 唯一属性 `aigc_request_id`、加开 `crm.objects.tickets.write`，连接切到 controlled_bidirectional（C03 双审），设 `HUBSPOT_CREATE_ENABLED=1`、`HUBSPOT_UNIQUE_REQUEST_ID_VERIFIED=1`，并在 `HUBSPOT_OWNER_EMAILS` 中加入 PM 的 owner 映射。此时开始自动建 Ticket 和结单。
+3. 管理员建好 Ticket 唯一属性 `aigc_origin_key`、加开 `crm.objects.tickets.write`，连接切到 controlled_bidirectional（C03 双审），设 `HUBSPOT_CREATE_ENABLED=1`、`HUBSPOT_UNIQUE_REQUEST_ID_VERIFIED=1`，并在 `HUBSPOT_OWNER_EMAILS` 中加入 PM 的 owner 映射。此时开始自动建 Ticket 和结单。
 4. 加开 `crm.objects.projects.write`，设 `HUBSPOT_PROJECT_COMPLETE_ENABLED=1`，开始写 Project 完成。
 5. 业务确认 Deseret 方案后，建 Project 唯一属性 `aigc_project_id`，配置 `HUBSPOT_DESERET_COMPANY_ID`、`HUBSPOT_DESERET_DEAL_ID`，再设 `HUBSPOT_UNIQUE_PROJECT_ID_VERIFIED=1`、`HUBSPOT_DESERET_PROJECT_ENABLED=1`。
+
+唯一属性（TECH_SPEC §9.16）：由管理员在 HubSpot 建好。Ticket 用 `aigc_origin_key`，Project 用 `aigc_project_id`，都是单行文本，并勾选“值必须唯一”。建好后先用只读探针确认 `hasUniqueValue=true`，再设对应的 `*_UNIQUE_*_VERIFIED=1`。临时身份模式已于 2026-12-08 否决并移除。
+
+生产 UAT 期间必须设置 `HUBSPOT_WRITE_PROJECT_ALLOWLIST`（只填 UAT 项目的本地 AIGC 项目 ID），确保其他项目保持只读。只测 S3 时，Project 完成、Deseret 建单和备注开关保持关闭。注意：第 3 步建单和 Ticket 结单是一起开启的，结单由 DB 中 `outbound_milestones` 的 Completed 位控制，同样只在白名单内生效。
 
 回退：把对应开关改回 0 并重启即可停止新的写入。已派发、结果不确定的写入只做只读对账，不重发。Project 写入停用后不会自动补发。
 

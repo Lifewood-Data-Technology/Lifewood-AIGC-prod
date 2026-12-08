@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { hubspotSql as sql } from "../db/hubspot-sql.ts";
 import { hubspotProjectSql as psql } from "../db/hubspot-project-sql.ts";
-import { calendarDay, dateInstant, enqueueHubSpotTaskOrigin, hsAudit, hsConnection, hsRows, hsWrite, one, ownedConnection, validHubSpotId, type HubSpotConfig } from "../db/hubspot-integration.ts";
+import { calendarDay, companyForClient as mappedCompany, dateInstant, enqueueHubSpotTaskOrigin, hsAudit, hsConnection, hsRows, hsWrite, one, ownedConnection, validHubSpotId, writeScopeAllows, type HubSpotConfig } from "../db/hubspot-integration.ts";
 import { hashHubSpotProject, pendingProjectTickets, safeProject, type HubSpotProject } from "../db/hubspot-project.ts";
 import { hubspotProjectPipelineId, hubspotProjectStageIds, hubspotProjectStageName, hubspotStageName } from "../lib/hubspot-contract.ts";
 import { readHubSpotDeliveryProof } from "../db/hubspot-delivery.ts";
@@ -38,12 +38,18 @@ async function* acceptedLinks(c:PoolConnection,connectionId:string) {
 async function enqueueDeseretProjects(c:PoolConnection,config:HubSpotConfig,conn:RowDataPacket,now:number) {
   if(!config.deseretProjectEnabled || !config.uniqueProjectPropertyVerified || !config.deseretCompanyId || !config.deseretDealId || !config.deseretClientId) return 0;
   let queued=0;
-  for(const row of await hsRows(c,"SELECT id FROM hubspot_project_links WHERE connection_id=? AND op='project_create' AND op_state='blocked' AND op_dispatched_ms IS NULL AND sync_state='outbox_pending' AND op_next_ms<=? AND op_result_code IN ('CREATE_OWNER_UNMAPPED','PREFLIGHT_READ_FAILED') ORDER BY id LIMIT 20",conn.id,now))
-    await hsWrite(c,psql.P37,now+900000,row.id,now);
-  for(const row of await hsRows(c,psql.P26)) {
+  for(const row of await hsRows(c,"SELECT id,project_id FROM hubspot_project_links WHERE connection_id=? AND op='project_create' AND op_state='blocked' AND op_dispatched_ms IS NULL AND sync_state='outbox_pending' AND op_next_ms<=? AND op_result_code IN ('CREATE_OWNER_UNMAPPED','PREFLIGHT_READ_FAILED') ORDER BY id LIMIT 20",conn.id,now))
+    if(writeScopeAllows(config,row.project_id)) await hsWrite(c,psql.P37,now+900000,row.id,now);
+  // UAT guard: with an allowlist only the listed projects are looked at, so a shared window never starves them.
+  const candidates=config.writeProjectAllowlist?.length ? (await Promise.all(config.writeProjectAllowlist.map(id=>hsRows(c,psql.P46,id)))).flat() : await hsRows(c,psql.P26);
+  for(const row of candidates) {
     const [project]=await hsRows(c,liveProject,row.id);
-    if(!project || project.client_id!==config.deseretClientId) continue;
-    one(await hsWrite(c,psql.P12,randomUUID(),conn.id,project.client_id,project.id,JSON.stringify({projectId:project.id}),now));
+    if(!project || project.client_id!==config.deseretClientId || !writeScopeAllows(config,project.id)) continue;
+    // The company must belong to this customer under the authoritative mapping (an explicit mapping wins over Deseret).
+    if(!mappedCompany(config,config.deseretCompanyId,project.client_id)) continue;
+    // The target is fixed when queued and checked again before sending and when claiming.
+    const target={clientId:config.deseretClientId,companyId:config.deseretCompanyId,dealId:config.deseretDealId,pipelineId:config.projectPipelineId ?? hubspotProjectPipelineId};
+    one(await hsWrite(c,psql.P12,randomUUID(),conn.id,project.client_id,project.id,JSON.stringify({projectId:project.id,target}),now));
     await hsAudit(c,"hubspot.project_create_queued",project.id,JSON.stringify({origin:"deseret"}),new Date(now).toISOString());
     queued++;
   }
@@ -63,7 +69,7 @@ async function enqueueTaskTickets(c:PoolConnection,config:HubSpotConfig,conn:Row
     const activeStage=hubspotProjectStageName(snapshotOf(link).properties?.hs_pipeline_stage);
     if(link.sync_state!=="synced" || !(activeStage==="Planning" || activeStage==="Execution" || activeStage==="Review") || (await pendingProjectTickets(c,link)).length) continue;
     const [project]=await hsRows(c,liveProject,link.project_id);
-    if(!project || !companyForClient(config,snapshotOf(link).primaryCompanyId,project.client_id)) continue;
+    if(!project || !companyForClient(config,snapshotOf(link).primaryCompanyId,project.client_id) || !writeScopeAllows(config,link.project_id)) continue;
     for(const task of await hsRows(c,psql.P17,project.id)) {
       if(await enqueueHubSpotTaskOrigin(c,config,String(project.id),String(task.id),String(project.client_id))!=null) queued++;
       if(queued>=20) break;
@@ -85,6 +91,9 @@ export async function projectCompletion(c:PoolConnection,link:RowDataPacket,time
   for(const scope of await hsRows(c,sql.L04,link.project_id)) {
     if(scope.language_project_id && !live.has(String(scope.language_project_id))) continue; // a terminated task's Ticket is not required
     const [ticket]=await hsRows(c,sql.L02,scope.id);
+    if(ticket && (JSON.parse(String(ticket.intake_flags_json||"[]")) as string[]).includes("verify_completion_receipt")) return {ready:false,reason:"tickets_open"};
+    // A Ticket create still queued, or sent with an unknown outcome, may yet cover its task: never complete around it.
+    if(ticket && !ticket.external_object_id && (await hsRows(c,psql.P44,ticket.id)).length) return {ready:false,reason:"ticket_create_pending"};
     // Round 4: a Ticket removed from the Project, or a history-only link no longer polled, does not prove anything.
     if(ticket && ticket.sync_state!=="history_only" && members.has(String(ticket.external_object_id))) covering.push(ticket);
   }
@@ -98,7 +107,11 @@ export async function projectCompletion(c:PoolConnection,link:RowDataPacket,time
     if(proof.actualCompletionDate>latest) latest=proof.actualCompletionDate;
   }
   for(const ticket of covering) {
+    // A Completed Ticket still awaiting its receipt check is not evidence.
+    if((JSON.parse(String(ticket.intake_flags_json||"[]")) as string[]).includes("verify_completion_receipt")) return {ready:false,reason:"tickets_open"};
     const props=JSON.parse(ticket.raw_snapshot_json).properties ?? {};
+    // Only an Accepted close counts; a Partially Accepted or unstated close is never evidence.
+    if(props.acceptance_status!=="Accepted") return {ready:false,reason:"acceptance_unverified"};
     if(ticket.sync_state!=="synced" || ticket.head_sequence_no!=null || hubspotStageName(props.hs_pipeline_stage)!=="Completed")
       return {ready:false,reason:"tickets_open"};
     const day=calendarDay(props.actual_completion_date,timeZone);
@@ -111,6 +124,7 @@ async function enqueueCompletions(c:PoolConnection,config:HubSpotConfig,conn:Row
   if(!config.projectCompleteEnabled) return 0;
   let queued=0;
   for await(const link of acceptedLinks(c,conn.id)) {
+    if(!writeScopeAllows(config,link.project_id)) continue;
     if(link.sync_state!=="synced" || (link.op_state && link.op_state!=="applied" && !(link.op_state==="blocked" && link.op_dispatched_ms==null && ["COMPLETION_CHANGED","PREFLIGHT_READ_FAILED"].includes(String(link.op_result_code))))) continue;
     const stage=hubspotProjectStageName(snapshotOf(link).properties?.hs_pipeline_stage);
     if(stage==="Completed") {
@@ -154,11 +168,20 @@ function provesProjectCompletion(project:HubSpotProject,config:HubSpotConfig,dis
   }
   return true;
 }
-/** Review #9: a Deseret Project is ours only with the configured company in the configured pipeline and its own unique key. */
-function ownsCreatedProject(project:HubSpotProject,config:HubSpotConfig,projectId:unknown) {
-  return !project.archived && project.properties.aigc_project_id===projectId && project.primaryCompanyId===config.deseretCompanyId &&
-    project.properties.hs_pipeline===(config.projectPipelineId ?? hubspotProjectPipelineId) &&
-    Array.isArray(project.dealIds) && Boolean(config.deseretDealId) && project.dealIds.includes(config.deseretDealId!);
+/** Review #9: a Deseret Project is ours only with its own unique key, in the company, deal and pipeline recorded when queued. */
+type CreateTarget={clientId?:string;companyId?:string;dealId?:string;pipelineId?:string}|undefined;
+function ownsCreatedProject(project:HubSpotProject,config:HubSpotConfig,projectId:unknown,target:CreateTarget) {
+  const identity=project.properties.aigc_project_id===projectId;
+  // The company, deal and pipeline recorded when the book was queued, never the current configuration.
+  return !project.archived && identity && validHubSpotId(target?.companyId) && validHubSpotId(target?.dealId) && project.primaryCompanyId===target!.companyId &&
+    project.properties.hs_pipeline===(target!.pipelineId ?? config.projectPipelineId ?? hubspotProjectPipelineId) &&
+    Array.isArray(project.dealIds) && project.dealIds.includes(target!.dealId!);
+}
+/** The customer recorded at queue time still owns the company (authoritative mapping) and the live, active local project. */
+async function stillOwned(c:PoolConnection,config:HubSpotConfig,link:RowDataPacket,queued:CreateTarget) {
+  if(!queued || !mappedCompany(config,queued.companyId,queued.clientId) || link.client_id!==queued.clientId) return false;
+  const [project]=await hsRows(c,liveProject,link.project_id);
+  return Boolean(project && project.client_id===queued.clientId && (await hsRows(c,sql.B06,String(queued.clientId))).length);
 }
 async function recordProject(c:PoolConnection,link:RowDataPacket,project:HubSpotProject) {
   const state=["synced","outbox_pending"].includes(String(link.sync_state)) ? "synced" : String(link.sync_state);
@@ -182,7 +205,7 @@ async function reconcileProjectOp(options:HubSpotWorkerOptions,owner:string,row:
   try {
     if(row.op==="project_create" && transport.findProjectByAigcId) {
       const matches=await transport.findProjectByAigcId(String(row.project_id),deadline());
-      if(matches.length===1 && ownsCreatedProject(matches[0],config,row.project_id)) observed=matches[0];
+      if(matches.length===1 && ownsCreatedProject(matches[0],config,row.project_id,payload.target) && (!validHubSpotId(payload.resultId) || matches[0].id===String(payload.resultId))) observed=matches[0];
     } else if(row.op==="project_complete" && transport.readProject && row.external_project_id) {
       const project=await transport.readProject(row.external_project_id,deadline());
       if(provesProjectCompletion(project,config,Number(row.op_dispatched_ms),payload.actualCompletionDate,payload.companyId ?? null)) observed=project;
@@ -198,6 +221,12 @@ async function reconcileProjectOp(options:HubSpotWorkerOptions,owner:string,row:
     const [link]=await hsRows(c,psql.P06,row.id);
     if(!link || link.op_state!=="uncertain" || Number(link.op_dispatched_ms)!==Number(row.op_dispatched_ms)) return false;
     if(row.op==="project_create" && link.external_project_id && link.external_project_id!==observed.id) return false;
+    // The customer must still own the company and the local project (round 3): otherwise the ID is kept for a person.
+    const queued=payload.target as CreateTarget;
+    if(row.op==="project_create" && !(await stillOwned(c,config,link,queued))) {
+      await hsWrite(c,psql.P38,retryAt(Number((await hsRows(c,sql.K01))[0].now_ms),Number(link.op_attempts)+1),link.id);
+      return false;
+    }
     one(await hsWrite(c,psql.P25,"applied","APPLIED_RECONCILED",link.id,link.op_dispatched_ms));
     await recordProject(c,link,observed);
     await hsAudit(c,"hubspot.project_reconciled",link.id,JSON.stringify({op:row.op,externalProjectId:observed.id}),new Date().toISOString());
@@ -212,6 +241,8 @@ async function dispatchProjectOp(options:HubSpotWorkerOptions,owner:string,row:R
     // An expired lease without a dispatch marker may retry; with one it becomes uncertain (as J04), in any mode.
     await hsWrite(c,psql.P22,row.id,now);
     if(!writesAllowed(conn)) return null;
+    // UAT guard: outside the write allowlist the op waits, recoverably, before it is claimed or checked.
+    if(!writeScopeAllows(config,row.project_id)) {await hsWrite(c,psql.P47,now+900000,row.id);return null}
     const changed=await hsWrite(c,psql.P18,token,now+leaseMs,row.id,now);
     if(!changed.affectedRows) return null;
     const [link]=await hsRows(c,psql.P06,row.id);
@@ -237,10 +268,17 @@ async function dispatchProjectOp(options:HubSpotWorkerOptions,owner:string,row:R
     if(readError) return finish(Number(link.op_attempts)>=8?"blocked":"retry","PREFLIGHT_READ_FAILED",retryAt(now,Number(link.op_attempts)));
     const [project]=await hsRows(c,liveProject,link.project_id);
     if(!project || project.client_id!==link.client_id || !(await hsRows(c,sql.B06,link.client_id)).length) return finish("blocked","LOCAL_SCOPE_CHANGED");
+    // UAT guard: outside the allowlist the work waits (recoverable), nothing is sent.
+    if(!writeScopeAllows(config,link.project_id)) return finish("retry","WRITE_SCOPE_EXCLUDED",now+900000);
     if(op==="project_create") {
+      // A book is created only for the customer, company, deal and pipeline recorded when it was queued.
+      const target:CreateTarget=payload.target;
+      if(!target || target.clientId!==config.deseretClientId || target.companyId!==config.deseretCompanyId || target.dealId!==config.deseretDealId ||
+        project.client_id!==target.clientId || !validHubSpotId(target.companyId) || !validHubSpotId(target.dealId) ||
+        target.pipelineId!==(config.projectPipelineId ?? hubspotProjectPipelineId) || !mappedCompany(config,target.companyId,target.clientId)) return finish("blocked","CREATE_TARGET_CHANGED");
       if(matches.length>1) return finish("blocked","CREATE_ID_AMBIGUOUS");
       if(matches.length===1) {
-        if(!ownsCreatedProject(matches[0],config,link.project_id)) return finish("blocked","CREATE_ID_CONFLICT");
+        if(!ownsCreatedProject(matches[0],config,link.project_id,payload.target)) return finish("blocked","CREATE_ID_CONFLICT");
         await finish("applied","ALREADY_CREATED");
         const [fresh]=await hsRows(c,psql.P06,link.id);
         await recordProject(c,fresh,matches[0]);
@@ -282,13 +320,17 @@ async function dispatchProjectOp(options:HubSpotWorkerOptions,owner:string,row:R
   if(!decision) return true;
   let rejected:unknown,resultId:string|null=null,observed:HubSpotProject|undefined;
   try {
-    if(op==="project_create") resultId=(await transport.createProject!(decision.properties,deadline(),config.deseretCompanyId!,config.deseretDealId!)).id;
+    if(op==="project_create") {
+      resultId=(await transport.createProject!(decision.properties,deadline(),String(payload.target.companyId),String(payload.target.dealId))).id;
+      // Kept with this dispatch at once, so a lost lease or a failed readback never loses which Project HubSpot made.
+      if(validHubSpotId(resultId)) {const id=resultId;for(let attempt=0;attempt<3;attempt++) {try {await db.transaction(c=>hsWrite(c,psql.P48,id,claimed.id,decision.at));break} catch {/* the final transaction writes it again */}}}
+    }
     else await transport.patchProject!(String(claimed.external_project_id),decision.properties,deadline());
   } catch(error) {rejected=error}
   if(!rejected) try {
     if(op==="project_create" && validHubSpotId(resultId)) {
       const found=await transport.findProjectByAigcId!(String(claimed.project_id),deadline());
-      if(found.length===1 && found[0].id===resultId && ownsCreatedProject(found[0],config,claimed.project_id)) observed=found[0];
+      if(found.length===1 && found[0].id===resultId && ownsCreatedProject(found[0],config,claimed.project_id,payload.target)) observed=found[0];
     } else if(op==="project_complete") {
       const project=await transport.readProject!(String(claimed.external_project_id),deadline());
       if(provesProjectCompletion(project,config,decision.at,String(payload.actualCompletionDate),payload.companyId ?? null)) observed=project;
@@ -306,6 +348,12 @@ async function dispatchProjectOp(options:HubSpotWorkerOptions,owner:string,row:R
       await hsAudit(c,"hubspot.project_write_rejected",link.id,JSON.stringify({op,status:rejected.status,code:rejected.code,correlationId:rejected.correlationId}),new Date(now).toISOString());
       return;
     }
+    if(observed && op==="project_create") {
+      // The same ownership checks as reconciliation: the customer still owns the company and the local project.
+      if(!(await stillOwned(c,config,link,payload.target as CreateTarget))) observed=undefined;
+    }
+    // The ID HubSpot returned stays with this dispatch, so a later reconciliation claims only that Project.
+    if(op==="project_create" && validHubSpotId(resultId)) one(await hsWrite(c,psql.P48,resultId,link.id,decision.at));
     one(await hsWrite(c,psql.P20,observed?"applied":"uncertain",observed?"APPLIED_VERIFIED":"REMOTE_OUTCOME_UNKNOWN",now,link.id,token));
     if(observed) {
       const [fresh]=await hsRows(c,psql.P06,link.id);

@@ -43,5 +43,21 @@ export const hubspotProjectSql = {
   P39: "UPDATE hubspot_project_links SET op_state='blocked',op_result_code='POLICY_REVIEW_REQUIRED',op_lease_owner=NULL,op_lease_until_ms=NULL WHERE connection_id=? AND op_state IN ('pending','retry','running') AND op_dispatched_ms IS NULL",
   P40: "UPDATE hubspot_project_links SET intake_flags_json=?,sync_state=?,conflict_snapshot_json=?,base_request_revision=?,base_plan_version=?,revision=revision+1 WHERE id=? AND revision=?",
   P41: "UPDATE hubspot_project_links SET op=NULL,op_state=NULL,op_payload_json=NULL,op_attempts=0,op_next_ms=NULL,op_result_code=NULL,revision=revision+1 WHERE id=? AND revision=? AND op_state='blocked' AND op_dispatched_ms IS NULL",
+  /** Task Ticket dispatch marker (as J08) that also records the exact target (Primary company and HubSpot Project). */
+  P42: "UPDATE hubspot_sync_jobs SET dispatched_ms=?,remote_object_id=?,payload_json=JSON_SET(payload_json,'$.target',CAST(? AS JSON)) WHERE sequence_no=? AND state='running' AND lease_owner=? AND lease_until_ms>? AND dispatched_ms IS NULL",
+  /** Create jobs holding this returned Ticket ID whose outcome is still open: the ID belongs to that create. */
+  P43: "SELECT sequence_no FROM hubspot_sync_jobs WHERE operation='create' AND remote_object_id=? AND state IN ('running','uncertain')",
+  /** Open create job of a task link: S4 never completes around it. */
+  P44: "SELECT sequence_no FROM hubspot_sync_jobs WHERE link_id=? AND operation='create' AND state IN ('pending','retry','running','uncertain') LIMIT 1",
+  /** UAT guard: a job outside the write allowlist waits, recoverably, instead of being claimed. */
+  P45: "UPDATE hubspot_sync_jobs SET state=IF(state='running','retry',state),lease_owner=NULL,lease_until_ms=NULL,next_ms=?,result_code='WRITE_SCOPE_EXCLUDED' WHERE sequence_no=? AND dispatched_ms IS NULL AND (state IN ('pending','retry') OR (state='running' AND lease_until_ms<=?))",
+  /** The ID a Project create POST returned, kept with its dispatch: reconciliation only ever claims that ID. */
+  P48: "UPDATE hubspot_project_links SET op_payload_json=JSON_SET(COALESCE(op_payload_json,'{}'),'$.resultId',?) WHERE id=? AND op_dispatched_ms=?",
+  /** Every Ticket ID (primary and merged aliases) already bound to a link of this AIGC project. */
+  P49: "SELECT a.external_object_id FROM hubspot_object_aliases a JOIN hubspot_object_links l ON l.id=a.link_id WHERE l.project_id=?",
+  /** UAT guard: a Project op outside the write allowlist waits, recoverably, before it is claimed. */
+  P47: "UPDATE hubspot_project_links SET op_next_ms=?,op_result_code='WRITE_SCOPE_EXCLUDED' WHERE id=? AND op_state IN ('pending','retry') AND op_dispatched_ms IS NULL",
+  /** UAT guard: the Deseret candidate query for one allowlisted project (P26 without the shared window). */
+  P46: "SELECT d.id FROM deseret_project_links d JOIN projects p ON p.id=d.id JOIN clients cl ON cl.id=p.client_id AND cl.deleted_at IS NULL AND cl.status<>'Disabled' WHERE JSON_UNQUOTE(JSON_EXTRACT(d.state_json,'$.intake'))='accepted' AND p.deleted_at IS NULL AND p.status NOT IN ('已暂停','已终止') AND NOT EXISTS (SELECT 1 FROM hubspot_project_links h WHERE h.project_id=p.id) AND p.id=?",
   B10: "INSERT INTO project_request_revisions(id,request_id,revision_number,title,title_zh,title_en,language_codes,videos_json,requirements,due_date,submitted_by,change_notes,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,'hubspot:project',?,?)",
 } as const;

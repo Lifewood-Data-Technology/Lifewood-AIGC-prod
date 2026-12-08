@@ -10,14 +10,14 @@ import {storedMultipartIntegrity} from "../runtime/direct-upload-integrity.ts";
 import {readPublicIngress} from "../runtime/public-ingress.ts";
 import {parseEnv} from "node:util";
 
-test("deployment template matches the 22 runtime variables and defaults deny writes",()=>{
+test("deployment template matches the 25 runtime variables and defaults deny writes",()=>{
  const template=readFileSync(new URL("../docs/config/hubspot.env.example",import.meta.url),"utf8");
  const names=[...template.matchAll(/^(HUBSPOT_[A-Z_]+)=/gm)].map(match=>match[1]);
  const files=["runtime/hubspot-transport.ts","lib/hubspot-webhook.ts","lib/hubspot-bind-ticket.ts","db/hubspot-policy.ts","db/hubspot-api-bind.ts"];
  const source=files.map(file=>readFileSync(new URL("../"+file,import.meta.url),"utf8")).join("\n");
  const required=[...new Set(source.match(/\bHUBSPOT_(?:ENABLED|PORTAL_ID|PIPELINE_ID|TIME_ZONE|SOURCE_ID|ACCESS_TOKEN|WEBHOOK_MODE|WEBHOOK_SECRET|APP_ID|BIND_HMAC_KEY|COMPANY_CLIENTS|OWNER_EMAILS|CREATE_ENABLED|UNIQUE_REQUEST_ID_VERIFIED|NOTE_ENABLED|POLICY_APPROVERS)\b/g))];
  // ACCESS_TOKEN is consumed by the runtime server, independent of config parsing.
- assert.equal(names.length,22);for(const name of required)assert.ok(names.includes(name));
+ assert.equal(names.length,25);assert.match(template,/^HUBSPOT_WRITE_PROJECT_ALLOWLIST=$/m);for(const name of required)assert.ok(names.includes(name));
  for(const name of ["ENABLED","CREATE_ENABLED","UNIQUE_REQUEST_ID_VERIFIED","NOTE_ENABLED","PROJECT_COMPLETE_ENABLED","DESERET_PROJECT_ENABLED","UNIQUE_PROJECT_ID_VERIFIED"])assert.match(template,new RegExp("^HUBSPOT_"+name+"=0$","m"));
  assert.equal(readHubSpotConfig({HUBSPOT_ENABLED:"0"}),null);
  // D-SYNC-1: Ticket intake stays the default until Project intake is chosen explicitly.

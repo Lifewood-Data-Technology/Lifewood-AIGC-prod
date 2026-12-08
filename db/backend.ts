@@ -6964,7 +6964,8 @@ export async function runWorkflowAction(
     if (actor.access !== "client" || !readHubSpotConfig()) throw new PublicError("Sales Ticket revision unavailable.",403);
     return reviseSubmittedHubSpot(env.DB,actor.email,await authorityGuard("requests.create"),payload);
   }
-  if (action === "sales.project_request.create" && !(readHubSpotConfig() && payload.source === "hubspot"))
+  // Under Project intake (D-SYNC-1) requests come from HubSpot Projects; the sales-submitted HubSpot request is Ticket intake only.
+  if (action === "sales.project_request.create" && !(readHubSpotConfig()?.intakeUnit !== "project" && readHubSpotConfig() && payload.source === "hubspot"))
     throw new PublicError("New projects must be created by a project manager.", 403);
   if (action === "client.create" && payload.projects && payload.projects !== "[]")
     throw new PublicError("Create the customer first. A project manager creates projects separately.", 400);

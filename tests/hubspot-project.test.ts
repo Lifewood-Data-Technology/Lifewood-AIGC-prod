@@ -115,6 +115,11 @@ test("each missing admission requirement leaves a staging link and no request",a
 test("missing or unmapped languages are flagged but never block intake",async()=>{
   assert.deepEqual(projectLanguages("English;Burmese;English"),{codes:["en-US"],flags:["default_region_assumed","unmapped_language"]});
   assert.deepEqual(projectLanguages(null),{codes:[],flags:["missing_language"]});
+  // Project options differ from the Ticket enum (seen on the production portal, 2026-12-08).
+  assert.deepEqual(projectLanguages("English;Mandarin Chinese"),{codes:["en-US","zh-CN"],flags:["default_region_assumed"]});
+  assert.deepEqual(projectLanguages("Cantonese;Tagalog"),{codes:["yue-HK"],flags:["unmapped_language"]});
+  assert.deepEqual(projectLanguages("Not applicable"),{codes:[],flags:["missing_language"]});
+  assert.deepEqual(projectLanguages("Chinese - Mandarin"),{codes:["zh-CN"],flags:[]});
   const f=fakeDb();
   assert.equal(await ingestHubSpotProject(f.db,config,"lease",project({language:null})),"applied");
   assert.equal(f.requests[0].language_codes,"[]");
@@ -328,4 +333,149 @@ test("round 3: a later unrelated change never overwrites what the PM kept",async
   // Only the due date changes now: the request takes the new date but keeps its own title.
   assert.equal(await ingestHubSpotProject(f.db,config,"lease",project({hs_name:"Renamed remotely",hs_target_due_date:"2026-12-28T00:00:00Z",hs_lastmodifieddate:"2026-12-01T03:00:00.000Z"})),"applied");
   assert.deepEqual([f.requests[0].title,f.requests[0].due_date],["Dental clinic videos","2026-12-28"]);
+});
+
+test("§9.17 intake scope: the UAT allowlist and the go-live cut-off decide first discovery only",async()=>{
+  const base={HUBSPOT_ENABLED:"1",HUBSPOT_PORTAL_ID:"700",HUBSPOT_PIPELINE_ID:"31",HUBSPOT_INTAKE_UNIT:"project"};
+  // The scope is defined on Projects: with Ticket intake it would silently do nothing, so it refuses to start.
+  assert.throws(()=>readHubSpotConfig({...base,HUBSPOT_INTAKE_UNIT:"ticket",HUBSPOT_INTAKE_PROJECT_ALLOWLIST:"5001"}),/INTAKE_UNIT=project/);
+  for(const day of ["2026-02-30T00:00:00Z","2026-12-15T24:00:00+08:00","2027-02-29T00:00:00Z"])
+    assert.throws(()=>readHubSpotConfig({...base,HUBSPOT_PROJECT_INTAKE_SINCE:day}),/cut-off/,day);
+  assert.equal(readHubSpotConfig({...base,HUBSPOT_PROJECT_INTAKE_SINCE:"2028-02-29T00:00:00Z"})!.projectIntakeSince,Date.parse("2028-02-29T00:00:00Z"));
+  assert.deepEqual(readHubSpotConfig({...base,HUBSPOT_INTAKE_PROJECT_ALLOWLIST:"5001, 5002,5001"})!.intakeProjectAllowlist,["5001","5002"]);
+  assert.equal(readHubSpotConfig({...base,HUBSPOT_PROJECT_INTAKE_SINCE:"2026-12-15T00:00:00+08:00"})!.projectIntakeSince,Date.parse("2026-12-14T16:00:00Z"));
+  for(const bad of [{HUBSPOT_INTAKE_PROJECT_ALLOWLIST:" , "},{HUBSPOT_INTAKE_PROJECT_ALLOWLIST:"p1"},{HUBSPOT_PROJECT_INTAKE_SINCE:"2026-12-15"},{HUBSPOT_PROJECT_INTAKE_SINCE:"2026-12-15T00:00:00"}])
+    assert.throws(()=>readHubSpotConfig({...base,...bad}),/intake/,JSON.stringify(bad));
+  // Allowlist: a Project not listed leaves no row; the listed one is taken in.
+  const listed:HubSpotConfig={...config,intakeProjectAllowlist:["5001"]};
+  const f=fakeDb();
+  assert.equal(await ingestHubSpotProject(f.db,listed,"lease",project({},{id:"5009"})),"ignored_scope");
+  assert.equal(f.links.length,0);
+  assert.equal(await ingestHubSpotProject(f.db,listed,"lease",project()),"applied");
+  // Cut-off by create time: older Projects leave no row, whatever their stage or later edits.
+  const since:HubSpotConfig={...config,projectIntakeSince:Date.parse("2026-12-01T00:00:00Z")};
+  const g=fakeDb();
+  assert.equal(await ingestHubSpotProject(g.db,since,"lease",project({hs_createdate:"2026-11-09T03:00:00Z"})),"ignored_scope");
+  assert.equal(await ingestHubSpotProject(g.db,since,"lease",project({hs_createdate:null},{id:"5003"})),"ignored_scope");
+  assert.equal(await ingestHubSpotProject(g.db,since,"lease",project({hs_createdate:"2026-12-01T00:00:00Z"},{id:"5002"})),"applied");
+  // A stored link keeps syncing after it leaves the scope.
+  assert.equal(f.links.length,1);
+  assert.notEqual(await ingestHubSpotProject(f.db,{...config,intakeProjectAllowlist:["5999"]},"lease",project({hs_name:"Renamed",hs_lastmodifieddate:"2026-12-01T01:00:00.000Z"})),"ignored_scope");
+});
+
+test("§9.17 intake scope: a new Ticket follows its Project; without one it needs the cut-off, never the allowlist",async()=>{
+  const ticket=(extra:Partial<HubSpotTicket>={},props:Record<string,string|null>={}):HubSpotTicket=>({id:"9001",portalId:"700",archived:false,primaryCompanyId:"22",...extra,properties:{
+    hs_pipeline:"31",hs_pipeline_stage:hubspotStageIds["Not Started"],hs_lastmodifieddate:modified,hs_merged_object_ids:"",subject:"Synthetic",createdate:"2026-12-05T00:00:00Z",
+    service_type:"video_generation",hubspot_owner_id:"91",aigc_language:"English",target_completion_date:"2026-12-20T00:00:00Z",planned_video_quantity:"1",...props}});
+  const run=async(cfg:HubSpotConfig,t:HubSpotTicket,taken:string[])=>{
+    const writes:string[]=[],link:Record<string,unknown>={};
+    const tx={async execute(statement:string,args:unknown[]) {
+      if(statement===sql.C01) return [[{id:"conn",mode:"readonly_poll",portal_id:"700",pipeline_id:"31",lease_owner:"lease",lease_until_ms:now+60000}]];
+      if(statement===sql.K01) return [[{now_ms:now}]];
+      if(statement===psql.P01) return [taken.includes(String(args[1])) ? [{id:"pl"}] : []];
+      if(statement===sql.L02) return [[link]];
+      if(statement===sql.L05) Object.assign(link,{id:args[0],connection_id:args[1],external_object_id:args[2],sync_state:args[8],raw_snapshot_json:args[10],intake_flags_json:args[11],revision:1,head_sequence_no:null,hs_merged_object_ids:"[]"});
+      if(statement===sql.B06) return [[{id:"client",owner_email:"sales"}]];
+      if(statement.startsWith("SELECT email FROM accounts")) return [[{email:"sales"}]];
+      if(statement.startsWith("SELECT")) return [[]];
+      writes.push(statement);
+      return [{affectedRows:1}];
+    }} as unknown as PoolConnection;
+    const result=await ingestHubSpotTicket({transaction:<T>(fn:(c:PoolConnection)=>Promise<T>)=>fn(tx)},cfg,"lease",t);
+    return {result,staged:writes.includes(sql.L05)};
+  };
+  const listed:HubSpotConfig={...config,intakeProjectAllowlist:["5001"]};
+  assert.deepEqual(await run(listed,ticket({projectIds:["5001"]}),["5001"]),{result:"applied",staged:true});
+  assert.deepEqual(await run(listed,ticket({projectIds:["5009","5001"]}),["5001"]),{result:"applied",staged:true},"one taken-in Project is enough");
+  for(const t of [ticket({projectIds:["5009"]}),ticket({projectIds:[]}),ticket()])
+    assert.deepEqual(await run(listed,t,["5001"]),{result:"ignored_scope",staged:false},JSON.stringify(t.projectIds));
+  const since:HubSpotConfig={...config,projectIntakeSince:Date.parse("2026-12-01T00:00:00Z")};
+  assert.deepEqual(await run(since,ticket({projectIds:[]}),[]),{result:"applied",staged:true},"no Project, created after the cut-off");
+  assert.deepEqual(await run(since,ticket({projectIds:[]},{createdate:"2026-11-01T00:00:00Z"}),[]),{result:"ignored_scope",staged:false});
+  assert.deepEqual(await run(since,ticket(),[]),{result:"ignored_scope",staged:false},"association unknown");
+  assert.deepEqual(await run(since,ticket({projectIds:["5009"]}),[]),{result:"ignored_scope",staged:false},"its Project was not taken in");
+  // No scope configured: behaviour unchanged.
+  assert.deepEqual(await run(config,ticket({projectIds:["5009"]}),[]),{result:"applied",staged:true});
+});
+
+test("a Ticket carrying the origin key of an open AIGC create is never staged, even after the create switch is turned off",async()=>{
+  const ticket:HubSpotTicket={id:"9001",portalId:"700",archived:false,primaryCompanyId:"22",projectIds:["5001"],properties:{
+    hs_pipeline:"31",hs_pipeline_stage:hubspotStageIds["Not Started"],hs_lastmodifieddate:modified,hs_merged_object_ids:"",subject:"Synthetic",aigc_origin_key:"task:t-1",
+    service_type:"video_generation",hubspot_owner_id:"91",aigc_language:"English",target_completion_date:"2026-12-20T00:00:00Z"}};
+  const writes:string[]=[];
+  const origin={id:"origin",binding_mode:"aigc_origin",connection_id:"conn",external_object_id:null,request_id:null,language_project_id:"t-1",sync_state:"outbox_pending",intake_flags_json:"[]",revision:1};
+  const tx={async execute(statement:string,args:unknown[]) {
+    if(statement===sql.C01) return [[{id:"conn",mode:"controlled_bidirectional",portal_id:"700",pipeline_id:"31",lease_owner:"lease",lease_until_ms:now+60000}]];
+    if(statement===sql.K01) return [[{now_ms:now}]];
+    if(statement===psql.P15) return [args[0]==="t-1" ? [{id:"origin"}] : []];
+    if(statement===sql.L02) return [args[0]==="origin" ? [origin] : []];
+    if(statement.startsWith("SELECT")) return [[]];
+    writes.push(statement);
+    return [{affectedRows:1}];
+  }} as unknown as PoolConnection;
+  const result=await ingestHubSpotTicket({transaction:<T>(fn:(c:PoolConnection)=>Promise<T>)=>fn(tx)},{...config,uniqueRequestPropertyVerified:false},"lease",ticket);
+  assert.equal(result,"ignored_scope");
+  assert.ok(!writes.includes(sql.L05));
+});
+
+test("§9.17 under an allowlist, a listed Project is read by ID without any edit, and unlisted Projects are never read",async()=>{
+  const f=fakeDb(),seen:string[]=[];
+  const transport={
+    async page(){throw Error("tickets are not read here")},async read(){throw Error("unused")},async complete(){throw Error("read-only")},
+    // The search window holds an unlisted Project only (the listed one was not edited since the watermark).
+    async projectPage() {return {ids:["5009"],after:null}},
+    async readProject(id:string) {seen.push(id);if(id==="5009") throw Object.assign(Error("unlisted Project read"),{status:502});return project({},{id})},
+  };
+  await pollProjects({opts:{db:f.db,config:{...config,intakeProjectAllowlist:["5001"]},transport}},"lease",()=>{});
+  assert.ok(!seen.includes("5009"),"the unlisted Project is not read, so its faults cannot hold the page");
+  assert.equal(f.links.length,1);
+  assert.equal(f.links[0].external_project_id,"5001");
+});
+
+test("§9.17 a new Ticket is taken in only through a live parent Project, never a deleted or history-only one",async()=>{
+  const ticket:HubSpotTicket={id:"9001",portalId:"700",archived:false,primaryCompanyId:"22",projectIds:["5001"],properties:{
+    hs_pipeline:"31",hs_pipeline_stage:hubspotStageIds["Not Started"],hs_lastmodifieddate:modified,hs_merged_object_ids:"",subject:"Synthetic",createdate:"2026-12-05T00:00:00Z",
+    service_type:"video_generation",hubspot_owner_id:"91",aigc_language:"English",target_completion_date:"2026-12-20T00:00:00Z"}};
+  for(const [state,expected] of [["synced","applied"],["staging","applied"],["paused_recycled","ignored_scope"],["history_only","ignored_scope"]] as [string,string][]) {
+    const link:Record<string,unknown>={};
+    const tx={async execute(statement:string,args:unknown[]) {
+      if(statement===sql.C01) return [[{id:"conn",mode:"readonly_poll",portal_id:"700",pipeline_id:"31",lease_owner:"lease",lease_until_ms:now+60000}]];
+      if(statement===sql.K01) return [[{now_ms:now}]];
+      if(statement===psql.P01) return [args[1]==="5001" ? [{id:"pl",sync_state:state}] : []];
+      if(statement===sql.L02) return [[link]];
+      if(statement===sql.L05) Object.assign(link,{id:args[0],connection_id:args[1],external_object_id:args[2],sync_state:args[8],raw_snapshot_json:args[10],intake_flags_json:args[11],revision:1,head_sequence_no:null,hs_merged_object_ids:"[]"});
+      if(statement===sql.B06) return [[{id:"client",owner_email:"sales"}]];
+      if(statement.startsWith("SELECT email FROM accounts")) return [[{email:"sales"}]];
+      if(statement.startsWith("SELECT")) return [[]];
+      return [{affectedRows:1}];
+    }} as unknown as PoolConnection;
+    assert.equal(await ingestHubSpotTicket({transaction:<T>(fn:(c:PoolConnection)=>Promise<T>)=>fn(tx)},{...config,intakeProjectAllowlist:["5001"]},"lease",ticket),expected,state);
+  }
+});
+
+test("an unknown Project association keeps an earlier ownership change, so moved content stays hidden",async()=>{
+  const link:Record<string,unknown>={id:"tl",connection_id:"conn",external_object_id:"9001",client_id:"client",request_id:null,project_id:"p1",language_project_id:"t-1",
+    binding_mode:"manual_bind",sync_state:"pending_review",intake_flags_json:JSON.stringify(["ownership_changed"]),raw_snapshot_json:JSON.stringify({id:"9001",properties:{subject:"Old"}}),
+    conflict_snapshot_json:JSON.stringify({base:{},remote:{}}),revision:3,head_sequence_no:null,hs_merged_object_ids:"[]",remote_modified_ms:0,last_outbound_hash:null,inbound_sync_hash:null};
+  const ticket:HubSpotTicket={id:"9001",portalId:"700",archived:false,primaryCompanyId:"22",properties:{hs_pipeline:"31",hs_pipeline_stage:hubspotStageIds["In Progress"],
+    hs_lastmodifieddate:modified,hs_merged_object_ids:"",subject:"Moved content",service_type:"video_generation",hubspot_owner_id:"91",aigc_language:"English",target_completion_date:"2026-12-20T00:00:00Z"}};
+  const tx={async execute(statement:string,args:unknown[]) {
+    if(statement===sql.C01) return [[{id:"conn",mode:"readonly_poll",portal_id:"700",pipeline_id:"31",lease_owner:"lease",lease_until_ms:now+60000}]];
+    if(statement===sql.K01) return [[{now_ms:now}]];
+    if(statement===sql.L01) return [args[2]==="9001" ? [{link_id:"tl",alias_kind:"primary"}] : []];
+    if(statement===sql.L02) return [[{...link}]];
+    if(statement===sql.B07) return [[{id:"p1",client_id:"client"}]];
+    if(statement===psql.P14) return [[{id:"pl",project_id:"p1",external_project_id:"5001",sync_state:"synced"}]];
+    if(statement===sql.B06) return [[{id:"client",owner_email:"sales"}]];
+    if(statement.startsWith("SELECT email FROM accounts")) return [[{email:"sales"}]];
+    if(statement.startsWith("SELECT")) return [[]];
+    if(statement===sql.L06) {written=true;Object.assign(link,{sync_state:args[6],intake_flags_json:args[10],revision:Number(link.revision)+1});}
+    return [{affectedRows:1}];
+  }} as unknown as PoolConnection;
+  let written=false;
+  const result=await ingestHubSpotTicket({transaction:<T>(fn:(c:PoolConnection)=>Promise<T>)=>fn(tx)},config,"lease",ticket);
+  assert.equal(result,"conflict");
+  assert.ok(written,"the read was stored");
+  assert.ok(JSON.parse(String(link.intake_flags_json)).includes("ownership_changed"));
+  assert.equal(link.sync_state,"pending_review");
 });

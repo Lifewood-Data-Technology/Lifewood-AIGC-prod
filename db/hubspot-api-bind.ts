@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { env } from "../runtime/node-environment";
 import { getHubSpotConfig, readHubSpotProjectMembers, readHubSpotTicket } from "../runtime/hubspot-sync";
-import { dateInstant, lockTicketAliases, one, persistTicketAliases, safeTicket, ticketIds, verifiedIntake, type HubSpotConfig, type HubSpotDatabase, type HubSpotTicket } from "./hubspot-integration";
+import { intakeScoped, dateInstant, lockTicketAliases, one, persistTicketAliases, safeTicket, ticketIds, verifiedIntake, type HubSpotConfig, type HubSpotDatabase, type HubSpotTicket } from "./hubspot-integration";
 import { hubspotSql as sql } from "./hubspot-sql";
 import { hubspotProjectSql as psql } from "./hubspot-project-sql";
 import { hashHubSpotProperties, hubspotStageName, mapHubSpotLanguage, sameHubSpotLanguage } from "../lib/hubspot-contract";
@@ -38,6 +38,13 @@ async function bindState(c:PoolConnection,actor:Actor,scope:BindScope,ticket:Hub
   if(remote.clientId!==client.id) throw hidden();
   // D-SYNC-1 §9.11 (S2): a project bound to a HubSpot Project only accepts that Project's own Tickets, as last synced.
   const [projectLink]=(await c.execute<RowDataPacket[]>(psql.P14,[project.id]))[0];
+  // Spec §9.17: with an intake scope, a Ticket is bound by hand only to a project already linked to its HubSpot Project
+  // (checked below against that Project's members), so a manual bind never takes in a Ticket outside the scope.
+  if(remote.config.intakeUnit==="project" && intakeScoped(remote.config) && (!projectLink || ["paused_recycled","history_only"].includes(String(projectLink.sync_state))))
+    throw new PublicError("This project is not linked to a HubSpot Project in the sync scope.",409,"TICKET_OUT_OF_SCOPE");
+  // A Ticket carrying the origin key of an AIGC create belongs to that create (its reconciliation claims it).
+  const originKey=ticket.properties.aigc_origin_key;
+  if(typeof originKey==="string" && originKey.length>0) throw conflict();
   if(projectLink) {
     // Live association (read before this transaction) wins over the last synced snapshot.
     const members:unknown=liveMembers!==undefined ? liveMembers : JSON.parse(String(projectLink.raw_snapshot_json)).ticketIds;
@@ -71,6 +78,10 @@ async function bindState(c:PoolConnection,actor:Actor,scope:BindScope,ticket:Hub
   // Previously learned merged IDs are still local aliases if a subsequent GET omits them.
   const ids=[ticket.id,...[...new Set([...remote.aliases,...previousAliases.map(a=>String(a.external_object_id))])].filter(id=>id!==ticket.id).sort()];
   if(ids.length>256) throw conflict();
+  // An ID HubSpot returned to an open AIGC create belongs to that create, and a Ticket the PM released stays released,
+  // through any alias known now or earlier.
+  const released=new Set((JSON.parse(String(projectLink?.released_ticket_ids || "[]")) as unknown[]).map(String));
+  for(const id of ids) if(released.has(id) || (await c.execute<RowDataPacket[]>(psql.P43,[id]))[0].length) throw conflict();
   const aliases:{externalId:string;deletedAt:string|null}[]=[];
   for(const externalId of ids) {
     const [[row]]=await c.execute<RowDataPacket[]>(sql.T01,[externalId]);

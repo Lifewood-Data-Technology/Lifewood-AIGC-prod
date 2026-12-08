@@ -12,6 +12,11 @@ export interface HubSpotConfig {
   /** D-SYNC-1 §9.11: Project completion writeback and Deseret Project creation, each off unless explicitly enabled. */
   projectCompleteEnabled?:boolean;deseretProjectEnabled?:boolean;uniqueProjectPropertyVerified?:boolean;
   deseretCompanyId?:string;deseretDealId?:string;deseretClientId?:string;
+  /** Intake scope, first discovery only (spec §9.17): UAT allowlist of HubSpot Project IDs (HUBSPOT_INTAKE_PROJECT_ALLOWLIST) and
+   * the go-live cut-off on a Project's create time (HUBSPOT_PROJECT_INTAKE_SINCE, epoch ms). Links already stored keep syncing. */
+  intakeProjectAllowlist?:readonly string[];projectIntakeSince?:number;
+  /** UAT guard (HUBSPOT_WRITE_PROJECT_ALLOWLIST): when set, outbound writes only for links of these local AIGC projects. */
+  writeProjectAllowlist?:readonly string[];
 }
 export interface HubSpotHistoryEntry {value:string|null;timestamp:string;sourceType:string;sourceId:string}
 export interface HubSpotTicket {
@@ -98,7 +103,7 @@ export function requestSnapshot(row:RowDataPacket|undefined) {
   return Object.fromEntries(["title","requirements","due_date","language_codes","videos_json","revision","plan_version"].map(key=>[key,row[key]]));
 }
 export function safeTicket(ticket:HubSpotTicket) {
-  const keys=[...hubspotPropertyNames,"hs_lastmodifieddate","hs_merged_object_ids","createdate","aigc_request_id"];
+  const keys=[...hubspotPropertyNames,"hs_lastmodifieddate","hs_merged_object_ids","createdate","aigc_origin_key"];
   const properties=Object.fromEntries(keys.filter(k=>Object.hasOwn(ticket.properties,k)).map(k=>[k,ticket.properties[k]]));
   return {id:ticket.id,portalId:ticket.portalId,archived:ticket.archived,primaryCompanyId:ticket.primaryCompanyId,...(ticket.projectIds?{projectIds:[...ticket.projectIds]}:{}),properties};
 }
@@ -257,8 +262,9 @@ export async function ingestHubSpotTicket(db:HubSpotDatabase,config:HubSpotConfi
     // Search/webhooks can discover a successful POST before its readback. Its
     // signed-off local request already exists. Only the sending job or J11 may
     // attach that external identity after validating its unique request key.
-    const originKey=p.aigc_request_id;
-    if(config.uniqueRequestPropertyVerified && typeof originKey==="string" && originKey.length>0 && originKey.length<=255) {
+    const originKey=p.aigc_origin_key;
+    // Recognised whatever the current switch says: a create dispatched earlier must never be taken in as a new Ticket.
+    if(typeof originKey==="string" && originKey.length>0 && originKey.length<=255) {
       // D-SYNC-1 §9.11: a task-scoped AIGC Ticket carries the language task ID as its unique key.
       const [ref]=originKey.startsWith("task:") ? await hsRows(c,psql.P15,originKey.slice(5)) : await hsRows(c,sql.L07,null,originKey,null);
       const [origin]=ref ? await hsRows(c,sql.L02,ref.id):[];
@@ -269,6 +275,15 @@ export async function ingestHubSpotTicket(db:HubSpotDatabase,config:HubSpotConfi
           conflictingOrigin=true;
         }
       }
+    }
+    // Spec §9.17: with an intake scope, a new Ticket is taken in only through a Project already taken in. A Ticket with no
+    // Project is taken in only under the cut-off (by its own create time); an unknown association never is.
+    if(!links.length && !conflictingOrigin && config.intakeUnit==="project" && intakeScoped(config)) {
+      const projects=Array.isArray(ticket.projectIds) ? ticket.projectIds : null;
+      let admitted=false;
+      if(projects?.length) {for(const id of projects) if(await projectTakenIn(c,conn.id,id)) {admitted=true;break}}
+      else if(projects && !config.intakeProjectAllowlist?.length) admitted=dateInstant(p.createdate)>=Number(config.projectIntakeSince);
+      if(!admitted) return "ignored_scope";
     }
     if(links.length>1 || conflictingOrigin) {
       for(const l of links) {
@@ -305,6 +320,8 @@ export async function ingestHubSpotTicket(db:HubSpotDatabase,config:HubSpotConfi
       const [projectLink]=await hsRows(c,psql.P14,link!.project_id);
       if(projectLink?.external_project_id && !ticket.projectIds.includes(String(projectLink.external_project_id))) ownershipChanged=true;
     }
+    // Association unknown on this read: an earlier ownership change stays, so moved content is never shown again by default.
+    if(projectScoped && !ownershipChanged && !Array.isArray(ticket.projectIds) && existingFlags.includes("ownership_changed")) ownershipChanged=true;
     const diff=changedInputs(oldRaw?.properties ? oldRaw:undefined,ticket);
     let requestId=link?.request_id??null,baseRev=link?.base_request_revision??null,basePlan=link?.base_plan_version??null;
     let state="synced",conflict=priorConflict;
@@ -342,6 +359,11 @@ export async function ingestHubSpotTicket(db:HubSpotDatabase,config:HubSpotConfi
       }
       if(stage==="Completed" && !link.last_outbound_hash?.equals(hash)) {state="pending_review";f.flags.push("verify_completion_receipt")}
     }
+    // A pending receipt check is cleared only by verifying the receipt (reconcileLink), never by a later read.
+    if(link && existingFlags.includes("verify_completion_receipt") && !f.flags.includes("verify_completion_receipt")) {
+      f.flags.push("verify_completion_receipt");
+      if(state==="synced") state="pending_review";
+    }
     if(state==="pending_review") conflict={...priorConflict,base:priorConflict?.base??oldRaw??raw,local:requestSnapshot(request),remote:raw};
     if(ownershipChanged && link?.client_id) f.flags.push("ownership_changed");
     const client=link?.request_id || link?.project_id ? link.client_id:f.client;
@@ -371,6 +393,7 @@ export function completionProperties(proof:HubSpotCompletion) {
 }
 export function operationAllowed(config:HubSpotConfig,conn:RowDataPacket,link:RowDataPacket,op:string) {
   if(conn.mode!=="controlled_bidirectional" || !["synced","outbox_pending"].includes(link.sync_state)) return false;
+  if(!writeScopeAllows(config,link.project_id)) return false;
   const flags:string[]=JSON.parse(link.intake_flags_json);
   if(["merged_collision","external_hold","external_rework","ownership_changed","unknown_stage","remote_ticket_missing"].some(f=>flags.includes(f))) return false;
   if(op==="create") return config.createEnabled===true && config.uniqueRequestPropertyVerified===true && link.binding_mode==="aigc_origin" && !link.external_object_id;
@@ -417,7 +440,7 @@ export async function enqueueHubSpotNote(c:PoolConnection,config:HubSpotConfig,l
 /** D-SYNC-1 §9.11 (S3): one AIGC-created Ticket per language task of a project bound to a HubSpot Project. */
 export async function enqueueHubSpotTaskOrigin(c:PoolConnection,config:HubSpotConfig,projectId:string,languageProjectId:string,clientId:string) {
   const conn=await hsConnection(c,config);
-  if(conn.mode!=="controlled_bidirectional" || !config.createEnabled || !config.uniqueRequestPropertyVerified) return null;
+  if(conn.mode!=="controlled_bidirectional" || !config.createEnabled || !config.uniqueRequestPropertyVerified || !writeScopeAllows(config,projectId)) return null;
   const [ref]=await hsRows(c,psql.P15,languageProjectId);
   let [existing]=ref ? await hsRows(c,sql.L02,ref.id):[];
   if(!existing) {
@@ -435,10 +458,23 @@ export function companyForClient(config:HubSpotConfig,companyId:string|null|unde
   if(Object.hasOwn(config.companyClients,companyId)) return config.companyClients[companyId]===clientId;
   return Boolean(config.deseretCompanyId && config.deseretClientId && companyId===config.deseretCompanyId && clientId===config.deseretClientId);
 }
+/** Spec §9.17: may a Project not seen before be taken in? The allowlist wins when set; otherwise the cut-off, by create time. */
+export function projectIntakeAllows(config:HubSpotConfig,project:{id:string;properties:Record<string,string|null>}) {
+  if(config.intakeProjectAllowlist?.length) return config.intakeProjectAllowlist.includes(project.id);
+  if(config.projectIntakeSince!=null) return dateInstant(project.properties.hs_createdate)>=config.projectIntakeSince;
+  return true;
+}
+export const intakeScoped=(config:HubSpotConfig)=>Boolean(config.intakeProjectAllowlist?.length) || config.projectIntakeSince!=null;
+/** Spec §9.17: a HubSpot Project that can take in new Tickets: taken in and live (not deleted to a tombstone, not history only). */
+export async function projectTakenIn(c:PoolConnection,connectionId:string,externalProjectId:string) {
+  return (await hsRows(c,psql.P01,connectionId,externalProjectId)).some(row=>!["paused_recycled","history_only"].includes(String(row.sync_state)));
+}
 export const isTaskOrigin=(link:RowDataPacket|undefined)=>Boolean(link && link.binding_mode==="aigc_origin" && !link.request_id && link.language_project_id);
+/** UAT guard: with HUBSPOT_WRITE_PROJECT_ALLOWLIST set, only links of the listed local AIGC projects may be written to HubSpot. */
+export const writeScopeAllows=(config:HubSpotConfig,projectId:unknown)=>!config.writeProjectAllowlist?.length || (typeof projectId==="string" && config.writeProjectAllowlist.includes(projectId));
 export async function enqueueHubSpotOrigin(c:PoolConnection,config:HubSpotConfig,requestId:string) {
   const conn=await hsConnection(c,config);
-  if(conn.mode!=="controlled_bidirectional" || !config.createEnabled || !config.uniqueRequestPropertyVerified) return null;
+  if(conn.mode!=="controlled_bidirectional" || !config.createEnabled || !config.uniqueRequestPropertyVerified || !writeScopeAllows(config,null)) return null;
   const [req]=await hsRows(c,sql.B01,requestId);
   if(!req || req.status!=="submitted" || req.creation_mode==="hubspot_intake") return null;
   const [client]=await hsRows(c,sql.B06,req.client_id);

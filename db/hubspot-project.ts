@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { hubspotSql as sql } from "./hubspot-sql.ts";
 import { hubspotProjectSql } from "./hubspot-project-sql.ts";
-import { hubspotProjectBusinessLines, hubspotProjectPropertyNames, hubspotProjectStageName, mapHubSpotLanguage } from "../lib/hubspot-contract.ts";
-import { calendarDay, carryHubSpotDocuments, companyForClient, dateInstant, hsAudit, hsRows, hsWrite, one, ownedConnection, validHubSpotId, type HubSpotConfig, type HubSpotDatabase, type HubSpotHistoryEntry } from "./hubspot-integration.ts";
+import { hubspotProjectBusinessLines, hubspotProjectPropertyNames, hubspotProjectStageName, mapHubSpotProjectLanguage } from "../lib/hubspot-contract.ts";
+import { calendarDay, carryHubSpotDocuments, companyForClient, dateInstant, projectIntakeAllows, hsAudit, hsRows, hsWrite, one, ownedConnection, validHubSpotId, type HubSpotConfig, type HubSpotDatabase, type HubSpotHistoryEntry } from "./hubspot-integration.ts";
 
 /** D-SYNC-1 (spec §9.3): a HubSpot Project read with its Primary company and associated Ticket IDs. */
 export interface HubSpotProject {
@@ -41,7 +41,7 @@ export async function hashHubSpotProject(project:HubSpotProject) {
 export function projectLanguages(raw:string|null|undefined) {
   const codes:string[]=[],flags=new Set<string>();
   for(const value of (raw??"").split(";").map(v=>v.trim()).filter(Boolean)) {
-    const {code,flag}=mapHubSpotLanguage(value);
+    const {code,flag}=mapHubSpotProjectLanguage(value);
     if(flag) flags.add(flag);
     if(code && !codes.includes(code)) codes.push(code);
   }
@@ -142,6 +142,8 @@ export async function ingestHubSpotProject(db:HubSpotDatabase,config:HubSpotConf
     }
     const f=await verifiedProjectIntake(c,project,config,now);
     if(!link && f.scope==="excluded") return "ignored_scope";
+    // Spec §9.17: outside the intake scope a new Project leaves no row at all; a stored link keeps syncing whatever the scope.
+    if(!link && !projectIntakeAllows(config,project)) return "ignored_scope";
     if(!link) {
       const legacy=f.scope==="intake" && await legacyTicketIntake(c,conn.id,project.ticketIds);
       if(legacy) f.flags.push("legacy_ticket_intake");
@@ -213,7 +215,7 @@ export async function ingestHubSpotProject(db:HubSpotDatabase,config:HubSpotConf
 export async function pendingProjectTickets(c:PoolConnection,projectLink:RowDataPacket,liveMembers?:string[]) {
   const members:unknown=liveMembers ?? JSON.parse(String(projectLink.raw_snapshot_json)).ticketIds;
   if(!Array.isArray(members) || !members.length || !projectLink.project_id) return [];
-  const linked=new Set((await hsRows(c,psql.P32,projectLink.project_id)).map(row=>String(row.external_object_id)));
+  const linked=new Set([...(await hsRows(c,psql.P32,projectLink.project_id)),...(await hsRows(c,psql.P49,projectLink.project_id))].map(row=>String(row.external_object_id)));
   const released=new Set(JSON.parse(String(projectLink.released_ticket_ids || "[]")) as string[]);
   return members.map(String).filter(id=>!linked.has(id) && !released.has(id));
 }

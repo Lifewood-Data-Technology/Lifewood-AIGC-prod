@@ -919,7 +919,11 @@ describe("Gate 4 UI review fixes", () => {
     assert.equal(P.hubspotIntakeActive(summary({ mode: "readonly_poll", requestsAccess: true })), true);
     assert.equal(P.hubspotIntakeActive(summary({ mode: "readonly_poll" })), true, "older summaries without the flag keep intake access");
     const source = (await import("node:fs")).readFileSync(new URL("../app/WorkbenchClient.tsx", import.meta.url), "utf8");
-    assert.match(source, /isSales && hubspotIntakeActive\(platform\.hubspot\)/);
+    assert.match(source, /isSales && hubspotSalesRequestsEnabled\(platform\.hubspot\)/);
+    // Under Project intake, requests come from HubSpot Projects: no sales-submitted request entry.
+    assert.equal(P.hubspotSalesRequestsEnabled(summary({ mode: "readonly_poll" })), true);
+    assert.equal(P.hubspotSalesRequestsEnabled(summary({ mode: "readonly_poll", intakeUnit: "project" })), false);
+    assert.equal(P.hubspotSalesRequestsEnabled(delivery), false);
     assert.match(source, /!request && hubspotIntakeActive\(platform\.hubspot\) \? \{ source: "hubspot" \}/);
     // The project page keeps read-only links: no bind entry without a bind action.
     const project = { id: "p1", name: "Aurora", status: "制作中", project_owner_email: "courier@example.test" };

@@ -132,6 +132,8 @@ export async function adjudicateHubSpotNonApplication(db:HubSpotDatabase,config:
     await authorizeLink(c,link);
     const [j]=(await hsRows(c,sql.J10,link.id)).filter(row=>String(row.sequence_no)===p.sequence);
     if(!j || String(link.head_sequence_no)!==p.sequence || j.operation!==p.operation || Number(j.dispatched_ms)!==p.dispatchedMs || j.result_code!==p.oldResultCode) throw new PublicError("Dispatched operation changed.",409);
+    // HubSpot returned an object for this create; reconcile it instead of certifying it as not applied.
+    if(j.operation==="create" && j.remote_object_id) throw new PublicError("HubSpot returned an object for this write. Reconcile it instead.",409);
     one(await hsWrite(c,sql.J11,"not_applied",null,"CERTIFIED_NOT_APPLIED",p.sequence,link.id,p.dispatchedMs,p.oldResultCode));
     await hsWrite(c,"INSERT INTO audit_logs (action,actor_email,subject,details,created_at) VALUES (?,?,?,?,?)","hubspot.nonapplication.certified",executor,p.nonce,JSON.stringify({proposal:p,approvedBy:approvals.map(a=>a.email),result:"not_applied"}),new Date(now).toISOString());
     await advanceHubSpotHead(c,link);

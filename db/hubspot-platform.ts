@@ -53,7 +53,7 @@ async function visibleProjectLink(c:import("mysql2/promise").PoolConnection,acto
  * links of projects they sign off (projects.sales_email), even when another account owns the
  * customer. A delivery-only view gets no actions, no Ticket creation and no requests access. */
 export async function hubSpotPlatformSummary(db:HubSpotDatabase,actor:Actor,clientIds:string[],canBind:boolean,
-  config:Pick<HubSpotConfig,"createEnabled"|"uniqueRequestPropertyVerified">|{createEnabled?:boolean;uniqueRequestPropertyVerified?:boolean;timeZone?:string;intakeUnit?:"ticket"|"project"}|null=null,
+  config:Pick<HubSpotConfig,"createEnabled"|"uniqueRequestPropertyVerified">|{createEnabled?:boolean;uniqueRequestPropertyVerified?:boolean;timeZone?:string;intakeUnit?:"ticket"|"project";writeProjectAllowlist?:readonly string[]}|null=null,
   access:{intake?:boolean;delivery?:boolean}={}):Promise<HubSpotPlatformSummary>{
   const intake=access.intake!==false,delivery=access.delivery===true && actor.role==="client";
   const timeZone=(config && "timeZone" in config && config.timeZone) ? config.timeZone : "Asia/Singapore";
@@ -129,7 +129,10 @@ export async function hubSpotPlatformSummary(db:HubSpotDatabase,actor:Actor,clie
         if(!known.has(row.id)){known.add(row.id);links.push(deliveryLinkSummary(row));}
     }
     return {mode:conn.mode,completedWriteback:conn.mode==="controlled_bidirectional" && (Number(conn.outbound_milestones)&1)===1,
-      createEnabled:intake && conn.mode==="controlled_bidirectional" && config?.createEnabled===true && config.uniqueRequestPropertyVerified===true,
-      serverBusinessDate,links,...(projectMode?{projectLinks}:{}),actions:!intake?[]:actor.role==="project" && canBind?["sync","bind"]:["sync"],requestsAccess:intake};
+      createEnabled:intake && conn.mode==="controlled_bidirectional" && config?.createEnabled===true && config.uniqueRequestPropertyVerified===true &&
+        !(config && "writeProjectAllowlist" in config && config.writeProjectAllowlist?.length),
+      serverBusinessDate,links,...(projectMode?{projectLinks}:{}),
+      ...(config && "writeProjectAllowlist" in config && config.writeProjectAllowlist?.length ? {writeProjects:config.writeProjectAllowlist.filter(id=>links.some(link=>link.projectId===id))} : {}),actions:!intake?[]:actor.role==="project" && canBind?["sync","bind"]:["sync"],requestsAccess:intake,
+      ...(config && "intakeUnit" in config && config.intakeUnit==="project" ? {intakeUnit:"project" as const} : {})};
   });
 }

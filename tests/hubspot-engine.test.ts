@@ -196,7 +196,7 @@ test("dispatch marker commits before HTTP, unknown writes retain evidence and la
 
 
 test("a polled create echoes only its own outbox, and a different external ID claiming the same origin cannot create a duplicate",async()=>{
-  const t=ticket();t.properties.aigc_request_id="local-request";
+  const t=ticket();t.properties.aigc_origin_key="local-request";
   for(const bound of [false,true]) {
     const writes:string[]=[];
     const native={execute:async(stmt:string)=>{
@@ -271,7 +271,7 @@ test("native create binds a verified primary company, owner, and optional single
       return [{affectedRows:1}];
     }} as unknown as PoolConnection;
     const db={transaction:<T>(fn:(c:PoolConnection)=>Promise<T>)=>fn(native)};
-    const remote=ticket();remote.properties.aigc_request_id="req";
+    const remote=ticket();remote.properties.aigc_origin_key="req";
     if(["foreignCreated","foreignExisting"].includes(scenario)) remote.primaryCompanyId="other";
     if(scenario==="wrongOwner")remote.properties.hubspot_owner_id="other";
     const transport:HubSpotWorkerOptions["transport"]={

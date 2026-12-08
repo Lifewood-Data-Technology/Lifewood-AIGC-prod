@@ -51,6 +51,24 @@ export function mapHubSpotLanguage(source: unknown) {
   const flag = !code ? "unmapped_language" : assumedRegions.has(String(source)) ? "default_region_assumed" : null;
   return {code, flag} as const;
 }
+/** The Project `language` property (0-970) uses its own option values, e.g. "Mandarin Chinese" rather than the Ticket's
+ * "Chinese - Mandarin". Options without an AIGC production language map to null (unmapped, decided by the PM at acceptance). */
+export const hubspotProjectLanguages: Readonly<Record<string,string|null>> = {
+  English: "en-US", "Mandarin Chinese": "zh-CN", Cantonese: "yue-HK", Japanese: "ja-JP", Korean: "ko-KR", Malay: "ms-MY",
+  Indonesian: "id-ID", Vietnamese: "vi-VN", Thai: "th-TH", Spanish: "es-ES", French: "fr-FR", German: "de-DE",
+  Portuguese: "pt-BR", Italian: "it-IT", Arabic: "ar-SA", Hindi: "hi-IN",
+  Tagalog: null, Khmer: null, Burmese: null, Lao: null, Bengali: null, Tamil: null, Dutch: null, Polish: null, Russian: null,
+  Ukrainian: null, Romanian: null, Hungarian: null, Greek: null, Swedish: null, Norwegian: null, Danish: null, Finnish: null,
+  Hebrew: null, Persian: null, Turkish: null, Other: null,
+};
+/** Project language option → AIGC code. "Not applicable" carries no language; Ticket-style names are accepted as a fallback. */
+export function mapHubSpotProjectLanguage(source: unknown) {
+  if (source === "Not applicable") return {code: null, flag: null} as const;
+  if (typeof source !== "string" || !Object.hasOwn(hubspotProjectLanguages, source)) return mapHubSpotLanguage(source);
+  const code = hubspotProjectLanguages[source];
+  const flag = !code ? "unmapped_language" : assumedRegions.has(source) ? "default_region_assumed" : null;
+  return {code, flag} as const;
+}
 export function hubspotLanguageForCode(code: string) {
   if (code === "en-GB") return "English";
   if (code === "es-419") return "Spanish";
@@ -149,6 +167,10 @@ export interface HubSpotPlatformSummary {
   mode:HubSpotMode; completedWriteback:boolean; links:HubSpotLinkSummary[]; actions:HubSpotAction[];
   /** False for a delivery-only (sign-off) view: no requests navigation or intake surfaces. */
   readonly requestsAccess?:boolean;
+  /** "project" when HubSpot Projects are the intake unit: sales then submit no requests in AIGC (D-SYNC-1). */
+  readonly intakeUnit?:"ticket"|"project";
+  /** UAT guard: when present, only these local projects (among those visible) are written to HubSpot. */
+  readonly writeProjects?:string[];
 }
 
 export interface HubSpotDiffVersions {

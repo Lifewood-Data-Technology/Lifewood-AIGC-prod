@@ -6,7 +6,7 @@ import type { HubSpotProject } from "../db/hubspot-project.ts";
 import { canCloseHubSpotStage, hashHubSpotProperties, hubspotLanguageForCode, hubspotProjectStageName, hubspotPropertyNames, hubspotStageName } from "../lib/hubspot-contract.ts";
 import { hubspotProjectSql as psql } from "../db/hubspot-project-sql.ts";
 import { pendingProjectTickets } from "../db/hubspot-project.ts";
-import { advanceHubSpotHead,companyForClient,isTaskOrigin,calendarDay,changedInputs,completionProperties,dateInstant,hsAudit,hsConnection,hsNow,hsRows,hsWrite,lockTicketAliases,one,operationAllowed,ownedConnection,persistTicketAliases,requestSnapshot,resumeQueuedJobsAfterReview,safeTicket,ticketIds,updateHubSpotLink,validHubSpotId,type HubSpotCompletion,type HubSpotConfig,type HubSpotDatabase,type HubSpotTicket } from "../db/hubspot-integration.ts";
+import { advanceHubSpotHead,companyForClient,isTaskOrigin,writeScopeAllows,calendarDay,changedInputs,completionProperties,dateInstant,hsAudit,hsConnection,hsNow,hsRows,hsWrite,lockTicketAliases,one,operationAllowed,ownedConnection,persistTicketAliases,requestSnapshot,resumeQueuedJobsAfterReview,safeTicket,ticketIds,updateHubSpotLink,validHubSpotId,type HubSpotCompletion,type HubSpotConfig,type HubSpotDatabase,type HubSpotTicket } from "../db/hubspot-integration.ts";
 
 export interface HubSpotTransport {
   page(input:{windowStart:number;upper:number;after:string|null},signal:AbortSignal):Promise<{ids:string[];after:string|null}>;
@@ -111,13 +111,18 @@ export async function taskTicket(c:PoolConnection,config:HubSpotConfig,link:RowD
   if((await pendingProjectTickets(c,projectLink,live?.ticketIds)).length) return {blocked:"EXISTING_TICKETS_PENDING"};
   const owner=pmOwnerId(config,project.project_owner_email);
   if(!owner) return {blocked:"CREATE_OWNER_UNMAPPED"};
+  return {properties:taskTicketProperties(config,project,task,owner),companyId,externalProjectId:String(projectLink.external_project_id)};
+}
+/** The fields of a task Ticket, including its unique origin key. */
+function taskTicketProperties(config:HubSpotConfig,project:RowDataPacket,task:RowDataPacket,owner:string) {
   const language=hubspotLanguageForCode(String(task.language_code));
   const seconds=task.duration_seconds==null ? null : Number(task.duration_seconds);
-  const properties:Record<string,string>={aigc_request_id:taskOriginKey(task.id),subject:[project.name,task.video_name,task.language||task.language_code].filter(Boolean).join(" · ").slice(0,255),
+  const properties:Record<string,string>={aigc_origin_key:taskOriginKey(task.id),
+    subject:[project.name,task.video_name,task.language||task.language_code].filter(Boolean).join(" · ").slice(0,255),
     hubspot_owner_id:owner,service_type:"video_generation",hs_pipeline:config.pipelineId,hs_pipeline_stage:"4243065534",target_completion_date:String(task.due_date)+"T00:00:00.000Z"};
   if(language) properties.aigc_language=language;
   if(seconds!=null && Number.isFinite(seconds) && seconds>0) properties.aigc_video_duration=durations.has(seconds) ? seconds+"s" : "Custom";
-  return {properties,companyId,externalProjectId:String(projectLink.external_project_id)};
+  return properties;
 }
 async function assertRemoteIdentity(c:PoolConnection,conn:RowDataPacket,link:RowDataPacket,ticket:HubSpotTicket,config:HubSpotConfig,creating=false) {
   if(ticket.portalId!==config.portalId || ticket.archived || ticket.properties.hs_pipeline!==config.pipelineId || ticket.properties.service_type!=="video_generation" ||
@@ -129,7 +134,7 @@ async function assertRemoteIdentity(c:PoolConnection,conn:RowDataPacket,link:Row
   }
   if(creating && isTaskOrigin(link)) {
     const [project]=await hsRows(c,sql.B07,link.project_id);
-    if(!project || ticket.properties.aigc_request_id!==taskOriginKey(link.language_project_id) || ticket.properties.hubspot_owner_id!==pmOwnerId(config,project.project_owner_email)) return false;
+    if(!project || ticket.properties.aigc_origin_key!==taskOriginKey(link.language_project_id) || ticket.properties.hubspot_owner_id!==pmOwnerId(config,project.project_owner_email)) return false;
   } else if(creating) {
     const [r]=await hsRows(c,sql.B01,link.request_id),owner=ticket.properties.hubspot_owner_id;
     if(!r || r.client_id!==link.client_id || !owner || !Object.hasOwn(config.ownerEmails,owner) || config.ownerEmails[owner]!==r.sales_email) return false;
@@ -140,6 +145,38 @@ async function assertRemoteIdentity(c:PoolConnection,conn:RowDataPacket,link:Row
   if(tombstone || links.some(l=>l.id!==link.id) || (!creating && !links.length)) return false;
   for(const alias of await hsRows(c,sql.A03,link.id)) if((await hsRows(c,sql.T01,alias.external_object_id)).length) return false;
   return true;
+}
+/** A created Ticket that is already Completed was closed by someone else: its receipt is verified before S4 trusts it. */
+async function holdCompletedClaim(c:PoolConnection,link:RowDataPacket,ticket:HubSpotTicket):Promise<string|false> {
+  if(hubspotStageName(ticket.properties.hs_pipeline_stage??"")!=="Completed") return false;
+  const [fresh]=await hsRows(c,sql.L02,link.id);
+  // Only the create's own unknown-outcome dispute is resolved by the claim; any independent dispute and a paused state stay.
+  const flags=(JSON.parse(fresh.intake_flags_json) as string[]).filter(flag=>flag!=="REMOTE_OUTCOME_UNKNOWN");
+  const prior=fresh.conflict_snapshot_json ? JSON.parse(fresh.conflict_snapshot_json) : {};
+  const ownDisputeOnly=!prior.changeRequest && (Boolean(prior.writeOnly) || !prior.base || !Object.keys(prior.base).length);
+  delete prior.writeResult;delete prior.writeOnly;
+  const state=["paused_recycled","paused_scope_mismatch","history_only"].includes(String(fresh.sync_state)) ? String(fresh.sync_state) : "pending_review";
+  await updateHubSpotLink(c,fresh,{sync_state:state,last_outbound_hash:null,
+    intake_flags_json:JSON.stringify([...new Set([...flags,"verify_completion_receipt"])]),
+    conflict_snapshot_json:JSON.stringify({...prior,base:ownDisputeOnly ? safeTicket(ticket) : prior.base,remote:safeTicket(ticket)})});
+  return state;
+}
+/** A task Ticket claimed by its key must sit at this task's HubSpot Project and that Project's Primary company. */
+async function atTaskTarget(c:PoolConnection,link:RowDataPacket,ticket:HubSpotTicket,target?:{companyId?:string;externalProjectId?:string}) {
+  void c;void link;
+  const companyId=target?.companyId,externalProjectId=target?.externalProjectId;
+  if(!companyId || !externalProjectId) return false;
+  return ticket.primaryCompanyId===companyId && Array.isArray(ticket.projectIds) && ticket.projectIds.includes(String(externalProjectId));
+}
+/** A Ticket (any alias) the PM released, or that another open create received, is never claimed by this one. */
+async function occupiedElsewhere(c:PoolConnection,link:RowDataPacket,ticket:HubSpotTicket,ownSequence:unknown) {
+  const [projectLink]=link.project_id ? await hsRows(c,psql.P14,link.project_id) : [];
+  const released=(JSON.parse(String(projectLink?.released_ticket_ids || "[]")) as string[]).map(String);
+  for(const id of ticketIds(ticket)) {
+    if(released.includes(id)) return true;
+    if((await hsRows(c,psql.P43,id)).some(row=>String(row.sequence_no)!==String(ownSequence))) return true;
+  }
+  return false;
 }
 async function recordEcho(c:PoolConnection,link:RowDataPacket,ticket:HubSpotTicket) {
   const hash=Buffer.from(await hashHubSpotProperties(ticket.properties),"hex"),ids=ticketIds(ticket);
@@ -165,6 +202,8 @@ export async function dispatchHubSpotHead(options:HubSpotWorkerOptions,owner:str
     const {conn,now}=await ownedConnection(c,config,owner),[candidate]=await hsRows(c,sql.J03,conn.id,now,now);
     if(!candidate) return null;
     const [link]=await hsRows(c,sql.L02,candidate.link_id);
+    // UAT guard: work outside the write allowlist waits (recoverably) instead of being claimed and blocked for review.
+    if(!writeScopeAllows(config,link?.project_id) && candidate.dispatched_ms==null) {await hsWrite(c,psql.P45,now+900000,candidate.sequence_no,now);return {done:true as const}}
     one(await hsWrite(c,sql.J04,token,now+60000,candidate.sequence_no,now,now));
     const [job]=await hsRows(c,sql.J02,link.id,candidate.idempotency_key);
     if(job.state!=="running" || job.lease_owner!==token) return {done:true as const};
@@ -212,8 +251,9 @@ export async function dispatchHubSpotHead(options:HubSpotWorkerOptions,owner:str
     let projectExternalId:string|undefined;
     if(op==="create" && isTaskOrigin(l) && lookupMatch && created) {
       // Round-3 #9: the exact Ticket found by its unique task key is claimed before any gate counts it as pending.
-      if(!(await assertRemoteIdentity(c,conn,l,created,config,true))) return stop("blocked","CREATE_ID_CONFLICT");
-      await recordEcho(c,l,created);
+      if(!(await assertRemoteIdentity(c,conn,l,created,config,true)) || await occupiedElsewhere(c,l,created,j.sequence_no) ||
+        !liveProject || !(await atTaskTarget(c,l,created,{companyId:liveProject.primaryCompanyId ?? undefined,externalProjectId:liveProject.id}))) return stop("blocked","CREATE_ID_CONFLICT");
+      await recordEcho(c,l,created);{const held=await holdCompletedClaim(c,l,created);if(held) l.sync_state=held;}
       return stop("superseded","ALREADY_CREATED");
     }
     if(op==="create" && isTaskOrigin(l)) {
@@ -228,8 +268,9 @@ export async function dispatchHubSpotHead(options:HubSpotWorkerOptions,owner:str
       }
       if("blocked" in spec) return stop("blocked",spec.blocked);
       if(lookupMatch && created) {
-        if(!(await assertRemoteIdentity(c,conn,l,created,config,true))) return stop("blocked","CREATE_ID_CONFLICT");
-        await recordEcho(c,l,created);
+        if(!(await assertRemoteIdentity(c,conn,l,created,config,true)) || await occupiedElsewhere(c,l,created,j.sequence_no) ||
+          !(await atTaskTarget(c,l,created,{companyId:spec.companyId,externalProjectId:spec.externalProjectId}))) return stop("blocked","CREATE_ID_CONFLICT");
+        await recordEcho(c,l,created);{const held=await holdCompletedClaim(c,l,created);if(held) l.sync_state=held;}
         return stop("superseded","ALREADY_CREATED");
       }
       properties=spec.properties;primaryCompanyId=spec.companyId;projectExternalId=spec.externalProjectId;
@@ -244,11 +285,11 @@ export async function dispatchHubSpotHead(options:HubSpotWorkerOptions,owner:str
       if(companyIds.length!==1 || owners.length!==1 || !validHubSpotId(companyIds[0]) || !validHubSpotId(owners[0])) return stop("blocked","CREATE_MAPPING_AMBIGUOUS");
       primaryCompanyId=companyIds[0];
       if(lookupMatch && created) {
-        if(created.properties.aigc_request_id!==r.id || !(await assertRemoteIdentity(c,conn,l,created,config,true))) return stop("blocked","CREATE_ID_CONFLICT");
-        await recordEcho(c,l,created);
+        if(created.properties.aigc_origin_key!==r.id || !(await assertRemoteIdentity(c,conn,l,created,config,true)) || await occupiedElsewhere(c,l,created,j.sequence_no)) return stop("blocked","CREATE_ID_CONFLICT");
+        await recordEcho(c,l,created);{const held=await holdCompletedClaim(c,l,created);if(held) l.sync_state=held;}
         return stop("superseded","ALREADY_CREATED");
       }
-      properties={aigc_request_id:r.id,subject:r.title,hubspot_owner_id:owners[0],service_type:"video_generation",hs_pipeline:config.pipelineId,hs_pipeline_stage:"4243065534",target_completion_date:r.due_date+"T00:00:00.000Z"};
+      properties={aigc_origin_key:r.id,subject:r.title,hubspot_owner_id:owners[0],service_type:"video_generation",hs_pipeline:config.pipelineId,hs_pipeline_stage:"4243065534",target_completion_date:r.due_date+"T00:00:00.000Z"};
       const codes:unknown=JSON.parse(r.language_codes);
       const language=Array.isArray(codes) && codes.length===1 && typeof codes[0]==="string" ? hubspotLanguageForCode(codes[0]):null;
       if(language) properties.aigc_language=language;
@@ -268,7 +309,9 @@ export async function dispatchHubSpotHead(options:HubSpotWorkerOptions,owner:str
         properties=completionProperties(proof);
       } else if(op!=="note" || !unchanged || !transport.note || !/^[a-f\d-]{36}$/i.test(payload.receiptId)) return stop("blocked","NOTE_UNAVAILABLE");
     }
-    one(await hsWrite(c,sql.J08,now,l.external_object_id,j.sequence_no,token,now));
+    // A task Ticket dispatch records its exact target with the marker, so reconciliation checks where it was sent.
+    if(op==="create" && isTaskOrigin(l)) one(await hsWrite(c,psql.P42,now,l.external_object_id,JSON.stringify({companyId:primaryCompanyId,externalProjectId:projectExternalId}),j.sequence_no,token,now));
+    else one(await hsWrite(c,sql.J08,now,l.external_object_id,j.sequence_no,token,now));
     return {at:now,properties,primaryCompanyId,projectExternalId};
   });
   if(!decision) return true;
@@ -280,7 +323,9 @@ export async function dispatchHubSpotHead(options:HubSpotWorkerOptions,owner:str
   } catch(e) {if(e instanceof HubSpotRejectedWrite) rejected=e}
   if(!rejected) try {
     if(op==="patch") {observed=await transport.read(link.external_object_id,deadline());applied=provesCompletion(before!,observed,payload.proof,config,decision.at)}
-    else if(op==="create" && validHubSpotId(resultId)) {observed=await transport.read(resultId,deadline());applied=observed.id===resultId && observed.properties.aigc_request_id===payload.requestId}
+    else if(op==="create" && validHubSpotId(resultId)) {observed=await transport.read(resultId,deadline());applied=observed.id===resultId && observed.properties.aigc_origin_key===payload.requestId &&
+      // A task Ticket must sit exactly where this dispatch sent it, not merely at a company of the same customer.
+      (!isTaskOrigin(link) || (observed.primaryCompanyId===decision.primaryCompanyId && Array.isArray(observed.projectIds) && observed.projectIds.includes(String(decision.projectExternalId))))}
     else if(op==="note") applied=validHubSpotId(resultId);
   } catch {applied=false}
   await db.transaction(async c=>{
@@ -300,10 +345,13 @@ export async function dispatchHubSpotHead(options:HubSpotWorkerOptions,owner:str
       return;
     }
     if(applied && observed) applied=await assertRemoteIdentity(c,conn,l,observed,config,op==="create");
+    // Round 5: the release/occupancy check, and the local scope (customer, project, task) as it is now, not as cached.
+    if(applied && observed && op==="create" && (await occupiedElsewhere(c,l,observed,j.sequence_no) || !(await liveScope(c,l)))) applied=false;
     const code=applied?"APPLIED_VERIFIED":op==="patch"?"PATCH_READBACK":"REMOTE_OUTCOME_UNKNOWN";
     one(await hsWrite(c,sql.J05,applied?"applied":"uncertain",code,validHubSpotId(resultId)?resultId:null,now,j.sequence_no,token,now));
     if(applied && observed) await recordEcho(c,l,observed);
-    if(applied) await advanceHubSpotHead(c,l);
+    const held=applied && observed && op==="create" ? await holdCompletedClaim(c,l,observed) : false;
+    if(applied) await advanceHubSpotHead(c,l,held || undefined);
     else await pendingWriteReview(c,l,code,observed);
   });
   return true;
@@ -362,7 +410,12 @@ export async function reconcileLink(options:HubSpotWorkerOptions,linkId:string,a
     remoteId=observed.id;
   } else if(job!.operation==="create" && transport.findByRequestId) {
     const matches=await transport.findByRequestId(payload.requestId,deadline());
-    if(matches.length!==1 || matches[0].properties.aigc_request_id!==payload.requestId) return {reconciled:0};
+    if(matches.length!==1 || matches[0].properties.aigc_origin_key!==payload.requestId) return {reconciled:0};
+    // A task Ticket dispatched with a recorded target must still sit exactly there; an ID HubSpot already returned to this
+    // dispatch is never replaced by another one (round 5).
+    // A task dispatch without a recorded target (older than P42) is never claimed automatically.
+    if(isTaskOrigin(link) && (!payload.target || !(await db.transaction(c=>atTaskTarget(c,link,matches[0],payload.target))))) return {reconciled:0};
+    if(validHubSpotId(job!.remote_object_id) && String(job!.remote_object_id)!==matches[0].id) return {reconciled:0};
     observed=matches[0];remoteId=observed.id;
   } else if(job!.operation==="note" && transport.findNoteReceipt) {
     const matches=await transport.findNoteReceipt(link.external_object_id,payload.receiptId,deadline());
@@ -375,9 +428,11 @@ export async function reconcileLink(options:HubSpotWorkerOptions,linkId:string,a
     if(!l || l.connection_id!==conn.id || l.revision!==link.revision) throw Object.assign(Error("HubSpot link changed"),{status:409});
     await authorize(c,l);
     if(observed && !(await assertRemoteIdentity(c,conn,l,observed,config,job!.operation==="create"))) return {reconciled:0};
+    if(observed && job!.operation==="create" && (await occupiedElsewhere(c,l,observed,job!.sequence_no) || !(await liveScope(c,l)))) return {reconciled:0};
     const changed=await hsWrite(c,sql.J11,"applied",remoteId,"APPLIED_RECONCILED",job!.sequence_no,l.id,job!.dispatched_ms,job!.result_code);
     if(!changed.affectedRows) return {reconciled:0};
     if(observed) await recordEcho(c,l,observed);
+    const held=observed && job!.operation==="create" ? await holdCompletedClaim(c,l,observed) : false;
     const [fresh]=await hsRows(c,sql.L02,l.id);
     const flags:string[]=JSON.parse(fresh.intake_flags_json);
     const cleared=flags.filter(f=>!["REMOTE_OUTCOME_UNKNOWN","PATCH_READBACK"].includes(f));
@@ -385,7 +440,8 @@ export async function reconcileLink(options:HubSpotWorkerOptions,linkId:string,a
     const solelyThisWrite=!dispute || (dispute.writeOnly && ["REMOTE_OUTCOME_UNKNOWN","PATCH_READBACK"].includes(dispute.writeResult) && !dispute.changeRequest);
     const canClear=(cleared.length!==flags.length || dispute?.writeOnly) && solelyThisWrite && !cleared.some(f=>["merged_collision","external_hold","external_rework","unknown_stage","ownership_changed","verify_completion_receipt","remote_ticket_missing"].includes(f));
     if(cleared.length!==flags.length || canClear) await updateHubSpotLink(c,fresh,{intake_flags_json:JSON.stringify(cleared),conflict_snapshot_json:canClear?null:fresh.conflict_snapshot_json});
-    await advanceHubSpotHead(c,l,canClear?"synced":l.sync_state);
+    const paused=["paused_recycled","paused_scope_mismatch","history_only"].includes(String(l.sync_state));
+    await advanceHubSpotHead(c,l,held||(canClear && !paused?"synced":l.sync_state));
     const [latest]=await hsRows(c,sql.L02,l.id);
     if(canClear && latest && latest.head_sequence_no!=null) await resumeQueuedJobsAfterReview(c,latest.id,Number(latest.revision),observed);
     await hsAudit(c,"hubspot.reconciled",String(job!.sequence_no),JSON.stringify({operation:job!.operation,dispatchedMs:job!.dispatched_ms,result:"applied"}),new Date(await hsNow(c)).toISOString());

@@ -1,6 +1,6 @@
 import type { PoolConnection } from "mysql2/promise";
 import { hubspotSql as sql } from "./hubspot-sql";
-import { carryHubSpotDocuments,hsRows,hsWrite,one,updateHubSpotLink,enqueueHubSpotCompletion,enqueueHubSpotNote,type HubSpotConfig,type HubSpotDatabase } from "./hubspot-integration";
+import { writeScopeAllows, carryHubSpotDocuments,hsRows,hsWrite,one,updateHubSpotLink,enqueueHubSpotCompletion,enqueueHubSpotNote,type HubSpotConfig,type HubSpotDatabase } from "./hubspot-integration";
 import { recheck, type Actor } from "./hubspot-api-access";
 import { validCalendarDate } from "../lib/employee-workflow";
 import { hubspotStageName,canCloseHubSpotStage,mapHubSpotLanguage,sameHubSpotLanguage,hubspotProjectStageName } from "../lib/hubspot-contract";
@@ -90,6 +90,7 @@ export async function acceptedHubSpotScope(c:PoolConnection,requestId:string,pro
 export async function recordHubSpotDelivery(c:PoolConnection,config:HubSpotConfig,projectId:string,taskId:string,receiptId:string,status:string|undefined,acceptanceDate:string|undefined) {
   const [conn]=await hsRows(c,sql.C01);
   if(!conn || conn.mode!=="controlled_bidirectional" || conn.portal_id!==config.portalId || conn.pipeline_id!==config.pipelineId || !(conn.outbound_milestones&1))return;
+  if(!writeScopeAllows(config,projectId))return;
   for(const scope of await hsRows(c,sql.L04,projectId)){
     if(scope.language_project_id && scope.language_project_id!==taskId)continue;
     const [link]=await hsRows(c,sql.L02,scope.id);

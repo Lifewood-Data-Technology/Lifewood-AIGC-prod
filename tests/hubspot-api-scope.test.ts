@@ -17,7 +17,7 @@ type Row=Record<string,string|number|null>;
 function fixture(mode="readonly_poll") {
   const project={id:"p",project_owner_email:actor.email,client_id:"client",revision:1,sales_email:"sales@example.test",status:"制作中"};
   const client={id:"client",owner_email:"sales@example.test",revision:1};
-  const state={links:[] as Row[],aliases:[] as Row[],logs:[] as Row[],receipts:[] as Row[],readCount:0,granted:true,locked:false,disabled:false,taskStatus:"待分配",subject:"Title",tombstones:new Map<string,string>(),history:[] as string[],pending:false,failT03:"",merged:"99",stage:"4243065539",language:"",due:"",owner:""};
+  const state={links:[] as Row[],aliases:[] as Row[],logs:[] as Row[],receipts:[] as Row[],readCount:0,granted:true,locked:false,disabled:false,taskStatus:"待分配",subject:"Title",tombstones:new Map<string,string>(),history:[] as string[],pending:false,failT03:"",merged:"99",stage:"4243065539",language:"",due:"",owner:"",projectLink:null as Row|null,held:[] as string[]};
   const access=async (query:string,args:unknown[]=[])=>{
     if(query.startsWith("SELECT 1 AS ok WHERE")) return [state.granted?[{ok:1}]:[]];
     if(query===sql.C01) return [[{id:"conn",portal_id:"1",pipeline_id:"22",revision:1,mode,lease_owner:null}]];
@@ -58,7 +58,8 @@ function fixture(mode="readonly_poll") {
     if(query===sql.R01) {state.receipts.push({action:String(args[1]),actor:String(args[2]),subject:String(args[3]),details:String(args[4])});return [{affectedRows:1}];}
     if(query.startsWith("INSERT INTO audit_logs")) {state.logs.push({action:String(args[0]),actor:String(args[1]),subject:String(args[2]),details:String(args[3])});return [{affectedRows:1}];}
     // D-SYNC-1: no HubSpot Project is bound to these projects.
-    if(query===psql.P14) return [[]];
+    if(query===psql.P14) return [state.projectLink?[state.projectLink]:[]];
+    if(query===psql.P43) return [state.held.includes(String(args[0]))?[{sequence_no:9}]:[]];
     if(query.startsWith("SELECT status FROM language_projects")) return [[{status:"制作中"}]];
     throw Error("Unexpected SQL in binding scope test");
   };
@@ -102,6 +103,8 @@ test("Ticket creation requires both runtime flags and controlled bidirectional m
       assert.equal(view.createEnabled,mode==="controlled_bidirectional" && createEnabled && uniqueRequestPropertyVerified);
     }
     assert.equal((await hubSpotPlatformSummary(service.db,actor,[],false)).createEnabled,false);
+    // With a write allowlist, request-level creation never happens: no promise of a new HubSpot Ticket.
+    assert.equal((await hubSpotPlatformSummary(service.db,actor,[],false,{createEnabled:true,uniqueRequestPropertyVerified:true,writeProjectAllowlist:["p-uat"]})).createEnabled,false);
   }
 });
 test("PM staging summary exposes only approved Ticket fields even with an original description",async()=>{
@@ -352,4 +355,30 @@ test("Sales with intake and delivery merges sign-off links of customers owned by
   const view=await hubSpotPlatformSummary(db,sales,["client"],false,null,{intake:true,delivery:true});
   assert.equal(view.requestsAccess,true);assert.deepEqual(view.actions,["sync"]);
   assert.deepEqual(view.links.map(link=>[link.id,link.actions]),[["intake",["diff"]],["other-owner",[]]]);
+});
+
+test("§9.17 with an intake scope a Ticket is never bound by hand to a project not linked to its HubSpot Project",async()=>{
+  const {lookup,service,state}=fixture();
+  service.config={...service.config,intakeUnit:"project",intakeProjectAllowlist:["5001"]};
+  await assert.rejects(lookup(req("77","en")),{status:409,code:"TICKET_OUT_OF_SCOPE"});
+  assert.equal(state.links.length,0);
+  // Linked to its Project: the usual membership rules apply and it binds.
+  state.projectLink={id:"pl",project_id:"p",external_project_id:"5001",sync_state:"synced",raw_snapshot_json:JSON.stringify({primaryCompanyId:"10",ticketIds:["77"]}),released_ticket_ids:"[]"};
+  assert.ok(await lookup(req("77","en")));
+});
+
+test("a Ticket the PM released, or one an open AIGC create holds, is never bound by hand, through any alias",async()=>{
+  const snapshot=JSON.stringify({primaryCompanyId:"10",ticketIds:["77"]});
+  for(const [name,patch] of [["primary released",{released:["77"]}],["merged alias released",{released:["99"]}],["alias held by an open create",{held:["99"]}]] as [string,{released?:string[];held?:string[]}][]) {
+    const {state,lookup}=fixture();
+    state.projectLink={id:"pl",project_id:"p",external_project_id:"5001",sync_state:"synced",raw_snapshot_json:snapshot,released_ticket_ids:JSON.stringify(patch.released??[])};
+    state.held=patch.held??[];
+    await assert.rejects(lookup(req("77","en")),{status:409},name);
+    assert.equal(state.links.length,0,name);
+  }
+  // Control: the same Ticket, neither released nor held, binds.
+  const {state,lookup,confirm}=fixture();
+  state.projectLink={id:"pl",project_id:"p",external_project_id:"5001",sync_state:"synced",raw_snapshot_json:snapshot,released_ticket_ids:"[]"};
+  const a=req("77","en");await confirm(a,await lookup(a));
+  assert.equal(state.links.length,1);
 });

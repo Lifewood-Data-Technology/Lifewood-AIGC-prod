@@ -17,7 +17,9 @@ export async function releaseExistingTickets(actor:Actor,linkId:string,input:Rec
     const [[link]]=await c.execute<RowDataPacket[]>(psql.P06,[linkId]);
     if(!link || !link.project_id) throw hidden();
     await activeProject(c,actor,String(link.project_id),null);
-    const pending=await pendingProjectTickets(c,link);
+    const pending:string[]=[];
+    // A Ticket an open AIGC create already received is that create's, not a manual Ticket to release.
+    for(const id of await pendingProjectTickets(c,link)) if(!(await hsRows(c,psql.P43,id)).length) pending.push(id);
     if(!pending.length) return {linkId:link.id,revision:Number(link.revision),released:[] as string[]};
     if(Number(link.revision)!==revision || link.sync_state!=="synced") throw conflict();
     const released=[...new Set([...JSON.parse(String(link.released_ticket_ids||"[]")) as string[],...pending])].sort();

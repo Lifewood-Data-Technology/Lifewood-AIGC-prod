@@ -63,7 +63,7 @@ import { VideoPlanEditor, newVideoPlan, serializeVideoPlans, projectLanguageOpti
 import ProjectFormDialog from "./ProjectFormDialog";
 import type { HubSpotPlatformSummary } from "../lib/hubspot-contract";
 import { isDeseretIntakeRow, pmIntakeQueue, type DeseretIntakeRow } from "../lib/intake-queue";
-import { HubSpotAcceptanceScope, HubSpotBriefNotice, HubSpotIntakePanel, HubSpotLinkActions, HubSpotProjectLinks, HubSpotRequestComparison, HubSpotReviseDialog, hubspotIntakeHint, canReviseSubmitted, hubspotAcceptance, hubspotAcceptancePayload, hubspotActive, hubspotDeliveryConfirmNote, hubspotIntakeActive, hubspotLinkForRequest, hubspotProjectLinkForRequest, localizeHubSpotDeliveryError, hubspotRequestsNavEnabled, hubspotSanitizeText, useHubSpotDelivery, type HubSpotAcceptanceValue } from "./HubSpotPanels";
+import { HubSpotAcceptanceScope, HubSpotBriefNotice, HubSpotIntakePanel, HubSpotLinkActions, HubSpotProjectLinks, HubSpotRequestComparison, HubSpotReviseDialog, hubspotIntakeHint, canReviseSubmitted, hubspotAcceptance, hubspotAcceptancePayload, hubspotActive, hubspotDeliveryConfirmNote, hubspotIntakeActive, hubspotSalesRequestsEnabled, hubspotLinkForRequest, hubspotProjectLinkForRequest, localizeHubSpotDeliveryError, hubspotRequestsNavEnabled, hubspotSanitizeText, useHubSpotDelivery, type HubSpotAcceptanceValue } from "./HubSpotPanels";
 import { type ProgressTask } from "./UploadProgressDialog";
 import { uploadErrorForStaff } from "../lib/production-workspace-errors";
 import UploadFeedback from "./UploadFeedback";
@@ -4496,7 +4496,7 @@ function CustomersPage({
                             {locale === "zh" ? "查看详情" : "View details"}
                           </button>
                         )}
-                        {isSales && hubspotIntakeActive(platform.hubspot) && s(item.status).toLowerCase() !== "disabled" && item.owner_email === platform.account.email ? (
+                        {isSales && hubspotSalesRequestsEnabled(platform.hubspot) && s(item.status).toLowerCase() !== "disabled" && item.owner_email === platform.account.email ? (
                           <button className="row-action" onClick={() => { setIntakeClient(item); setIntakeRequest(null); }}>
                             {locale === "zh" ? "新建项目需求" : "New project request"}
                           </button>
@@ -4839,7 +4839,7 @@ function DeseretIntakeTableRow({ item, platform, locale, open, languages }: {
 }
 
 function salesBriefClients(platform: Pick<Platform, "account" | "permissions" | "clients" | "hubspot">) {
-  if (platform.account.access !== "client" || !platform.permissions["requests.create"] || !hubspotIntakeActive(platform.hubspot)) return [];
+  if (platform.account.access !== "client" || !platform.permissions["requests.create"] || !hubspotSalesRequestsEnabled(platform.hubspot)) return [];
   return platform.clients.filter(client => client.status !== "Disabled" && client.owner_email === platform.account.email);
 }
 

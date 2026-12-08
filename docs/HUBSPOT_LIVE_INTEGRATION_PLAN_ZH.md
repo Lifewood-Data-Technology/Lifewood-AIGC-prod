@@ -26,7 +26,7 @@
 | 管线 2539430644 | 「AIGC / AEO-GEO Service」，共 9 个阶段，ID 与 `lib/hubspot-contract.ts` **全部一致** ✔；Completed 是唯一的 CLOSED 状态 |
 | 主公司关联标签 | Primary（HUBSPOT_DEFINED，typeId 26）✔；样本工单有 1 个 Primary 公司 |
 | 集成用到的工单属性 | 11 个全部存在 ✔。`acceptance_status` 含 Accepted / Partially Accepted；`aigc_language` 有 25 个选项，与 Spec 一致 |
-| `aigc_request_id` | 404，尚未创建。外建保持关闭，符合预期 |
+| `aigc_origin_key` | 404，尚未创建。外建保持关闭，符合预期 |
 | 工单数 | 本管线 **94 条**：Completed 62、Draft 11、In Progress / Client Review / Rework 各 6、Not Started 2、Ready for Delivery 1；视频类 86。**与 Spec §1 完全一致**。12-06 00:06（UTC+8）记录的 57 条，原因是当时的脚本对全门户 751 条工单不加过滤、只翻了前 500 条，再在本地计数（Antigravity 记录第 2010 行原始输出：totalTickets 500、管线内 57、视频类 52），不是数据变化；12-07 两次实测均为 94 / 751。整个门户共 751 条工单（其他管线的工单事件也会推到应用 Webhook，需在本地过滤） |
 | 属性变更历史 | 能读取。样本工单的阶段变更来源是 CRM_UI |
 | **key 的类型和权限** | **旧版私有应用 App ID 65259733**，由 hbcore-two LW 账号创建。`POST /oauth/v2/private-apps/get/access-token-info` 需同时带 `Authorization: Bearer` 头和请求体 `tokenKey`；首次调用缺少该头而返回 404，曾被误判为“不是旧版私有应用”，同日复查已更正。权限 8 项全部只读（见 §1 第 1 条）；没有公司读取，这解释了直接读公司对象返回 403 |
@@ -64,7 +64,7 @@
 
 | 阶段 | 申请 | 说明 |
 |---|---|---|
-| 只读（P1–P3） | `crm.objects.tickets.read`、`crm.schemas.tickets.read`、`crm.objects.companies.read` | 读工单、属性历史和搜索；读 `aigc_request_id` 的属性定义；读工单与主公司的关联及关联标签。同步只调用关联接口，不读公司对象，所以缺 `crm.objects.companies.read` 不影响入库，只是读不到公司名称，需要人工配置 `HUBSPOT_COMPANY_CLIENTS`。`/account-info/v3/details` 在 P1 已实测可调通 |
+| 只读（P1–P3） | `crm.objects.tickets.read`、`crm.schemas.tickets.read`、`crm.objects.companies.read` | 读工单、属性历史和搜索；读 `aigc_origin_key` 的属性定义；读工单与主公司的关联及关联标签。同步只调用关联接口，不读公司对象，所以缺 `crm.objects.companies.read` 不影响入库，只是读不到公司名称，需要人工配置 `HUBSPOT_COMPANY_CLIENTS`。`/account-info/v3/details` 在 P1 已实测可调通 |
 | 写回 Completed（P4 起） | 加 `crm.objects.tickets.write` | 这个权限同样能新建工单，所以“只写 Completed”由本地模式、写回位和双人审批来保证 |
 | 不申请 | contacts、deals、files、automation、owners、companies.write、notes | owner 和公司映射用配置表，不调 API。Note 默认关闭，所需权限（`crm.objects.notes.*`）待核实 |
 
@@ -151,7 +151,7 @@
 8. **提供映射：** AIGC 相关销售的 owner ID 与邮箱对应表，以及客户公司 ID 列表。
 9. **（建议）** 把现有 key 存进密码管理器，或保存到服务器的私有配置文件里，不要长期留在个人电脑的下载目录。
 
-暂不需要：唯一属性 `aigc_request_id`（外建工单时才需要）、Workflow「发送 Webhook」、Rework 和 On Hold 写回。
+暂不需要：唯一属性 `aigc_origin_key`（外建工单时才需要）、Workflow「发送 Webhook」、Rework 和 On Hold 写回。
 
 ## 7. Request to the HubSpot administrator (English, ready to forward)
 
@@ -167,7 +167,7 @@ We are preparing a staged, read-first integration between the Lifewood AIGC Work
 8. Send the owner ID ↔ email list for the sales owners involved, and the relevant customer company IDs.
 9. (Suggested) Keep the existing token in a password manager or the server's private configuration rather than on a personal computer.
 
-Not needed yet: the unique property `aigc_request_id`, any workflow webhook, or write-back of Rework/On Hold.
+Not needed yet: the unique property `aigc_origin_key`, any workflow webhook, or write-back of Rework/On Hold.
 
 ## 8. 待核实与新增待办
 

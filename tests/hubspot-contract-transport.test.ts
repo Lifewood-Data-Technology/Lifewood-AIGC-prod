@@ -39,7 +39,7 @@ test("digest hashes a fixed presence-aware projection and preserves distinct emp
 });
 test("local HTTP Ticket transport checks tenant, caps search, handles optional company access and classifies write rejections",async()=>{
   const config=readHubSpotConfig({HUBSPOT_ENABLED:"1",HUBSPOT_PORTAL_ID:"12",HUBSPOT_PIPELINE_ID:"34"})!;
-  let status=200,primaryDenied=false,body:Record<string,unknown>={},calls=0;
+  let status=200,primaryDenied=false,primaryMissing=false,body:Record<string,unknown>={},calls=0;
   const server=createServer(async(req,res)=>{
     calls++;const url=new URL(req.url!,"http://localhost");res.setHeader("content-type","application/json");
     const chunks:Buffer[]=[];for await(const chunk of req)chunks.push(chunk);
@@ -47,7 +47,7 @@ test("local HTTP Ticket transport checks tenant, caps search, handles optional c
     if(url.pathname==="/account-info/v3/details")res.end('{"portalId":12}');
     else if(url.pathname.endsWith("/search"))res.end('{"results":[{"id":"123"}]}');
     else if(url.pathname.endsWith("/companies")){
-      res.statusCode=primaryDenied?403:200;res.end(JSON.stringify({results:[{toObjectId:"999",associationTypes:[{category:"HUBSPOT_DEFINED",label:"Primary"}]}]}));
+      res.statusCode=primaryMissing?404:primaryDenied?403:200;res.end(JSON.stringify({results:[{toObjectId:"999",associationTypes:[{category:"HUBSPOT_DEFINED",label:"Primary"}]}]}));
     } else if(url.pathname.endsWith("/associations/0-970")){
       // D-SYNC-1: a Ticket read also reads its HubSpot Project associations.
       res.end('{"results":[]}');
@@ -71,6 +71,10 @@ test("local HTTP Ticket transport checks tenant, caps search, handles optional c
     assert.equal(body.limit,50);
     assert.equal((await transport.read("123",signal)).primaryCompanyId,"999");primaryDenied=true;
     assert.equal((await transport.read("123",signal)).primaryCompanyId,null);
+    // A company-association list that 404s while the Ticket itself was read is unavailable (502), never a missing Ticket.
+    primaryDenied=false;primaryMissing=true;
+    await assert.rejects(transport.read("123",signal),{status:502});
+    primaryMissing=false;
     status=429;await assert.rejects(transport.complete("123",{hs_pipeline_stage:hubspotStageIds.Completed},signal),HubSpotRejectedWrite);
     status=503;await assert.rejects(transport.complete("123",{},signal),e=>!(e instanceof HubSpotRejectedWrite));
     const before=calls;

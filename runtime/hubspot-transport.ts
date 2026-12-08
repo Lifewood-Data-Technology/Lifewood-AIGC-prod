@@ -24,12 +24,34 @@ export function readHubSpotConfig(values: Readonly<Record<string,string|undefine
   if (intakeUnit !== "ticket" && intakeUnit !== "project") throw Error("Invalid HubSpot intake unit");
   const projectPipelineId = values.HUBSPOT_PROJECT_PIPELINE_ID || hubspotProjectPipelineId;
   if (!/^[\w-]{1,64}$/.test(projectPipelineId)) throw Error("Invalid HubSpot Project pipeline");
+  // UAT guard: comma-separated local AIGC project IDs; when set, only their links are ever written to HubSpot.
+  const rawAllowlist = values.HUBSPOT_WRITE_PROJECT_ALLOWLIST;
+  const allowlist = [...new Set((rawAllowlist || "").split(",").map(id => id.trim()).filter(Boolean))];
+  // Set but blank (spaces or separators only) is a mistake, never "no allowlist".
+  if (allowlist.some(id => !/^[\w-]{1,64}$/.test(id)) || (!allowlist.length && rawAllowlist !== undefined && rawAllowlist !== "")) throw Error("Invalid HubSpot write allowlist");
+  // Spec §9.17 intake scope: HubSpot Project IDs (UAT), or a cut-off instant with an explicit offset (go-live).
+  const rawIntake = values.HUBSPOT_INTAKE_PROJECT_ALLOWLIST;
+  const intakeAllowlist = [...new Set((rawIntake || "").split(",").map(id => id.trim()).filter(Boolean))];
+  if (intakeAllowlist.some(id => !/^[1-9]\d{0,19}$/.test(id)) || (!intakeAllowlist.length && rawIntake !== undefined && rawIntake !== "")) throw Error("Invalid HubSpot intake allowlist");
+  const rawSince = values.HUBSPOT_PROJECT_INTAKE_SINCE;
+  let intakeSince: number | undefined;
+  if (rawSince !== undefined && rawSince !== "") {
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/.test(rawSince) || !Number.isFinite(Date.parse(rawSince))) throw Error("Invalid HubSpot Project intake cut-off");
+    const [y, mo, d] = rawSince.slice(0, 10).split("-").map(Number), hh = Number(rawSince.slice(11, 13)), mi = Number(rawSince.slice(14, 16));
+    const day = new Date(Date.UTC(y, mo - 1, d));
+    if (day.getUTCFullYear() !== y || day.getUTCMonth() !== mo - 1 || day.getUTCDate() !== d || hh > 23 || mi > 59) throw Error("Invalid HubSpot Project intake cut-off");
+    intakeSince = Date.parse(rawSince);
+  }
+  // The intake scope is defined on HubSpot Projects: with Ticket intake it would silently do nothing.
+  if ((intakeAllowlist.length || intakeSince !== undefined) && intakeUnit !== "project") throw Error("HubSpot intake scope requires HUBSPOT_INTAKE_UNIT=project");
   return {portalId,pipelineId,timeZone,companyClients:mappings(values.HUBSPOT_COMPANY_CLIENTS),
     ownerEmails:mappings(values.HUBSPOT_OWNER_EMAILS),integrationSourceId:values.HUBSPOT_SOURCE_ID,
     createEnabled:values.HUBSPOT_CREATE_ENABLED === "1",uniqueRequestPropertyVerified:values.HUBSPOT_UNIQUE_REQUEST_ID_VERIFIED === "1",
     noteEnabled:values.HUBSPOT_NOTE_ENABLED === "1",workbenchOrigin:values.LIFEWOOD_PUBLIC_ORIGIN,intakeUnit,projectPipelineId,
     projectCompleteEnabled:values.HUBSPOT_PROJECT_COMPLETE_ENABLED === "1",deseretProjectEnabled:values.HUBSPOT_DESERET_PROJECT_ENABLED === "1",
     uniqueProjectPropertyVerified:values.HUBSPOT_UNIQUE_PROJECT_ID_VERIFIED === "1",
+    ...(allowlist.length ? {writeProjectAllowlist:allowlist} : {}),
+    ...(intakeAllowlist.length ? {intakeProjectAllowlist:intakeAllowlist} : {}),...(intakeSince !== undefined ? {projectIntakeSince:intakeSince} : {}),
     deseretCompanyId:optionalId(values.HUBSPOT_DESERET_COMPANY_ID,"company"),deseretDealId:optionalId(values.HUBSPOT_DESERET_DEAL_ID,"deal"),
     deseretClientId:values.LIFEWOOD_DESERET_INTEGRATION_CLIENT_ID || undefined};
 }
@@ -69,7 +91,7 @@ export function createHubSpotTransport(config:HubSpotConfig, token:string, send:
     verified=true;
   }
   const root="/crm/v3/objects/tickets";
-  const fields=[...hubspotPropertyNames,"createdate","hs_merged_object_ids","hs_lastmodifieddate",...(config.uniqueRequestPropertyVerified?["aigc_request_id"]:[])];
+  const fields=[...hubspotPropertyNames,"createdate","hs_merged_object_ids","hs_lastmodifieddate","aigc_origin_key"];
   async function read(id:string,signal:AbortSignal):Promise<HubSpotTicket>{
     await checkIdentity(signal);
     const query=new URLSearchParams({properties:fields.join(","),propertiesWithHistory:[...hubspotPropertyNames,"hs_merged_object_ids"].join(",")});
@@ -87,6 +109,8 @@ export function createHubSpotTransport(config:HubSpotConfig, token:string, send:
         try {
           page=await request("/crm/v4/objects/tickets/"+decimal(raw.id)+"/associations/companies?limit=100"+(after===undefined?"":"&after="+encodeURIComponent(after)),signal);
         } catch(error) {
+          // An association list that 404s while the Ticket itself was read is unavailable, not a missing Ticket.
+          if((error as {status?:number}).status===404) throw Object.assign(Error("HubSpot association unavailable"),{status:502});
           if((error as {status?:number}).status!==403)throw error;
           primaryCompanyId=null;
           break;
@@ -129,7 +153,7 @@ export function createHubSpotTransport(config:HubSpotConfig, token:string, send:
     return rows;
   }
   const projectRoot="/crm/v3/objects/0-970";
-  const projectFields=[...hubspotProjectPropertyNames,"hs_lastmodifieddate","aigc_project_id"];
+  const projectFields=[...hubspotProjectPropertyNames,"hs_lastmodifieddate","hs_createdate","aigc_project_id"];
   async function readProject(id:string,signal:AbortSignal) {
     await checkIdentity(signal);
     const path=projectRoot+"/"+decimal(id)+"?"+new URLSearchParams({properties:projectFields.join(","),propertiesWithHistory:"hs_pipeline_stage,actual_completion_date"});
@@ -158,7 +182,7 @@ export function createHubSpotTransport(config:HubSpotConfig, token:string, send:
   async function prepareCreate(signal:AbortSignal) {
     await checkIdentity(signal);
     if(!config.createEnabled || !config.uniqueRequestPropertyVerified)throw Error("Automatic Ticket creation is disabled");
-    const definition=await request<{hasUniqueValue:boolean}>("/crm/v3/properties/tickets/aigc_request_id",signal);
+    const definition=await request<{hasUniqueValue:boolean}>("/crm/v3/properties/tickets/aigc_origin_key",signal);
     if(definition.hasUniqueValue!==true)throw Error("Unique request identity unavailable");
     const labels=await request<{results:{category:string;label:string|null;typeId:number}[]}>("/crm/v4/associations/tickets/companies/labels",signal);
     const primary=labels.results.filter(l=>l.category==="HUBSPOT_DEFINED" && l.label==="Primary");
@@ -192,7 +216,7 @@ export function createHubSpotTransport(config:HubSpotConfig, token:string, send:
     async findByRequestId(requestId,signal) {
       await checkIdentity(signal);
       const page=await request<Page<{id:string}>>(root+"/search",signal,"POST",{filterGroups:[{filters:[
-        {propertyName:"aigc_request_id",operator:"EQ",value:requestId}]}],limit:2});
+        {propertyName:"aigc_origin_key",operator:"EQ",value:requestId}]}],limit:2});
       return Promise.all(page.results.map(row=>read(row.id,signal)));
     },
     async create(properties,signal,primaryCompanyId,projectId) {
@@ -205,7 +229,6 @@ export function createHubSpotTransport(config:HubSpotConfig, token:string, send:
     },
     async findProjectByAigcId(aigcProjectId,signal) {
       await checkIdentity(signal);
-      if(!config.uniqueProjectPropertyVerified)throw Error("Unique Project identity unavailable");
       const page=await request<Page<{id:string}>>(projectRoot+"/search",signal,"POST",{filterGroups:[{filters:[
         {propertyName:"aigc_project_id",operator:"EQ",value:aigcProjectId}]}],limit:2});
       return Promise.all(page.results.map(row=>readProject(decimal(row.id),signal)));

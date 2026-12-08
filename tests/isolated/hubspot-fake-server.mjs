@@ -79,8 +79,8 @@ export async function startFakeServices() {
    calls.push({kind:'hubspot',method,path});
    if(method==='GET'&&path==='/account-info/v3/details')return reply({portalId:700});
    if(method==='POST'&&path==='/crm/v3/objects/tickets/search') {
-    const filters=json().filterGroups?.[0]?.filters||[],request=filters.find(f=>f.propertyName==='aigc_request_id');
-    return reply({results:[...tickets.values()].filter(t=>!request||t.properties.aigc_request_id===request.value).map(t=>({id:t.id}))});
+    const filters=json().filterGroups?.[0]?.filters||[],request=filters.find(f=>f.propertyName==='aigc_origin_key');
+    return reply({results:[...tickets.values()].filter(t=>!request||t.properties.aigc_origin_key===request.value).map(t=>({id:t.id}))});
    }
    const association=/^\/crm\/v4\/objects\/tickets\/\d+\/associations\/companies$/.test(path);
    if(method==='GET'&&association)return reply({results:[{toObjectId:22,associationTypes:[{category:'HUBSPOT_DEFINED',label:'Primary'}]}]});
