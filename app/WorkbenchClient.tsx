@@ -620,6 +620,9 @@ const text = {
 
 const sessionActivityKey = "lifewood-session-activity";
 const sessionIdleTimeoutMs = 30 * 60_000;
+/** Workspace read limits: headers must arrive quickly; the (possibly multi-MB) body gets its own, longer limit. */
+const PLATFORM_HEADERS_TIMEOUT_MS = 15_000;
+const PLATFORM_BODY_TIMEOUT_MS = 120_000;
 const sessionNotice = sessionExitNotice;
 
 const recordSessionActivity = () => {
@@ -22484,9 +22487,13 @@ function Workspace({
     }
     const controller = new AbortController();
     platformController.current = controller;
-    const timer = window.setTimeout(() => controller.abort(), 15000);
+    // 2026-12-08: the 15 s limit covers only the wait for response headers (a stalled server). A large workspace body on
+    // a slow link keeps downloading under its own, longer limit instead of being cut off and retried in a loop.
+    let timer = window.setTimeout(() => controller.abort(), PLATFORM_HEADERS_TIMEOUT_MS);
     const read = (async () => {
       const response = await fetch(canOpenFileCentre(account.access) ? "/api/platform?view=files" : "/api/platform", {cache:"no-store", signal:controller.signal});
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => controller.abort(), PLATFORM_BODY_TIMEOUT_MS);
       if (response.status === 401 && !controller.signal.aborted) logout(sessionExitReason(response.headers.get("x-lifewood-session-reason")));
       if (!response.ok) throw new Error("Platform refresh failed.");
       const body = await response.json() as Platform;

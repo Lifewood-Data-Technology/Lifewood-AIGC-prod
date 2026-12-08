@@ -364,6 +364,8 @@ export async function ingestHubSpotTicket(db:HubSpotDatabase,config:HubSpotConfi
       f.flags.push("verify_completion_receipt");
       if(state==="synced") state="pending_review";
     }
+    // UAT S2-B3: a bind-time "delivered before link" notice stays until a person closes the Ticket in HubSpot.
+    if(link?.project_id && existingFlags.includes("delivered_before_link") && stage!=="Completed" && !f.flags.includes("delivered_before_link")) f.flags.push("delivered_before_link");
     if(state==="pending_review") conflict={...priorConflict,base:priorConflict?.base??oldRaw??raw,local:requestSnapshot(request),remote:raw};
     if(ownershipChanged && link?.client_id) f.flags.push("ownership_changed");
     const client=link?.request_id || link?.project_id ? link.client_id:f.client;

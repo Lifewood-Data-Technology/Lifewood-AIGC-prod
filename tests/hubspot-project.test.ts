@@ -498,3 +498,40 @@ test("UAT S2: the workspace sync token covers HubSpot links of visible customers
   assert.match(body,/FROM hubspot_project_links UNION ALL SELECT 't' AS kind, client_id, revision FROM hubspot_object_links\) h JOIN clients c ON c\.id = h\.client_id WHERE \$\{clients\.sql\}`\)\.bind\(\.\.\.clients\.values\)/);
   assert.match(body,/firstRow\(hubspotResult\)/);
 });
+
+test("UAT S2-B3: a bind-time delivered_before_link notice survives later reads until the Ticket is Completed in HubSpot",async()=>{
+  const read=async(stageName:"In Progress"|"Completed",flags:string[])=>{
+    const link:Record<string,unknown>={id:"tl",connection_id:"conn",external_object_id:"9001",client_id:"client",request_id:null,project_id:"p1",language_project_id:"t-1",
+      binding_mode:"manual_bind",sync_state:"synced",intake_flags_json:JSON.stringify(flags),raw_snapshot_json:JSON.stringify({id:"9001",properties:{subject:"Old"}}),
+      conflict_snapshot_json:null,revision:3,head_sequence_no:null,hs_merged_object_ids:"[]",remote_modified_ms:0,last_outbound_hash:null,inbound_sync_hash:null};
+    const ticket:HubSpotTicket={id:"9001",portalId:"700",archived:false,primaryCompanyId:"22",projectIds:["5001"],properties:{hs_pipeline:"31",hs_pipeline_stage:hubspotStageIds[stageName],
+      hs_lastmodifieddate:modified,hs_merged_object_ids:"",subject:"Old",service_type:"video_generation",hubspot_owner_id:"91",aigc_language:"English",target_completion_date:"2026-12-20T00:00:00Z"}};
+    const tx={async execute(statement:string,args:unknown[]) {
+      if(statement===sql.C01) return [[{id:"conn",mode:"readonly_poll",portal_id:"700",pipeline_id:"31",lease_owner:"lease",lease_until_ms:now+60000}]];
+      if(statement===sql.K01) return [[{now_ms:now}]];
+      if(statement===sql.L01) return [args[2]==="9001" ? [{link_id:"tl",alias_kind:"primary"}] : []];
+      if(statement===sql.L02) return [[{...link}]];
+      if(statement===sql.B07) return [[{id:"p1",client_id:"client"}]];
+      if(statement===psql.P14) return [[{id:"pl",project_id:"p1",external_project_id:"5001",sync_state:"synced"}]];
+      if(statement===sql.B06) return [[{id:"client",owner_email:"sales"}]];
+      if(statement.startsWith("SELECT email FROM accounts")) return [[{email:"sales"}]];
+      if(statement.startsWith("SELECT")) return [[]];
+      if(statement===sql.L06) Object.assign(link,{sync_state:args[6],intake_flags_json:args[10],revision:Number(link.revision)+1});
+      return [{affectedRows:1}];
+    }} as unknown as PoolConnection;
+    await ingestHubSpotTicket({transaction:<T>(fn:(c:PoolConnection)=>Promise<T>)=>fn(tx)},config,"lease",ticket);
+    return JSON.parse(String(link.intake_flags_json)) as string[];
+  };
+  assert.ok((await read("In Progress",["delivered_before_link"])).includes("delivered_before_link"),"still open in HubSpot: the notice stays");
+  assert.ok(!(await read("In Progress",[])).includes("delivered_before_link"),"never added by a read");
+});
+
+test("2026-12-08: the workspace read limits only the wait for headers to 15 s; the large body gets its own longer limit",async()=>{
+  const {readFileSync}=await import("node:fs");
+  const source=readFileSync(new URL("../app/WorkbenchClient.tsx",import.meta.url),"utf8");
+  assert.match(source,/const PLATFORM_HEADERS_TIMEOUT_MS = 15_000;\nconst PLATFORM_BODY_TIMEOUT_MS = 120_000;/);
+  const body=source.slice(source.indexOf("const refreshPlatform = useCallback"),source.indexOf("}, [account.access, logout]);"));
+  assert.match(body,/let timer = window\.setTimeout\(\(\) => controller\.abort\(\), PLATFORM_HEADERS_TIMEOUT_MS\);\n {4}const read = \(async \(\) => \{\n {6}const response = await fetch\([^\n]+\);\n {6}window\.clearTimeout\(timer\);\n {6}timer = window\.setTimeout\(\(\) => controller\.abort\(\), PLATFORM_BODY_TIMEOUT_MS\);/);
+  assert.doesNotMatch(body,/controller\.abort\(\), 15000\)/);
+  assert.match(body,/finally \{\n {6}window\.clearTimeout\(timer\);/);
+});

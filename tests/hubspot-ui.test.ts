@@ -634,6 +634,19 @@ describe("touchpoint D · historical binding", () => {
     const radios = [...dialog()!.querySelectorAll<HTMLInputElement>("input[type=radio]")];
     assert.deepEqual(radios.map(radio => radio.disabled), [true, true]);
   });
+  it("UAT S2-B3/B4: warns at lookup that the task is delivered, and explains a moved ticket on its row", async () => {
+    // An open Ticket: a Completed one is linked as history only and needs no closing reminder.
+    routes["POST /api/integrations/hubspot/bind/lookup"] = () => ({ status: 200, body: { ...lookupBody, ticket: { ...lookupBody.ticket, stage: "In Progress" } } });
+    const delivered = [{ ...tasks[0], status: "已交付" }];
+    await render(React.createElement(P.HubSpotBindDialog, { summary: summary({ actions: ["bind"], links: [] }), project, languages: delivered, locale: "zh", onClose: noop, onDone: noop }));
+    await React.act(async () => (dialog()!.querySelectorAll("input[type=radio]")[1] as HTMLInputElement).click());
+    await setValue(dialog()!.querySelector("input[inputmode=numeric]")!, "970009901");
+    await click("查询核对", dialog()!);
+    assert.match(dialog()!.textContent!, /该语言任务已交付。绑定后，请在 HubSpot 把这张工单改为已完成。/);
+    await render(React.createElement(P.HubSpotProjectLinks, { summary: summary({ actions: ["sync", "bind"], links: [link({ projectId: "p1", languageProjectId: "lp-1", flags: ["ownership_changed"], subject: null, actions: [] })] }), project, languages: tasks, locale: "zh", refresh: noop, accountEmail: "pm@example.test" }));
+    assert.match(text(), /该工单在 HubSpot 已移到其他项目或公司，内容已隐藏/);
+    assert.equal(button("核对差异"), undefined, "no diff entry for a moved ticket");
+  });
 });
 
 describe("Gate 4 UI review fixes", () => {

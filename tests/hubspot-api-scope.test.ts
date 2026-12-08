@@ -87,6 +87,12 @@ test("platform summary advertises scoped reconciliation without exposing snapsho
   assert.deepEqual(view.links[0].actions,["diff","reconcile"]);
   assert.doesNotMatch(JSON.stringify(view),/private|raw_snapshot|sequence_no/);
   assert.deepEqual((await hubSpotPlatformSummary(service.db,actor,["client"],false)).links[0].actions,["diff"]);
+  // UAT S2-B4: after an ownership change the diff is always refused, so it is not offered; moved content stays hidden.
+  state.links[0].intake_flags_json='["ownership_changed"]';
+  const moved=(await hubSpotPlatformSummary(service.db,actor,["client"],false)).links[0];
+  assert.deepEqual(moved.actions,[]);
+  assert.equal(moved.stage,null);
+  state.links[0].intake_flags_json="[]";
   project.project_owner_email="other@example.test";
   assert.deepEqual((await summary()).links,[]);
 });

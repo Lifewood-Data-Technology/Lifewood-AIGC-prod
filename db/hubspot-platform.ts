@@ -74,7 +74,8 @@ export async function hubSpotPlatformSummary(db:HubSpotDatabase,actor:Actor,clie
         // Round-3 #1: a Ticket moved to another company shows no remote content to the old customer's people.
         const props=flags.includes("ownership_changed") ? {} : JSON.parse(row.raw_snapshot_json).properties ?? {};
         const actions:HubSpotAction[]=[];
-        if(row.sync_state==="pending_review" && row.conflict_snapshot_json) {
+        // UAT S2-B4: after an ownership change the diff is always refused (it would disclose moved content), so it is not offered.
+        if(row.sync_state==="pending_review" && row.conflict_snapshot_json && !flags.includes("ownership_changed")) {
           actions.push("diff");
           if(actor.role==="project" && canResolveTicketDiff(row.sync_state,JSON.parse(row.conflict_snapshot_json),flags)) actions.push("resolve");
         }
