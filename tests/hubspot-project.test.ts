@@ -20,7 +20,7 @@ function project(overrides:Record<string,string|null>={},rest:Partial<HubSpotPro
 }
 type Row=Record<string,unknown>;
 /** In-memory stand-in for the statements this slice executes. Unknown writes fail loudly. */
-function fakeDb(opts:{client?:Row|null;salesActive?:boolean;locked?:boolean;pm?:string|null;legacy?:string[]}={}) {
+function fakeDb(opts:{client?:Row|null;salesActive?:boolean;locked?:boolean;pm?:string|null;pms?:string[];legacy?:string[]}={}) {
   const legacy=opts.legacy??[];
   const links:Row[]=[],requests:Row[]=[],revisions:Row[]=[],writes:string[]=[],notifications:unknown[][]=[];
   let cursor="{}";
@@ -40,7 +40,7 @@ function fakeDb(opts:{client?:Row|null;salesActive?:boolean;locked?:boolean;pm?:
       if(statement===sql.B05) return [[]];
       if(statement===sql.B06) return [client && client.id===args[0] ? [client] : []];
       if(statement.startsWith("SELECT email FROM accounts")) return [opts.salesActive===false ? [] : [{email:args[0]}]];
-      if(statement.startsWith("SELECT account.email")) return [opts.pm===null ? [] : [{email:opts.pm??"pm"}]];
+      if(statement.startsWith("SELECT account.email")) return [opts.pm===null ? [] : (opts.pms??[opts.pm??"pm"]).map(email=>({email}))];
       if(statement.startsWith("SELECT 1 AS locked")) return [opts.locked ? [{locked:1}] : []];
       if(statement.startsWith("SELECT")) throw Error("Unexpected read: "+statement);
       writes.push(statement);
@@ -579,4 +579,16 @@ test("2026-12-09 W-3: only Tickets of the AIGC service pipeline count as a Proje
   const read=await createHubSpotTransport(config,"token",send).readProject!("5001",AbortSignal.timeout(1000));
   assert.deepEqual(read.ticketIds,["9001","9003"]);
   assert.deepEqual(bodies,[{inputs:[{id:"9001"},{id:"9002"},{id:"9003"}],properties:["hs_pipeline"]}]);
+});
+
+test("2026-12-09 go-live: a HubSpot Project request goes to the PM pool, so whoever accepts it owns it",async()=>{
+  // Business rule: no PM is pre-assigned (the most recently signed-in PM used to get it and the other PM never saw it).
+  const f=fakeDb({pms:["georges.admin","sunny"]});
+  assert.equal(await ingestHubSpotProject(f.db,config,"lease",project()),"applied");
+  assert.equal(f.requests[0].pm_email,null);
+  assert.deepEqual(f.notifications.map(n=>n[1]).sort(),["georges.admin","sunny"]);
+  // Without an eligible PM the request is still created, unassigned, with no notification.
+  const g=fakeDb({pm:null});
+  assert.equal(await ingestHubSpotProject(g.db,config,"lease",project()),"applied");
+  assert.equal(g.requests[0].pm_email,null);assert.equal(g.notifications.length,0);
 });

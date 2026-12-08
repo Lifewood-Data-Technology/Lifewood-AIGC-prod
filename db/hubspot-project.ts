@@ -17,7 +17,7 @@ export { hubspotProjectSql } from "./hubspot-project-sql.ts";
 const psql = hubspotProjectSql;
 
 const liveSales="SELECT email FROM accounts WHERE email=? AND access_group='client' AND status='active' AND must_change_password=0 AND NOT EXISTS (SELECT 1 FROM account_permissions d WHERE d.account_email=accounts.email AND d.permission_key='requests.create' AND d.allowed=0) FOR UPDATE";
-const reviewPm="SELECT account.email FROM accounts account WHERE account.access_group='project' AND account.status='active' AND account.must_change_password=0 AND NOT EXISTS (SELECT 1 FROM account_permissions denied WHERE denied.account_email=account.email AND denied.permission_key='projects.manage' AND denied.allowed=0) ORDER BY account.last_sign_in DESC,account.email LIMIT 1";
+const reviewPm="SELECT account.email FROM accounts account WHERE account.access_group='project' AND account.status='active' AND account.must_change_password=0 AND NOT EXISTS (SELECT 1 FROM account_permissions denied WHERE denied.account_email=account.email AND denied.permission_key='projects.manage' AND denied.allowed=0) ORDER BY account.email";
 const notifyPm="INSERT INTO notifications(id,recipient_email,type,title_zh,title_en,body_zh,body_en,target_type,target_id,is_read,created_at,actor_email,actor_name,actor_role,event_action) VALUES(?,?,'project_request','新项目需求待受理','New project request','请核对 HubSpot 项目。','Review the incoming HubSpot project.','request',?,0,?,'hubspot:project','HubSpot','integration','project_request.submitted')";
 const scopeLock="SELECT 1 AS locked FROM business_deletion_locks WHERE scope_id=? LIMIT 1 FOR UPDATE";
 
@@ -100,11 +100,13 @@ async function verifiedProjectIntake(c:PoolConnection,project:HubSpotProject,con
 }
 async function createProjectRequest(c:PoolConnection,f:Awaited<ReturnType<typeof verifiedProjectIntake>>,time:string) {
   const id=randomUUID(),values=[f.title,null,null,JSON.stringify(f.languages),"[]",f.requirements,f.due];
-  const [pm]=await hsRows(c,reviewPm);
-  one(await hsWrite(c,sql.B02,id,f.client,f.sales,...values,pm?.email??null,time,time));
+  // 2026-12-09 go-live rule: the request goes to the PM pool (pm_email NULL), so every PM sees it and whoever accepts it
+  // owns it (the claim keeps COALESCE(pm_email, actor)). Every eligible PM is notified.
+  const pms=await hsRows(c,reviewPm);
+  one(await hsWrite(c,sql.B02,id,f.client,f.sales,...values,null,time,time));
   one(await hsWrite(c,psql.B10,randomUUID(),id,1,...values,"hubspot_project",time));
   await hsAudit(c,"hubspot.project_request_submitted",id,JSON.stringify({revision:1}),time);
-  if(pm) one(await hsWrite(c,notifyPm,randomUUID(),pm.email,id,time));
+  for(const pm of pms) one(await hsWrite(c,notifyPm,randomUUID(),pm.email,id,time));
   return id;
 }
 async function reviseProjectRequest(c:PoolConnection,request:RowDataPacket,f:Awaited<ReturnType<typeof verifiedProjectIntake>>,changed:string[],time:string) {
