@@ -174,7 +174,7 @@
 
 **仿真**（生产暂不测 S5，待业务确认 Deseret 方案）
 - [ ] S5-P1 一本书一个 Project：关联 Primary 公司（1299）和配置的 Deal（1238），`aigc_project_id` 为本地项目 ID。
-- [ ] S5-P2 结果不确定时按 `aigc_project_id` 查回认领（`ALREADY_CREATED`），并核验公司、管线和 Deal 归属。
+- [ ] S5-P2 结果不确定时，下一轮对账按 `aigc_project_id` 查回认领（`APPLIED_RECONCILED`，`runtime/hubspot-project-jobs.ts`），并核验公司、管线和 Deal 归属。`ALREADY_CREATED` 只在发送前查重已找到同键 Project 时出现。
 - [ ] S5-B1 首次建链前客户被停用：不建。（第 4 轮）
 - [ ] S5-B2 没有配置 Deal 或公司：拒绝建，返回码明确。
 - [ ] S5-B3 建好的 Project 回到 S1 轮询时被识别为“我方创建”，不重复受理。
