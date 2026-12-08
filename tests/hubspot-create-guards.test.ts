@@ -8,7 +8,7 @@ import {hubspotProjectSql as psql} from "../db/hubspot-project-sql.ts";
 import type {HubSpotConfig,HubSpotTicket} from "../db/hubspot-integration.ts";
 import type {HubSpotProject} from "../db/hubspot-project.ts";
 import {dispatchHubSpotHead,reconcileLink,type HubSpotTransport} from "../runtime/hubspot-jobs.ts";
-import {readHubSpotConfig} from "../runtime/hubspot-transport.ts";
+import {isUniqueValueConflict,readHubSpotConfig} from "../runtime/hubspot-transport.ts";
 import {hubspotProjectPipelineId,hubspotProjectStageIds,hubspotStageIds} from "../lib/hubspot-contract.ts";
 
 type Row=Record<string,unknown>;
@@ -158,4 +158,21 @@ test("the pre-send lookup claims a Ticket only at the HubSpot Project and compan
   const g=harness({uncertain:{}});
   g.job.payload_json=JSON.stringify({requestId:"task:t-1",projectId:"p1",languageProjectId:"t-1"});
   assert.deepEqual(await reconcileLink({db:g.db,config,transport:transport(null,{async findByRequestId(){return [remoteTicket()]}})},"link",async()=>{}),{reconciled:0});
+});
+
+test("UAT S3-W5: HubSpot's 400 unique-value conflict is an unknown outcome claimed by the key, never a confirmed rejection",async()=>{
+  // The production wording (2026-12-08) for a duplicate aigc_origin_key.
+  const message="Cannot set PropertyValueCoordinates{portalId=700, objectTypeId=ObjectTypeId{legacyObjectType=TICKET}, propertyName=aigc_origin_key, value=task:t-1} on 888. 777 already has that value.";
+  assert.equal(isUniqueValueConflict(400,{category:"VALIDATION_ERROR",message}),true);
+  assert.equal(isUniqueValueConflict(400,{category:"VALIDATION_ERROR",message:"Property values were not valid"}),false);
+  assert.equal(isUniqueValueConflict(400,{category:"VALIDATION_ERROR",message:message.replace("aigc_origin_key","subject")}),false);
+  assert.equal(isUniqueValueConflict(403,{category:"MISSING_SCOPES",message}),false);
+  // A create that meets the conflict (the Ticket appeared after the pre-send lookup) is left uncertain, not blocked for review as rejected...
+  const h=harness(),t=transport(remoteTicket(),{async create(){throw Object.assign(Error("HubSpot unique value conflict"),{status:409})}});
+  await dispatchHubSpotHead({db:h.db,config,transport:t},"o");
+  assert.deepEqual([h.job.state,h.job.result_code,h.link.external_object_id],["uncertain","REMOTE_OUTCOME_UNKNOWN",null]);
+  // ...and the next reconciliation claims the one Ticket that holds the key at the sent target.
+  const done=await reconcileLink({db:h.db,config,transport:transport(remoteTicket(),{async findByRequestId(){return [remoteTicket()]}})},"link",async()=>{});
+  assert.deepEqual(done,{reconciled:1});
+  assert.equal(h.link.external_object_id,"777");
 });

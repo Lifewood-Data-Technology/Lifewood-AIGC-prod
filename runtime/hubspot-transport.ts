@@ -64,6 +64,12 @@ const decimal = (id: string) => {
   return id;
 };
 
+/** A write refused because a unique AIGC identity property already holds this value on another object (observed in production:
+ * "Cannot set PropertyValueCoordinates{… propertyName=aigc_origin_key, value=…} on X. Y already has that value."). */
+export function isUniqueValueConflict(status:number,error:{category?:string;message?:string}|null|undefined) {
+  return (status===400 || status===409) && error?.category==="VALIDATION_ERROR" && typeof error.message==="string" &&
+    /propertyName=(aigc_origin_key|aigc_project_id)\b/.test(error.message) && /already has that value/.test(error.message);
+}
 export function createHubSpotTransport(config:HubSpotConfig, token:string, send:typeof fetch=fetch):HubSpotTransport {
   if (!token.trim()) throw Error("Missing HubSpot server credential");
   let verified = false;
@@ -71,7 +77,10 @@ export function createHubSpotTransport(config:HubSpotConfig, token:string, send:
     const response=await send("https://api.hubapi.com"+path,{method,signal,redirect:"error",headers:{
       authorization:"Bearer "+token,"content-type":"application/json"},body:body===undefined?undefined:JSON.stringify(body)});
     if (!response.ok) {
-      const error=await response.json().catch(()=>null) as {status?:string;category?:string;errorType?:string;correlationId?:string}|null;
+      const error=await response.json().catch(()=>null) as {status?:string;category?:string;errorType?:string;correlationId?:string;message?:string}|null;
+      // UAT S3-W5: HubSpot answers a duplicate unique key with 400 VALIDATION_ERROR, not 409. That is not a rejection
+      // of the write: an object with this identity exists, so the outcome is resolved by looking it up by the key.
+      if(writing && isUniqueValueConflict(response.status,error)) throw Object.assign(Error("HubSpot unique value conflict"),{status:409});
       const categories:Record<number,string[]>={429:["RATE_LIMITS","RATE_LIMIT"],401:["INVALID_AUTHENTICATION","EXPIRED_AUTHENTICATION"],
         403:["MISSING_SCOPES","FORBIDDEN"],400:["VALIDATION_ERROR"],422:["VALIDATION_ERROR"]};
       const category = error?.category ?? (response.status === 429 ? error?.errorType : undefined);

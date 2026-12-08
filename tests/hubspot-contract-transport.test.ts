@@ -39,7 +39,7 @@ test("digest hashes a fixed presence-aware projection and preserves distinct emp
 });
 test("local HTTP Ticket transport checks tenant, caps search, handles optional company access and classifies write rejections",async()=>{
   const config=readHubSpotConfig({HUBSPOT_ENABLED:"1",HUBSPOT_PORTAL_ID:"12",HUBSPOT_PIPELINE_ID:"34"})!;
-  let status=200,primaryDenied=false,primaryMissing=false,body:Record<string,unknown>={},calls=0;
+  let status=200,primaryDenied=false,primaryMissing=false,body:Record<string,unknown>={},calls=0,errorBody:Record<string,unknown>|null=null;
   const server=createServer(async(req,res)=>{
     calls++;const url=new URL(req.url!,"http://localhost");res.setHeader("content-type","application/json");
     const chunks:Buffer[]=[];for await(const chunk of req)chunks.push(chunk);
@@ -52,7 +52,7 @@ test("local HTTP Ticket transport checks tenant, caps search, handles optional c
       // D-SYNC-1: a Ticket read also reads its HubSpot Project associations.
       res.end('{"results":[]}');
     } else if(req.method==="PATCH"){
-      res.statusCode=status;res.end(JSON.stringify({status:"error",errorType:"RATE_LIMIT",correlationId:"synthetic-attempt"}));
+      res.statusCode=status;res.end(JSON.stringify(errorBody ?? {status:"error",errorType:"RATE_LIMIT",correlationId:"synthetic-attempt"}));
     } else {
       assert.ok(url.searchParams.get("propertiesWithHistory")?.includes("hs_pipeline_stage"));
       res.end(JSON.stringify({id:"123",properties:{hs_pipeline:"34",subject:"Folio"},propertiesWithHistory:{}}));
@@ -77,6 +77,13 @@ test("local HTTP Ticket transport checks tenant, caps search, handles optional c
     primaryMissing=false;
     status=429;await assert.rejects(transport.complete("123",{hs_pipeline_stage:hubspotStageIds.Completed},signal),HubSpotRejectedWrite);
     status=503;await assert.rejects(transport.complete("123",{},signal),e=>!(e instanceof HubSpotRejectedWrite));
+    // UAT S3-W5: HubSpot's 400 for a duplicate unique AIGC key is an identity conflict (resolved by lookup), not a rejection.
+    status=400;errorBody={status:"error",category:"VALIDATION_ERROR",correlationId:"synthetic-dup",
+      message:"Cannot set PropertyValueCoordinates{portalId=12, objectTypeId=ObjectTypeId{legacyObjectType=TICKET}, propertyName=aigc_origin_key, value=task:t-1} on 2. 1 already has that value."};
+    await assert.rejects(transport.complete("123",{},signal),e=>!(e instanceof HubSpotRejectedWrite) && (e as {status?:number}).status===409);
+    errorBody={status:"error",category:"VALIDATION_ERROR",correlationId:"synthetic-invalid",message:"Property values were not valid"};
+    await assert.rejects(transport.complete("123",{},signal),HubSpotRejectedWrite);
+    errorBody=null;
     const before=calls;
     await assert.rejects(createHubSpotTransport({...config,portalId:"99"},"fixture-only",send).read("123",signal),/portal mismatch/);
     assert.equal(calls,before+1);

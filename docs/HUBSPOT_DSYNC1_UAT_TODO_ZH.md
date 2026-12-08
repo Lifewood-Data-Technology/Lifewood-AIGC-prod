@@ -99,7 +99,11 @@
 - [x] S2-B5 Ticket 被换到另一家公司：同上，交付视图和交期也一起隐藏。（2026-12-08 通过，`33a0ef8`：经用户授权，新建测试公司 378111807199（未映射），把已补绑的 Ticket 366831021803 的 Primary 公司换过去并去掉原公司关联。约 40 秒内链接转为 `pending_review` + `ownership_changed`，快照中公司为 378111807199；同步作业 0 条。sunny 的项目页只显示编号和本地任务名，不显示标题，标记为“阶段未知 · 待核对 · 归属已变更”。平台摘要在 `ownership_changed` 时不返回交期。sales 的交付视图未在线核对，需要 george 登录；离线测试已覆盖。）
   - **观察：** 页面刷新依赖 `/api/platform`（约 12 MB）。这次自动刷新曾连续 10 次在 15 秒处被中止，第 11 次才成功，见 Obsidian《2026-12-08 工作台加载失败（平台数据超时）排查记录》。另外，两次轮询之间，所有链接的 revision 在没有变化时保持不变，同步令牌不会造成周期性重载。
 - [ ] S2-B6 「确认复核」只清除可以确认的原因；旧链接确认后转为 `history_only`；冻结但从未发送的写入被清除（P41）。（2026-12-08 部分通过：配合 S2-B8，确认后状态回到 `synced`，只清除了 `remote_changed_after_acceptance`，`default_region_assumed` 保留，本地交期不变。旧链接转 `history_only` 和 P41 只有离线测试覆盖。）
-- [ ] S2-B7 权限：
+- [x] S2-B7 权限：（2026-12-08 通过，`04750eb`。由用户依次登录，检查各账号实际收到的 `/api/platform` 全部数据中是否出现测试记录的 ID 和名称，并结合界面核对：
+  `internal@lifewood.com`（其他 sales）：711 KB 数据中完全没有测试客户、项目、需求及 HubSpot 记录；HubSpot 链接 0 条，Project 链接 0 条；需求搜索“UAT”结果为 0；`view=files` 返回 403。
+  `georges.admin@lifewood.com`（不负责本项目的 PM）：按 AIGC 现有规则，PM 可以看到所有项目，所以能看到 AIGC 项目本身；但 HubSpot 部分为空（Ticket 链接、Project 链接都是 0），没有补绑权限，只有 `sync` 操作；任何 HubSpot ID、工单正文和 UAT 需求都没有出现。
+  `george@lifewood.com`（测试客户的 sales）：能看到自己的客户、项目、需求和 Project 链接；两张归属已变更的 Ticket 标题、阶段、交期都为 null，没有可用操作；它们的标题、新公司 ID、新 Project ID 在全部数据中都没有出现。交付页使用同一份摘要。
+  “删除锁定时这一行不可见”只有离线测试覆盖，生产未单独测。）
   - 其他客户的 sales 看不到这个需求或项目。
   - 不管这个项目的 PM 看不到。
   - 删除锁定时这一行不可见。
@@ -113,11 +117,18 @@
 - [ ] S3-F2 只开 CREATE、不开 UNIQUE_VERIFIED，或者两个都开但属性不存在：拒绝建单，返回 `CREATE_UNAVAILABLE` 或预检失败，没有任何 HTTP 写请求。证据：审计和出站日志。**需授权进入写模式后才能测**
 
 **生产（唯一属性建好、已设白名单、已授权进入写模式后）**
-- [ ] S3-W1 每个语言任务恰好建一个 Ticket，带 `aigc_origin_key=task:<lpId>`，关联 UAT Project（1241）和 Primary 公司；派发标记记录确切目标（P42）。
+
+> 2026-12-08 进入写模式的准备与切换（用户批准）：
+> - **只读核实：** token 属于私有应用 `65259733`（portal 246959968），具备 `crm.objects.tickets.write` 和 `crm.objects.projects.write`；本应用写入的属性历史中 `sourceId=65259733`，因此 `HUBSPOT_SOURCE_ID=65259733`；Sunny 在 HubSpot 的 owner 是 `167232244`（sunny.he@lifewood.com），按用户确认映射到 `sunny@lifewood.com`。
+> - **Workflow 检查（HubSpot 网页只读，因为 API 无权限）：** Ticket 类 14 条、Project 类 7 条，都不会给客户发邮件。与建单相关的只有 “Annual Forecast | Date Change Alert”：交期等字段一经设置，10 分钟后给 Li Eon Yeong 和 Project 负责人发**内部**邮件；条件中排除名称含 “UAT” 的 Ticket。AIGC 建的 Ticket 名称为“项目名 · 视频名 · 语种”，UAT 项目以 “UAT TEST” 开头，所以不会触发。**上线提示：** 正式项目建单后会触发这封内部邮件。“Ticket billing quantity invoice prep” 未发布（关闭）。
+> - **生产 env（已备份 `aigc.env.bak-uat-s3-20261208T062140Z`）：** `HUBSPOT_SOURCE_ID`、`HUBSPOT_OWNER_EMAILS`、`HUBSPOT_WRITE_PROJECT_ALLOWLIST=df429431…`（只含 UAT 项目）、`HUBSPOT_CREATE_ENABLED=1`、`HUBSPOT_UNIQUE_REQUEST_ID_VERIFIED=1`、`HUBSPOT_POLICY_APPROVERS`。两把 UAT 审批密钥由用户持有，**仅限 UAT**，上线前换成两位真实审批人。Project 完成写回、Deseret 建 Project、Note 保持关闭。
+> - **双审切换：** 以 admin@lifewood.local 执行，连接从 `readonly_poll` / 完成位 1 切到 `controlled_bidirectional` / 完成位 0（不自动关单），revision 2，审计 `hubspot.connection.changed`（审批人 uat-approver-1、uat-approver-2）。切换后完整轮询一轮：0 个 Ticket 作业，0 个 Project 作业，0 条错误日志。
+- [x] S3-W1 每个语言任务恰好建一个 Ticket，带 `aigc_origin_key=task:<lpId>`，关联 UAT Project（1241）和 Primary 公司；派发标记记录确切目标（P42）。（2026-12-08 通过：sunny 为 UAT 项目新增日语任务 24923d9b，几秒内建出 Ticket **366696295154**，作业 1 次完成，`APPLIED_VERIFIED`，payload.target={company 378030854845, Project 929903283961}，链接为 `aigc_origin` / `synced`。HubSpot 回读：`aigc_origin_key=task:24923d9b…`，AIGC 管线 Not Started，owner 167232244，名称“UAT TEST - AIGC 同步联调 · UAT TEST - AIGC 同步联调 · Japanese”，Japanese / 45s / video_generation / 2027-01-06，关联 Project 929903283961（1241）和 Primary 公司 378030854845；写入方 INTEGRATION 65259733。原有两个任务已有 Ticket，没有重复建单。）
 - [ ] S3-W2 回读时 Ticket 不在派发目标（同客户的其他公司或其他 Project）：不认领，转为结果不确定。
 - [ ] S3-W3 Ticket 已是 Completed 时认领：转入回执复核（`verify_completion_receipt`），S4 不采信。
 - [ ] S3-W4 白名单外项目的作业推后（`WRITE_SCOPE_EXCLUDED`），状态可恢复，不进入复核；需求级建单不插入占位链接。
-- [ ] S3-W5 在真实 HubSpot 上验证唯一约束：重复的 `aigc_origin_key` 被拒绝，冲突后按唯一键查回并认领。
+- [x] S3-W5 在真实 HubSpot 上验证唯一约束：重复的 `aigc_origin_key` 被拒绝，冲突后按唯一键查回并认领。（2026-12-08 通过：直接用同一个 `aigc_origin_key` 再建一张，HubSpot 返回 **400 VALIDATION_ERROR**，提示“… 366696295154 already has that value”，该键下仍只有 1 张 Ticket。）
+  - **发现缺陷（已在本地修复，未部署）：** HubSpot 对唯一值冲突返回 400，而不是规格设想的 409。原代码把 400 VALIDATION_ERROR 当作“已确认拒绝”：作业转为 `blocked` / `HTTP_400`，链接进入人工复核，不会自动按唯一键认领。只有在“发送前查重”之后到“建单”之间恰好有人建了同键 Ticket 时才会出现，结果安全（不会重复），但需要人工处理。修复：`runtime/hubspot-transport.ts` 新增 `isUniqueValueConflict`，写请求遇到 `aigc_origin_key` / `aigc_project_id` 的 “already has that value” 时按冲突处理（status 409），走“结果不确定 → 下一轮自动对账按唯一键认领”的既有路径。新增两项测试：传输层测试去掉修复时失败；作业层测试验证结果为不确定后，下一轮对账自动认领。
 
 **仿真（完整逻辑）**
 - [ ] S3-P1 每个语言任务恰好建一个 Ticket：
