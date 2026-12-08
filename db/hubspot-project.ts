@@ -1,3 +1,4 @@
+import type { NativeReader } from "./database";
 import { randomUUID } from "node:crypto";
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { hubspotSql as sql } from "./hubspot-sql.ts";
@@ -222,7 +223,7 @@ export async function ingestHubSpotProject(db:HubSpotDatabase,config:HubSpotConf
 }
 /** Spec §9.11 (S2): Tickets of the HubSpot Project that are neither linked to this AIGC project nor knowingly released by
  * the PM. While any remain, AIGC creates no Ticket for the project, so a manual Ticket is never duplicated. */
-export async function pendingProjectTickets(c:PoolConnection,projectLink:RowDataPacket,liveMembers?:string[]) {
+export async function pendingProjectTickets(c:NativeReader,projectLink:RowDataPacket,liveMembers?:string[]) {
   const members:unknown=liveMembers ?? JSON.parse(String(projectLink.raw_snapshot_json)).ticketIds;
   if(!Array.isArray(members) || !members.length || !projectLink.project_id) return [];
   const linked=new Set([...(await hsRows(c,psql.P32,projectLink.project_id)),...(await hsRows(c,psql.P49,projectLink.project_id))].map(row=>String(row.external_object_id)));

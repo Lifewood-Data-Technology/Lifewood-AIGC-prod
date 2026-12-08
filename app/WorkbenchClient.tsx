@@ -30,7 +30,7 @@ import {customerRegionOptions} from "../lib/customer-regions";
 import { downloadCustomerSheet } from "../lib/customer-spreadsheet";
 import { browserRandomUUID } from "../lib/browser-crypto";
 import { copyText } from "../lib/clipboard";
-import {folderTreeUploadPurpose,uploadTypeError,uploadAccept} from "../lib/upload-policy";
+import {folderTreeUploadPurpose,uploadTypeError,uploadAccept,type UploadPurpose} from "../lib/upload-policy";
 import {uploadDisplayMime,type UploadedFileReference} from "../lib/upload-file-reference";
 import { projectStatusLabel, projectStatusTone, publisherReviewStatus, publisherTaskDisplayStatus } from "../lib/project-status";
 import TaskReviewPanel, {quoteReviewComment} from "./TaskReviewPanel";
@@ -40,8 +40,15 @@ import {uploadWithFeedback,uploadOrigin,uploadActivityEvent,type UploadActivity}
 import DialogSections from "./DialogSections";
 import ConfirmationDialog from "./ConfirmationDialog";
 import TemporaryCredentialCopy from "./TemporaryCredentialCopy";
-import { confirmPlatformToken } from "../lib/platform-sync";
-import ProjectManagementWorkspace, { ProjectModal, ProjectFileActions } from "./ProjectManagementWorkspace";
+import FileDirectoryPage from "./FileDirectoryPage";
+import ScopedFileExplorer, { FileVersionHistory } from "./ScopedFileExplorer";
+import { AssetPager, AssetReadStatus, useAssetPage, useLibrarySearch, useAssetListLocation, useAssetPreview } from "./AssetLibraryReads";
+import { assetPageSize, assetPageUrl, type AssetRowsPage, type AssetMemberPage, type SharedAssetPage } from "../lib/asset-library-page";
+import { FileDataBoundary, FileReadNotice, PlatformFilesContext, useFileRead } from "./PlatformFileData";
+import { PlatformFilesCache, FileReadError, type FileDetails, type DirectoryPage, type FolderPage } from "../lib/platform-files-cache";
+import { coreSyncReader, WorkbenchPoll, WorkspaceScope } from "../lib/platform-sync";
+import { withoutDeletedProjects } from "../lib/confirmed-project-deletion";
+import ProjectManagementWorkspace, { ProjectModal, ProjectFileActions, type PMListLocation } from "./ProjectManagementWorkspace";
 import { VideoAspect } from "./VideoAspect";
 import EditorTaskWorkspace from "./EditorTaskWorkspace";
 import DeseretProductionPanel from "./DeseretProductionPanel";
@@ -94,6 +101,8 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useContext,
+  useSyncExternalStore,
   useMemo,
   useRef,
   useState,
@@ -166,6 +175,7 @@ type UploadPhase =
   | "unconfirmed"
   | "interrupted";
 type UploadRequest = {
+  scopedFolderPage?: string;
   file: File;
   languageProjectId?: string;
   folderId: string;
@@ -197,6 +207,9 @@ type UploadTask = {
 type LogoutReason = "manual" | "idle" | "password-changed" | SessionExitReason;
 const browserTimestamp = () => Date.now();
 type Platform = {
+  scopeToken?: string;
+  coreToken?: string;
+  filesToken?: string;
   hubspot?: HubSpotPlatformSummary;
   projectSourceDocuments?: Row[];
   projectFinalSubmissions?: Row[];
@@ -251,6 +264,7 @@ type Platform = {
   handovers: Row[];
   checkpointEnvironments: Row[];
   editorWorkspace: Row | null;
+  assetLibrary?: {total: number; revision: string};
   assetCollections: Row[];
   assetCollectionFiles: Row[];
   assetLineage: Row[];
@@ -7164,7 +7178,7 @@ function priorityLabel(priority: unknown, locale: Locale) {
   return key === "urgent" ? "Urgent" : key === "high" ? "High" : "Standard";
 }
 function ProductionTasksPage(props:{platform:Platform;locale:Locale;search:string;onOpen:(projectId:string,languageId:string)=>void;listSnapshot?:EditorTaskListSnapshot|null;onListSnapshot?:(snapshot:EditorTaskListSnapshot)=>void}) {
-  return <EditorTaskList {...props}/>;
+  return <FileDataBoundary locale={props.locale}><EditorTaskList {...props}/></FileDataBoundary>;
 }
 
 function LegacyProjectDetailPage({
@@ -11984,10 +11998,13 @@ function openBusinessFiles(projectId: string, languageId = "", folderCode = "") 
 function BusinessFilesDialog({ platform, locale, uploadFile, refresh }: { platform: Platform; locale: Locale; uploadFile: UploadHandler; refresh: () => void }) {
   const [target,setTarget]=useState<{projectId:string;languageId:string;folderCode:string}|null>(null);
   const [group,setGroup]=useState("all"),[query,setQuery]=useState(""),[page,setPage]=useState(0);
-  const [preview,setPreview]=useState<Row|null>(null),[upload,setUpload]=useState(false);
+  const [previewId,setPreviewId]=useState(""),[upload,setUpload]=useState(false);
   const dialog=useRef<HTMLDialogElement>(null);
   const zh=locale==="zh", access=platform.account.access;
-  useEffect(()=>{const listen=(event:Event)=>{if(!["client","production","quality"].includes(access))return;setTarget((event as CustomEvent).detail);setGroup((event as CustomEvent).detail.folderCode==="PROJECT_INFO"?"docs":"all");setQuery("");setPage(0);setPreview(null);setUpload(false);};window.addEventListener(businessFilesEvent,listen);return()=>window.removeEventListener(businessFilesEvent,listen);},[access]);
+  const fileResource = useContext(PlatformFilesContext)?.details;
+  const fileState = useFileRead(fileResource, Boolean(target) && access !== "production");
+  const waiting = access !== "production" && fileState.status !== "ready";
+  useEffect(()=>{const listen=(event:Event)=>{if(!["client","production","quality"].includes(access))return;setTarget((event as CustomEvent).detail);setGroup((event as CustomEvent).detail.folderCode==="PROJECT_INFO"?"docs":"all");setQuery("");setPage(0);setPreviewId("");setUpload(false);};window.addEventListener(businessFilesEvent,listen);return()=>window.removeEventListener(businessFilesEvent,listen);},[access]);
   useEffect(()=>{if(!target)return;const node=dialog.current,trigger=document.activeElement;node?.showModal();return()=>{node?.close();if(trigger instanceof HTMLElement&&trigger.isConnected)trigger.focus();};},[target]);
   if(!target)return null;
   const project=platform.projects.find(p=>p.id===target.projectId);
@@ -11996,19 +12013,20 @@ function BusinessFilesDialog({ platform, locale, uploadFile, refresh }: { platfo
   const validScope=!!project&&(!target.languageId||!!language);
   const docs=(platform.projectSourceDocuments||[]).filter(d=>d.project_id===target.projectId).map(d=>({...d,id:`document:${s(d.id)}`,source:"request_document",request_document_id:d.id,display_name:d.original_name,file_kind:"document",updated_at:d.created_at}));
   const files:Row[]=validScope?[...docs,...platform.fileRecords.filter(f=>f.project_id===target.projectId&&(!language||f.language_project_id===language.id)&&!f.deleted_at&&f.source!=="internal")]:[];
+  const preview = waiting ? undefined : files.find(file => s(file.id) === previewId);
   const filtered=files.filter(f=>(group==="all"||businessFileGroup(f)===group)&&s(f.display_name).toLowerCase().includes(query.toLowerCase()));
   const currentPage=Math.min(page,Math.max(0,Math.ceil(filtered.length/12)-1));
   const groups=[{id:"all",label:zh?"全部文件":"All files"},{id:"docs",label:zh?"项目资料":"Project documents"},{id:"client",label:zh?"客户素材":"Client assets"},{id:"finals",label:zh?"成片":"Final videos"},...(access==="quality"?[{id:"quality",label:zh?"质检文件":"Review files"}]:[])];
-  const close=()=>{if(upload)return;if(preview)setPreview(null);else setTarget(null);};
+  const close=()=>{if(upload)return;if(preview)setPreviewId("");else setTarget(null);};
   return <dialog ref={dialog} className={`modal-card production-workspace-modal${preview?" task-media-preview":""}`} aria-label={zh?"业务文件":"Task files"} onCancel={e=>{e.preventDefault();close();}}><DialogSections>
-    <header><div><h2 title={preview?s(preview.display_name):undefined}>{preview?s(preview.display_name):zh?"任务文件":"Task files"}</h2><p>{s(project?.client_name)} · {s(project?.name)}{language?` · ${s(language.video_name)} · ${s(language.language)}`:""}</p></div><div className="task-preview-actions">{preview&&validScope&&<a className="secondary-button" href={explorerFileUrl(preview,true)}>{zh?"下载":"Download"}</a>}<button type="button" disabled={upload} onClick={close}>{preview?zh?"返回":"Back":zh?"关闭":"Close"}</button></div></header>
-    {!validScope?<p role="alert">{zh?"此项目或任务不可访问。":"This project or task is unavailable."}</p>:preview?<><ExplorerFilePreview key={s(preview.id)} item={preview} locale={locale}/></>:<>
+    <header><div><h2 title={preview?s(preview.display_name):undefined}>{preview?s(preview.display_name):zh?"任务文件":"Task files"}</h2><p>{s(project?.client_name)} · {s(project?.name)}{language?` · ${s(language.video_name)} · ${s(language.language)}`:""}</p></div><div className="task-preview-actions">{preview&&validScope&&!waiting&&<a className="secondary-button" href={explorerFileUrl(preview,true)}>{zh?"下载":"Download"}</a>}<button type="button" disabled={upload} onClick={close}>{preview?zh?"返回":"Back":zh?"关闭":"Close"}</button></div></header>
+    {waiting ? <FileReadNotice locale={locale} failed={fileState.status === "error"} retry={() => { void fileResource?.read().catch(() => {}); }} /> : !validScope?<p role="alert">{zh?"此项目或任务不可访问。":"This project or task is unavailable."}</p>:preview?<><ExplorerFilePreview key={s(preview.id)} item={preview} locale={locale}/></>:<>
       <label data-dialog-toolbar>{zh?"视频 / 语言任务":"Video / language task"}<SelectControl locale={locale} value={target.languageId} onChange={e=>{setTarget({...target,languageId:e.target.value});setPage(0);}}><option value="">{zh?"所有可访问任务":"All accessible tasks"}</option>{tasks.map(l=><option key={s(l.id)} value={s(l.id)}>{s(l.video_name)} · {s(l.language)}</option>)}</SelectControl></label>
       {access==="production"?<><p>{zh?"请选择具体任务，查看制作文件和历史检查点。":"Choose a task to view production files and checkpoint history."}</p>{tasks.map(l=><button className="secondary-button" key={s(l.id)} onClick={()=>{setTarget(null);openProductionWorkspace(s(l.id));}}>{s(l.video_name)} · {s(l.language)}</button>)}</>:<>
       <div data-dialog-toolbar><nav className="production-tabs production-source-tabs" aria-label={zh?"文件分类":"File categories"}>{groups.map(g=><button key={g.id} aria-pressed={group===g.id} onClick={()=>{setGroup(g.id);setQuery("");setPage(0);}}>{g.label}</button>)}</nav>
       <div className="production-search-toolbar"><input aria-label={zh?"搜索文件":"Search files"} placeholder={zh?"搜索当前分类中的文件名":"Search filenames in this category"} value={query} onChange={e=>{setQuery(e.target.value);setPage(0);}}/></div></div>
       {access==="client"&&platform.permissions.canUpload&&<div className="production-file-actions"><button className="primary-button" disabled={!language} onClick={()=>setUpload(true)}>{zh?"上传客户素材":"Upload client assets"}</button>{!language&&<small>{zh?"上传前请选择具体视频和语言。":"Choose a video and language before uploading."}</small>}</div>}
-      <div className="production-file-grid">{filtered.slice(currentPage*12,currentPage*12+12).map(file=><article className="production-file-card" key={s(file.id)}><div className="production-file-cover"><ExplorerFileCover item={file} locale={locale}/></div><strong title={s(file.display_name)}>{s(file.display_name)}</strong><small>{formatSize(file.size_bytes)} · {fileUploaderName(file,platform,platform.account,locale)} · {formatDate(file.updated_at||file.created_at,locale)}</small><div className="production-file-actions">{filePreviewKind(s(file.mime_type))==="document"?<a href={explorerFileUrl(file)} target="_blank" rel="noopener noreferrer">{zh?"在线预览":"Preview"}</a>:filePreviewKind(s(file.mime_type))?<button onClick={()=>setPreview(file)}>{zh?"在线预览":"Preview"}</button>:null}<a href={explorerFileUrl(file,true)}>{zh?"下载":"Download"}</a></div></article>)}</div>
+      <div className="production-file-grid">{filtered.slice(currentPage*12,currentPage*12+12).map(file=><article className="production-file-card" key={s(file.id)}><div className="production-file-cover"><ExplorerFileCover item={file} locale={locale}/></div><strong title={s(file.display_name)}>{s(file.display_name)}</strong><small>{formatSize(file.size_bytes)} · {fileUploaderName(file,platform,platform.account,locale)} · {formatDate(file.updated_at||file.created_at,locale)}</small><div className="production-file-actions">{filePreviewKind(s(file.mime_type))==="document"?<a href={explorerFileUrl(file)} target="_blank" rel="noopener noreferrer">{zh?"在线预览":"Preview"}</a>:filePreviewKind(s(file.mime_type))?<button onClick={()=>setPreviewId(s(file.id))}>{zh?"在线预览":"Preview"}</button>:null}<a href={explorerFileUrl(file,true)}>{zh?"下载":"Download"}</a></div></article>)}</div>
       {!filtered.length&&<p className="production-empty">{zh?"此分类暂无文件。":"No files in this category."}</p>}<div className="production-pager" data-dialog-footer><button disabled={!currentPage} onClick={()=>setPage(currentPage-1)}>{zh?"上一页":"Previous"}</button><span>{zh?`共 ${filtered.length} 个文件`:`${filtered.length} files`} · {currentPage+1} / {Math.max(1,Math.ceil(filtered.length/12))}</span><button disabled={(currentPage+1)*12>=filtered.length} onClick={()=>setPage(currentPage+1)}>{zh?"下一页":"Next"}</button></div>
       </>}
     </>}
@@ -12182,6 +12200,18 @@ function VideoPosterThumbnail({ item }: { item: Row }) {
   return <StoredVideoPoster item={item} block={false} />;
 }
 
+function SuspendedFolderThumbnail({item}: {item: Row}) {
+  const cache = useContext(PlatformFilesContext);
+  const source = explorerFileUrl(item);
+  const revision = s(item.thumbnail_updated_at || item.thumbnail_object_key || item.current_version_id);
+  const key = item.file_kind === "video" ? `${source}&thumbnail=1&revision=${encodeURIComponent(revision)}` : source;
+  const local = cache?.thumbnails.get(key)?.url;
+  // A finished local copy remains visible while the player owns the network.
+  // eslint-disable-next-line @next/next/no-img-element
+  if (local?.startsWith("blob:")) return <img className="explorer-video-thumbnail" src={local} alt=""/>;
+  return <ExplorerFileIcon kind={s(item.file_kind)} name={s(item.display_name)} />;
+}
+
 function ExplorerVideoThumbnail({ item }: { item: Row }) {
   const [failed, setFailed] = useState(false);
   if (!item.object_key || failed)
@@ -12334,8 +12364,9 @@ function ExplorerFilePreview({ item, locale }: { item: Row; locale: Locale }) {
   );
 }
 
-function ExplorerFileActions({ item, locale }: { item: Row; locale: Locale }) {
+function ExplorerFileActions({ item, locale, onPreviewChange }: { item: Row; locale: Locale; onPreviewChange?: (open: boolean) => void }) {
   const [previewOpen, setPreviewOpen] = useState(false);
+  const preview = (open: boolean) => { setPreviewOpen(open); onPreviewChange?.(open); };
   const kind = filePreviewKind(s(item.mime_type));
   if (!(item.object_key && item.current_version_id) && !(item.source === "request_document" && item.request_document_id)) return null;
   const previewLabel = locale === "zh" ? "在线预览" : "Online preview";
@@ -12345,10 +12376,10 @@ function ExplorerFileActions({ item, locale }: { item: Row; locale: Locale }) {
         <a className="secondary-button" href={explorerFileUrl(item)} target="_blank" rel="noopener noreferrer"
           aria-label={`${previewLabel}${locale === "zh" ? "（新页面）" : " (new tab)"}`}>{previewLabel}</a>
       ) : kind ? (
-        <button className="secondary-button" type="button" aria-haspopup="dialog" onClick={() => setPreviewOpen(true)}>{previewLabel}</button>
+        <button className="secondary-button" type="button" aria-haspopup="dialog" onClick={() => preview(true)}>{previewLabel}</button>
       ) : <small className="muted">{locale === "zh" ? "此格式暂不支持在线预览，请下载查看。" : "This format does not support online preview. Please download it to view."}</small>}
       <a className="primary-button" href={explorerFileUrl(item, true)}>{locale === "zh" ? "下载" : "Download"}</a>
-      {previewOpen ? <AssetPreviewDialog item={item} locale={locale} onClose={() => setPreviewOpen(false)} /> : null}
+      {previewOpen ? <AssetPreviewDialog item={item} locale={locale} onClose={() => preview(false)} /> : null}
     </div>
   );
 }
@@ -15436,63 +15467,7 @@ function ManagedFilesPage({
               ) : null}
             </div>
             {selectedFile ? (
-              <aside className="file-detail-drawer">
-                <header>
-                  <strong>{t.fileDetails}</strong>
-                  <button onClick={() => setSelectedFileId("")}>×</button>
-                </header>
-                <ExplorerFileCover key={explorerFileUrl(selectedFile)} item={selectedFile} locale={locale} priority />
-                <h3>{s(selectedFile.display_name)}</h3>
-                {selectedFile.source === "request_document" ? <p className="muted">{locale === "zh" ? "原始需求文档 · 只读关联" : "Original brief · Read-only link"}</p> : null}
-                <dl>
-                  <div>
-                    <dt>{t.directory}</dt>
-                    <dd>{s(selectedFile.folder_name)}</dd>
-                  </div>
-                  <div>
-                    <dt>{t.version}</dt>
-                    <dd>{selectedFile.source === "request_document" ? (locale === "zh" ? "原件" : "Original") : `v${n(selectedFile.version_number)}`}</dd>
-                  </div>
-                  <div>
-                    <dt>{t.size}</dt>
-                    <dd>{formatSize(selectedFile.size_bytes)}</dd>
-                  </div>
-                  <div>
-                    <dt>{t.uploader}</dt>
-                    <dd>{fileUploaderName(selectedFile, platform, account, locale)}</dd>
-                  </div>
-                  <div>
-                    <dt>{t.updated}</dt>
-                    <dd>{formatDate(selectedFile.updated_at, locale)}</dd>
-                  </div>
-                </dl>
-                {platform.assetLineage.some(
-                  (link) =>
-                    link.source_asset_id === selectedFile.id ||
-                    link.output_file_id === selectedFile.id,
-                ) ? (
-                  <section className="asset-lineage">
-                    <strong>
-                      {locale === "zh" ? "素材关联" : "Asset lineage"}
-                    </strong>
-                    {platform.assetLineage
-                      .filter(
-                        (link) =>
-                          link.source_asset_id === selectedFile.id ||
-                          link.output_file_id === selectedFile.id,
-                      )
-                      .map((link) => (
-                        <span key={s(link.id)}>
-                          {link.source_asset_id === selectedFile.id
-                            ? s(link.output_name)
-                            : s(link.source_name)}
-                        </span>
-                      ))}
-                  </section>
-                ) : null}
-                <ExplorerFileActions key={`${s(selectedFile.id)}:${s(selectedFile.current_version_id)}`} item={selectedFile} locale={locale} />
-                {["production","project"].includes(account.access) && selectedFile.language_project_id && physicalPlatform.folders.some(folder=>folder.id===(selectedFile.physical_folder_id||selectedFile.folder_id)&&folder.folder_code==="03.render.video") ? <button className="secondary-button" onClick={()=>openProductionWorkspace(s(selectedFile.language_project_id),"history",undefined,undefined,s(selectedFile.current_version_id||selectedFile.id))}>{locale==="zh"?"成片及关联资料":"Final and linked materials"}</button> : null}
-              </aside>
+              <ExplorerDetailDrawer selectedFile={selectedFile} platform={physicalPlatform} account={account} locale={locale} close={() => setSelectedFileId("")} />
             ) : null}
           </div>
           <footer className="explorer-statusbar">
@@ -15507,7 +15482,79 @@ function ManagedFilesPage({
   );
 }
 
+function ExplorerDetailDrawer({selectedFile, platform, account, locale, close, scoped}: {
+  selectedFile: Row; platform: Platform; account: Account; locale: Locale; close: () => void; scoped?: boolean;
+}) {
+  const t = text[locale];
+  const [previewing, setPreviewing] = useState(false);
+  return (
+  <aside className="file-detail-drawer">
+    <header>
+      <strong>{t.fileDetails}</strong>
+      <button aria-label={locale === "zh" ? "关闭" : "Close"} onClick={close}>×</button>
+    </header>
+    {!previewing && (scoped && selectedFile.file_kind === "video" && selectedFile.thumbnail_object_key
+      ? <div className="windows-file-preview has-media file-detail-cover"><VideoPosterThumbnail item={selectedFile} /></div>
+      : <ExplorerFileCover key={explorerFileUrl(selectedFile)} item={selectedFile} locale={locale} priority />)}
+    <h3>{s(selectedFile.display_name)}</h3>
+    {selectedFile.source === "request_document" ? <p className="muted">{locale === "zh" ? "原始需求文档 · 只读关联" : "Original brief · Read-only link"}</p> : null}
+    <dl>
+      <div>
+        <dt>{t.directory}</dt>
+        <dd>{s(selectedFile.folder_name)}</dd>
+      </div>
+      <div>
+        <dt>{t.version}</dt>
+        <dd>{selectedFile.source === "request_document" ? (locale === "zh" ? "原件" : "Original") : `v${n(selectedFile.version_number)}`}</dd>
+      </div>
+      <div>
+        <dt>{t.size}</dt>
+        <dd>{formatSize(selectedFile.size_bytes)}</dd>
+      </div>
+      <div>
+        <dt>{t.uploader}</dt>
+        <dd>{fileUploaderName(selectedFile, platform, account, locale)}</dd>
+      </div>
+      <div>
+        <dt>{t.updated}</dt>
+        <dd>{formatDate(selectedFile.updated_at, locale)}</dd>
+      </div>
+    </dl>
+    {platform.assetLineage.some(
+      (link) =>
+        link.source_asset_id === selectedFile.id ||
+        link.output_file_id === selectedFile.id,
+    ) ? (
+      <section className="asset-lineage">
+        <strong>
+          {locale === "zh" ? "素材关联" : "Asset lineage"}
+        </strong>
+        {platform.assetLineage
+          .filter(
+            (link) =>
+              link.source_asset_id === selectedFile.id ||
+              link.output_file_id === selectedFile.id,
+          )
+          .map((link) => (
+            <span key={s(link.id)}>
+              {link.source_asset_id === selectedFile.id
+                ? s(link.output_name)
+                : s(link.source_name)}
+            </span>
+          ))}
+      </section>
+    ) : null}
+    <ExplorerFileActions key={`${s(selectedFile.id)}:${s(selectedFile.current_version_id)}`} item={selectedFile} locale={locale} onPreviewChange={setPreviewing}/>
+    {["production","project"].includes(account.access) && selectedFile.language_project_id && (selectedFile.folder_code === "03.render.video" || platform.folders.some(folder=>folder.id===(selectedFile.physical_folder_id||selectedFile.folder_id)&&folder.folder_code==="03.render.video")) ? <button className="secondary-button" onClick={()=>openProductionWorkspace(s(selectedFile.language_project_id),"history",undefined,undefined,s(selectedFile.current_version_id||selectedFile.id))}>{locale==="zh"?"成片及关联资料":"Final and linked materials"}</button> : null}
+    {scoped && selectedFile.source !== "request_document" && <FileVersionHistory id={s(selectedFile.file_id || selectedFile.id)} locale={locale} renderVersion={version =>
+      <ExplorerFileActions item={{ ...version, display_name: version.original_name, current_version_id: version.id }} locale={locale} />} />}
+  </aside>
+  );
+}
+
 function FilesPage(props: {
+  route?: Record<string, string>;
+  navigate?: (query: Record<string, string>) => void;
   platform: Platform;
   locale: Locale;
   account: Account;
@@ -15519,6 +15566,24 @@ function FilesPage(props: {
   recycle?: boolean;
 }) {
   if (props.recycle) return <LegacyFilesPage {...props} recycle />;
+  if (props.route && props.navigate) {
+    const {platform, account, locale, uploadFile} = props;
+    const folderLabel = (folder: Row) => {
+      if (folder.node_type === "project") return s(platform.projects.find(row => row.id === folder.project_id)?.name || folder.name);
+      if (folder.node_type === "video") return s(platform.videos.find(row => row.id === folder.video_id)?.name || folder.name);
+      if (folder.node_type === "language") return s(platform.languages.find(row => row.id === folder.language_project_id)?.language || folder.name);
+      const name = s(folder[locale === "zh" ? "name_zh" : "name_en"] || folder.name);
+      return n(folder.is_system) && folder.node_type === "directory" ? name.replace(/^\d{2}[_\s-]+/, "") : name;
+    };
+    return <><Heading locale={locale} title={text[locale].files} copy={locale === "zh" ? "浏览项目文件和素材库，查看文件详情、预览和版本。" : "Browse project files and the asset library to see file details, previews and versions."}/>
+      <ScopedFileExplorer route={props.route} go={props.navigate} locale={locale} search={props.search} clients={platform.clients} projects={platform.projects}
+        label={folderLabel} folderIcon={<ExplorerFolderIcon system />} fileIcon={(row, paused) => paused
+          ? <SuspendedFolderThumbnail item={row} /> : <ExplorerVideoThumbnail item={row}/>}
+        renderDrawer={(file, close) => <ExplorerDetailDrawer key={s(file.id)} selectedFile={file} platform={platform} account={account} locale={locale} close={close} scoped />}
+        formatSize={formatSize} formatDate={value => formatDate(value,locale)} refresh={props.actRefresh} toast={props.toast} canUpload={platform.permissions.canUpload}
+        upload={async (file, folder, url) => Boolean((await uploadFile({file, folderId: s(folder.id), languageProjectId: s(folder.language_project_id),
+          directory: folderLabel(folder), scopedFolderPage: url, allowPanelRetry: true})).ok)} /></>;
+  }
   return <ManagedFilesPage {...props} />;
 }
 
@@ -19054,27 +19119,26 @@ function AssetPreviewDialog({
   onClose: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const previewSource = explorerFileUrl(item);
   useEffect(() => {
     const node = dialog.current;
     const previousFocus = document.activeElement;
     node?.showModal();
-    // Capture the players while mounted, so closing also stops background audio.
     const players = node?.querySelectorAll<HTMLMediaElement>("video, audio");
-    // React Strict Mode replays effects on the same DOM; restore released sources.
-    players?.forEach((player) => {
-      if (player.getAttribute("src") !== previewSource) player.setAttribute("src", previewSource);
-    });
     return () => {
-      players?.forEach((player) => {
+      players?.forEach(player => {
         player.pause();
-        player.removeAttribute("src");
-        player.load();
+        // FileVideo/FileAudio own the authorized src. Strict Mode can replay this
+        // effect on a still-mounted player. Only release the resource after removal.
+        queueMicrotask(() => {
+          if (player.isConnected) return;
+          player.removeAttribute("src");
+          player.load();
+        });
       });
       node?.close();
       if (previousFocus instanceof HTMLElement && previousFocus.isConnected) previousFocus.focus();
     };
-  }, [previewSource]);
+  }, []);
   return (
     // eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- Only the native dialog backdrop handles a mouse click; Escape and close buttons provide keyboard equivalents.
     <dialog
@@ -19118,6 +19182,7 @@ function AssetPreviewDialog({
 
 function AssetsPage({
   platform,
+  location,
   locale,
   account,
   refresh,
@@ -19126,6 +19191,7 @@ function AssetsPage({
   onOpen,
 }: {
   platform: Platform;
+  location: ReturnType<typeof useAssetListLocation>;
   locale: Locale;
   account: Account;
   refresh: () => void;
@@ -19137,66 +19203,49 @@ function AssetsPage({
   const editor =
     account.access === "production" && platform.permissions.canUpload;
   const managesAllAssets = Boolean(platform.permissions["assets.manage"]);
-  const [tab, setTab] = useState<"collections" | "public">("collections");
-  const [ownerFilter, setOwnerFilter] = useState<"all" | "mine">("all");
+  const {tab,setTab,ownerFilter,setOwnerFilter,collectionSearch,setCollectionSearch,publicSearch,setPublicSearch,
+    publicCategory,setPublicCategory,cardsOffset,setCardsOffset,publicOffset,setPublicOffset} = location;
   const [createOpen, setCreateOpen] = useState(false);
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [tags, setTags] = useState("");
   const [finalFile, setFinalFile] = useState<File | null>(null);
   const [sourceFiles, setSourceFiles] = useState<File[]>([]);
-  const [collectionSearch, setCollectionSearch] = useState("");
-  const [publicSearch, setPublicSearch] = useState("");
-  const [publicCategory, setPublicCategory] = useState("all");
   const [publicFile, setPublicFile] = useState<File | null>(null);
-  const [previewAsset, setPreviewAsset] = useState<Row | null>(null);
   const [busy, setBusy] = useState("");
-  const publicFolders = platform.folders.filter((item) =>
-    [
-      "LIB.video",
-      "LIB.image",
-      "LIB.audio",
-      "LIB.template",
-      "LIB.ai",
-      "LIB.audio.music",
-      "LIB.audio.sfx",
-      "LIB.audio.voice",
-    ].includes(s(item.folder_code)),
-  );
-  const publicTopFolders = platform.folders.filter((item) =>
-    ["LIB.video", "LIB.image", "LIB.audio", "LIB.template", "LIB.ai"].includes(
-      s(item.folder_code),
-    ),
-  );
-  const [publicFolderId, setPublicFolderId] = useState(s(publicFolders[0]?.id));
-  const publicAssets = platform.fileRecords.filter(
-    (item) =>
-      item.source === "internal" &&
-      s(item.folder_code).startsWith("LIB.") &&
-      !s(item.folder_code).startsWith("LIB.collection."),
-  );
-  const collectionTerm = collectionSearch.trim().toLowerCase();
-  const visibleCollections = platform.assetCollections.filter(
-    (item) =>
-      (ownerFilter === "all" || s(item.created_by) === account.email) &&
-      (!collectionTerm ||
-        `${s(item.title)} ${s(item.description)} ${s(item.tags_json)} ${s(item.collection_code)} ${s(item.creator_name)}`
-          .toLowerCase()
-          .includes(collectionTerm)),
-  );
-  const categoryFolder = publicTopFolders.find(
-    (item) => s(item.folder_code) === publicCategory,
-  );
-  const publicTerm = publicSearch.trim().toLowerCase();
-  const visiblePublicAssets = publicAssets.filter(
-    (item) =>
-      (!categoryFolder ||
-        s(item.folder_path).startsWith(s(categoryFolder.path_cache))) &&
-      (!publicTerm ||
-        `${s(item.display_name)} ${s(item.original_name)} ${s(item.folder_name)}`
-          .toLowerCase()
-          .includes(publicTerm)),
-  );
+  const scope = platform.assetLibrary;
+  const rev = scope?.revision ?? "";
+  const cache = useContext(PlatformFilesContext);
+  const collectionTerm = useLibrarySearch(collectionSearch);
+  const publicTerm = useLibrarySearch(publicSearch);
+  const queryCards = Boolean(scope && (cardsOffset || collectionTerm || ownerFilter !== "all"));
+  const cards = useAssetPage<AssetRowsPage & {previews?: Row[]}>(assetPageUrl("cards",rev,{offset:cardsOffset,q:collectionTerm,mine:ownerFilter==="mine"?"1":""}), tab==="collections" && queryCards);
+  const publicUrl = assetPageUrl("public",rev,{offset:publicOffset,q:publicTerm,category:publicCategory==="all"?"":publicCategory});
+  const shared = useAssetPage<SharedAssetPage>(publicUrl, tab==="public" && Boolean(scope));
+  const publicFolders = shared.data?.uploadFolders ?? platform.folders.filter(item =>
+    ["LIB.video","LIB.image","LIB.audio","LIB.template","LIB.ai","LIB.audio.music","LIB.audio.sfx","LIB.audio.voice"].includes(s(item.folder_code)));
+  const publicTopFolders = publicFolders.filter(item => ["LIB.video","LIB.image","LIB.audio","LIB.template","LIB.ai"].includes(s(item.folder_code)));
+  const [chosenFolder,setPublicFolderId] = useState("");
+  const publicFolderId = publicFolders.some(item=>s(item.id)===chosenFolder) ? chosenFolder : s(publicFolders[0]?.id);
+  const visibleCollections = queryCards ? cards.data?.items ?? [] : platform.assetCollections.filter(item =>
+    (ownerFilter==="all" || s(item.created_by)===account.email) && (!collectionTerm ||
+       [item.title,item.description,item.tags_json,item.collection_code,item.creator_name].some(v=>s(v).toLowerCase().includes(collectionTerm))));
+  const cardsNext = queryCards ? cards.data?.nextOffset : scope && scope.total > assetPageSize ? assetPageSize : null;
+  const publicAssets = scope ? shared.data?.items ?? [] : platform.fileRecords.filter(item => item.source==="internal" && s(item.folder_code).startsWith("LIB.") && !s(item.folder_code).startsWith("LIB.collection."));
+  const categoryFolder = publicTopFolders.find(item => s(item.folder_code)===publicCategory);
+  const visiblePublicAssets = scope ? publicAssets : publicAssets.filter(item =>
+    (!categoryFolder || s(item.folder_path).startsWith(s(categoryFolder.path_cache))) &&
+    (!publicTerm || [item.display_name,item.original_name,item.folder_name].some(v=>s(v).toLowerCase().includes(publicTerm))));
+  const primeCollection = (row: Row) => {
+    if (!scope || !cache) return;
+    const id=s(row.id);
+    const previews = (queryCards ? cards.data?.previews ?? [] : platform.assetCollectionFiles)
+      .filter(member => member.collection_id === id && member.relation_type === "source");
+    const card = cache.resource<{item:Row;previews?:Row[]}>(assetPageUrl("card",rev,{id}));
+    if (previews.length > (card.snapshot().data?.previews?.length ?? 0)) card.invalidate(true,false);
+    card.seed({item:row,previews});
+  };
+  const {previewAsset,setPreviewAsset}=useAssetPreview(visiblePublicAssets,!scope || Boolean(shared.data));
   const resetCreate = () => {
     setTitle("");
     setDescription("");
@@ -19246,6 +19295,7 @@ function AssetsPage({
           folderId: body.sourceFolderId,
           file,
           collectionId: body.collectionId,
+          scopedFolderPage: scope ? assetPageUrl("members", rev, {id:body.collectionId}) : undefined,
           relationType: "source",
         });
         if (!uploaded.ok) throw new Error(uploaded.error || t.error);
@@ -19255,6 +19305,7 @@ function AssetsPage({
         folderId: body.finalFolderId,
         file: finalFile,
         collectionId: body.collectionId,
+          scopedFolderPage: scope ? assetPageUrl("members", rev, {id:body.collectionId}) : undefined,
         relationType: "final",
       });
       if (!uploadedFinal.ok) throw new Error(uploadedFinal.error || t.error);
@@ -19280,6 +19331,7 @@ function AssetsPage({
     const result = await uploadFile({
       scope: "library",
       folderId: publicFolderId,
+      scopedFolderPage: scope ? publicUrl : undefined,
       file: publicFile,
       relationType: "public",
     });
@@ -19385,14 +19437,14 @@ function AssetsPage({
           onClick={() => setTab("collections")}
         >
           {locale === "zh" ? "成片库" : "Finished library"}
-          <span>{platform.assetCollections.length}</span>
+          <span>{(scope?.total ?? platform.assetCollections.length)}</span>
         </button>
         <button
           className={tab === "public" ? "active" : ""}
           onClick={() => setTab("public")}
         >
           {locale === "zh" ? "公共素材" : "Shared assets"}
-          <span>{publicAssets.length}</span>
+          {(!scope || shared.data) && <span>{shared.data?.total ?? publicAssets.length}</span>}
         </button>
         <small>
           {locale === "zh"
@@ -19414,13 +19466,13 @@ function AssetsPage({
             <div className="asset-owner-filter" role="group">
               <button
                 className={ownerFilter === "all" ? "active" : ""}
-                onClick={() => setOwnerFilter("all")}
+                onClick={() => { setCardsOffset(0); setOwnerFilter("all"); }}
               >
                 {locale === "zh" ? "全部" : "All"}
               </button>
               <button
                 className={ownerFilter === "mine" ? "active" : ""}
-                onClick={() => setOwnerFilter("mine")}
+                onClick={() => { setCardsOffset(0); setOwnerFilter("mine"); }}
               >
                 {locale === "zh" ? "我创建的" : "Created by me"}
               </button>
@@ -19429,7 +19481,7 @@ function AssetsPage({
               <span><SearchIcon /></span>
               <input
                 value={collectionSearch}
-                onChange={(event) => setCollectionSearch(event.target.value)}
+                onChange={(event) => { setCardsOffset(0); setCollectionSearch(event.target.value); }}
                 placeholder={
                   locale === "zh"
                     ? "搜索名称或标签"
@@ -19438,6 +19490,7 @@ function AssetsPage({
               />
             </label>
           </header>
+          <AssetReadStatus read={cards} locale={locale}/>
           <div className="finished-library-grid">
             {visibleCollections.map((item) => {
               const preview = item.final_version_id
@@ -19456,7 +19509,7 @@ function AssetsPage({
                 <article className="finished-work-card" key={s(item.id)}>
                   <button
                     className="finished-work-open"
-                    onClick={() => onOpen(s(item.id))}
+                    onClick={() => {primeCollection(item); onOpen(s(item.id));}}
                   >
                     <div className="finished-work-cover">
                       {preview ? (
@@ -19506,7 +19559,7 @@ function AssetsPage({
                 </article>
               );
             })}
-            {!visibleCollections.length ? (
+            {(!cards.resource || cards.data) && !visibleCollections.length ? (
               <div className="asset-empty-state">
                 <ExplorerFolderIcon />
                 <strong>
@@ -19528,6 +19581,7 @@ function AssetsPage({
               </div>
             ) : null}
           </div>
+          <AssetPager locale={locale} offset={cardsOffset} next={cardsNext} change={setCardsOffset}/>
         </section>
       ) : (
         <div className="public-assets-page redesigned">
@@ -19587,7 +19641,7 @@ function AssetsPage({
                 <span><SearchIcon /></span>
                 <input
                   value={publicSearch}
-                  onChange={(event) => setPublicSearch(event.target.value)}
+                  onChange={(event) => { setPublicOffset(0); setPublicSearch(event.target.value); }}
                   placeholder={
                     locale === "zh" ? "搜索公共素材" : "Search shared assets"
                   }
@@ -19597,21 +19651,21 @@ function AssetsPage({
             <div className="asset-category-pills">
               <button
                 className={publicCategory === "all" ? "active" : ""}
-                onClick={() => setPublicCategory("all")}
+                onClick={() => { setPublicOffset(0); setPublicCategory("all"); }}
               >
                 {locale === "zh" ? "全部" : "All"}
-                <span>{publicAssets.length}</span>
+                {(!scope || shared.data) && <span>{shared.data?.total ?? publicAssets.length}</span>}
               </button>
               {publicTopFolders.map((folder) => {
                 const code = s(folder.folder_code);
-                const count = publicAssets.filter((item) =>
+                const count = shared.data?.counts[code] ?? publicAssets.filter((item) =>
                   s(item.folder_path).startsWith(s(folder.path_cache)),
                 ).length;
                 return (
                   <button
                     className={publicCategory === code ? "active" : ""}
                     key={code}
-                    onClick={() => setPublicCategory(code)}
+                    onClick={() => { setPublicOffset(0); setPublicCategory(code); }}
                   >
                     {s(
                       folder[locale === "zh" ? "name_zh" : "name_en"] ||
@@ -19622,6 +19676,7 @@ function AssetsPage({
                 );
               })}
             </div>
+            <AssetReadStatus read={shared} locale={locale}/>
             <div className="asset-public-grid redesigned">
               {visiblePublicAssets.map((item) => {
                 const canDelete =
@@ -19661,8 +19716,9 @@ function AssetsPage({
                   </article>
                 );
               })}
-              {!visiblePublicAssets.length ? <Empty locale={locale} /> : null}
+              {(!shared.resource || shared.data) && !visiblePublicAssets.length ? <Empty locale={locale} /> : null}
             </div>
+            <AssetPager locale={locale} offset={publicOffset} next={shared.data?.nextOffset} change={setPublicOffset}/>
           </section>
         </div>
       )}
@@ -19842,9 +19898,26 @@ function AssetDetailPage({
   onBack: () => void;
 }) {
   const t = text[locale];
-  const collection = platform.assetCollections.find(
-    (item) => s(item.id) === collectionId,
-  );
+  const scope = platform.assetLibrary;
+  const [sourceOffset,setSourceOffset] = useState(0);
+  const [historyOffset,setHistoryOffset] = useState(0);
+  const [showHistory,setShowHistory] = useState(false);
+  const cache = useContext(PlatformFilesContext);
+  const card = scope ? cache?.resource<{item:Row;previews?:Row[]}>(assetPageUrl("card",scope.revision,{id:collectionId})) : undefined;
+  const cardState = useFileRead(card,false);
+  const seenCard = cardState.status === "ready" ? cardState.data : undefined;
+  const listed = platform.assetCollections.find(item=>s(item.id)===collectionId) ?? seenCard?.item;
+  const members = platform.assetCollectionFiles.filter(item=>s(item.collection_id)===collectionId);
+  const coreSources = members.filter(item=>item.relation_type==="source");
+  const firstSources = coreSources.length ? coreSources : seenCard?.previews ?? [];
+  const complete = Boolean(listed && listed.source_count != null && Number(listed.source_count)===firstSources.length && !sourceOffset);
+  const memberUrl = assetPageUrl("members",scope?.revision ?? "",{id:collectionId,offset:sourceOffset});
+  const memberPage = useAssetPage<AssetMemberPage>(memberUrl,Boolean(scope && !complete));
+  const historyPage = useAssetPage<AssetRowsPage>(assetPageUrl("history",scope?.revision ?? "",{id:collectionId,offset:historyOffset}),Boolean(scope && showHistory));
+  const unavailable = memberPage.state.httpStatus === 403 || memberPage.state.httpStatus === 404;
+  const collection = unavailable ? undefined : memberPage.data?.collection ?? listed;
+  const sources = unavailable ? [] : memberPage.data?.items ?? (sourceOffset ? [] : firstSources);
+  const {previewAsset,setPreviewAsset}=useAssetPreview(sources,unavailable || !scope || complete || Boolean(memberPage.data));
   const editor =
     account.access === "production" && platform.permissions.canUpload;
   const canMaintain =
@@ -19855,8 +19928,8 @@ function AssetDetailPage({
   if (metadataId && (!canMaintain || metadataId !== collectionId)) setMetadataId("");
   const [sourceFiles, setSourceFiles] = useState<File[]>([]);
   const [finalFile, setFinalFile] = useState<File | null>(null);
-  const [previewAsset, setPreviewAsset] = useState<Row | null>(null);
   const [busy, setBusy] = useState("");
+  if (!collection && !unavailable && memberPage.resource && memberPage.state.status !== "ready") return <AssetReadStatus read={memberPage} locale={locale}/>;
   if (!collection)
     return (
       <>
@@ -19874,10 +19947,6 @@ function AssetDetailPage({
         </Panel>
       </>
     );
-  const members = platform.assetCollectionFiles.filter(
-    (item) => item.collection_id === collection.id,
-  );
-  const sources = members.filter((item) => item.relation_type === "source");
   const finalMember = members.find((item) => item.relation_type === "final");
   const finalItem =
     finalMember ??
@@ -19892,7 +19961,7 @@ function AssetDetailPage({
           size_bytes: collection.final_size_bytes,
         }
       : null);
-  const finalVersions = finalMember
+  const finalVersions = scope ? historyPage.data?.items ?? [] : finalMember
     ? platform.fileVersions.filter(
         (item) => item.file_id === finalMember.file_id,
       )
@@ -19907,6 +19976,7 @@ function AssetDetailPage({
           folderId: s(collection.source_folder_id),
           file,
           collectionId: s(collection.id),
+          scopedFolderPage: scope ? memberUrl : undefined,
           relationType: "source",
         });
         if (!uploaded.ok) throw new Error(uploaded.error || t.error);
@@ -19917,6 +19987,7 @@ function AssetDetailPage({
           folderId: s(collection.final_folder_id),
           file: finalFile,
           collectionId: s(collection.id),
+          scopedFolderPage: scope ? memberUrl : undefined,
           relationType: "final",
           logicalFileId: s(collection.final_file_id) || undefined,
         });
@@ -20029,11 +20100,11 @@ function AssetDetailPage({
         </div>
         <div className="asset-detail-stats">
           <div>
-            <strong>{sources.length}</strong>
+            <strong>{scope ? n(collection.source_count) : sources.length}</strong>
             <small>{locale === "zh" ? "使用素材" : "Source files"}</small>
           </div>
           <div>
-            <strong>{finalVersions.length || (finalItem ? 1 : 0)}</strong>
+            <strong>{scope ? n(collection.version_count) : finalVersions.length || (finalItem ? 1 : 0)}</strong>
             <small>{locale === "zh" ? "成片版本" : "Final versions"}</small>
           </div>
           <Status value={finalItem ? "available" : "pending"} locale={locale} />
@@ -20097,7 +20168,11 @@ function AssetDetailPage({
               <dd>{formatDateTime(collection.updated_at, locale)}</dd>
             </div>
           </dl>
-          {finalVersions.length ? (
+          {scope && finalItem && <button type="button" className="secondary-button" aria-expanded={showHistory} onClick={()=>setShowHistory(!showHistory)}>
+            {locale==="zh"?"版本记录":"Version history"}
+          </button>}
+          {showHistory && <AssetReadStatus read={historyPage} locale={locale}/>}
+          {(!scope || showHistory) && finalVersions.length ? (
             <div className="asset-version-list">
               <strong>
                 {locale === "zh" ? "版本记录" : "Version history"}
@@ -20115,6 +20190,7 @@ function AssetDetailPage({
               ))}
             </div>
           ) : null}
+          {showHistory && <AssetPager locale={locale} offset={historyOffset} next={historyPage.data?.nextOffset} change={setHistoryOffset}/>}
         </aside>
       </div>
       <section className="asset-detail-sources">
@@ -20128,9 +20204,10 @@ function AssetDetailPage({
             </small>
           </div>
           <span>
-            {sources.length} {locale === "zh" ? "个文件" : "files"}
+            {scope ? n(collection.source_count) : sources.length} {locale === "zh" ? "个文件" : "files"}
           </span>
         </header>
+        <AssetReadStatus read={memberPage} locale={locale}/>
         <div className="asset-source-gallery">
           {sources.map((item) => (
             <article key={s(item.id)}>
@@ -20164,7 +20241,7 @@ function AssetDetailPage({
               </footer>
             </article>
           ))}
-          {!sources.length ? (
+          {(!scope || complete || memberPage.data) && !sources.length ? (
             <div className="asset-empty-inline">
               {locale === "zh"
                 ? "尚未关联使用素材。"
@@ -20172,6 +20249,7 @@ function AssetDetailPage({
             </div>
           ) : null}
         </div>
+        <AssetPager locale={locale} offset={sourceOffset} next={memberPage.data?.nextOffset} change={setSourceOffset}/>
       </section>
       {canMaintain ? (
         <section className="asset-detail-maintain">
@@ -22167,6 +22245,41 @@ function Workspace({
           }
         : text[locale];
   const [sourcePlatform, setPlatform] = useState<Platform | null>(null);
+  const filesCache = useMemo(() => {
+    async function read<T>(url: string, signal: AbortSignal): Promise<T> {
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      signal.addEventListener("abort", abort, { once: true });
+      let timer = window.setTimeout(abort, PLATFORM_HEADERS_TIMEOUT_MS);
+      try {
+        signal.throwIfAborted();
+        const response = await fetch(url, { cache: "no-store", signal: controller.signal });
+        window.clearTimeout(timer);
+        timer = window.setTimeout(abort, PLATFORM_BODY_TIMEOUT_MS);
+        if (response.status === 401) logout(sessionExitReason(response.headers.get("x-lifewood-session-reason")));
+        if (!response.ok) throw new FileReadError(response.status);
+        const body = await response.json();
+        controller.signal.throwIfAborted();
+        return body;
+      } finally {
+        window.clearTimeout(timer);
+        signal.removeEventListener("abort", abort);
+      }
+    }
+    return new PlatformFilesCache(async signal => {
+      const data = await read<FileDetails>("/api/platform/files", signal);
+      if (!Array.isArray(data.folders) || !Array.isArray(data.fileRecords) || !Array.isArray(data.fileVersions)) throw Error("Invalid file data.");
+      return data;
+    }, async (offset, signal) => {
+      const page = await read<DirectoryPage>(`/api/platform/files?view=directory&offset=${offset}`, signal);
+      if (!Array.isArray(page?.folders)) throw Error("Invalid directory page.");
+      return page;
+    }, read);
+  }, [logout]);
+  const fileSnapshot = useSyncExternalStore(filesCache.details.subscribe, filesCache.details.snapshot, filesCache.details.snapshot);
+  const scopeRef = useRef(new WorkspaceScope());
+  const pollingRef = useRef<WorkbenchPoll | null>(null);
+
   const mergeNameTranslations = useCallback((rows: Row[]) => {
     setPlatform(current => current ? { ...current, nameTranslations: [
       ...(current.nameTranslations || []).filter(old => !rows.some(row => row.entity_kind === old.entity_kind && row.entity_id === old.entity_id)),
@@ -22174,10 +22287,16 @@ function Workspace({
     ] } : current);
   }, []);
   const [workspaceError, setWorkspaceError] = useState(false);
+  const [deletedProjectIds, setDeletedProjectIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [pmListLocation, setPMListLocation] = useState<PMListLocation | null>(null);
+  const assetListLocation = useAssetListLocation();
   const platform = useMemo(
-    () =>
-      sourcePlatform ? localizePlatformData(sourcePlatform, locale) : null,
-    [sourcePlatform, locale],
+    () => {
+      if (!sourcePlatform) return null;
+      const snapshot = fileSnapshot.data ? {...sourcePlatform, ...fileSnapshot.data} : sourcePlatform;
+      return localizePlatformData(withoutDeletedProjects(snapshot, deletedProjectIds), locale);
+    },
+    [sourcePlatform, fileSnapshot.data, locale, deletedProjectIds],
   );
   const [active, setActive] = useState("dashboard");
   const [adminTabs,setAdminTabs]=useState<string[]>(["dashboard"]);
@@ -22242,7 +22361,7 @@ function Workspace({
   );
   const [passwordSaving, setPasswordSaving] = useState(false);
   const syncTokenRef = useRef("");
-  const syncBusyRef = useRef(false);
+  const syncNow = useRef<(() => void) | null>(null);
   const uploadTasksRef = useRef(uploadTasks);
   const uploadRetryRequests = useRef(new Map<string, UploadRequest>());
   const uploadCancellations = useRef(new Set<string>());
@@ -22327,10 +22446,25 @@ function Workspace({
       window.localStorage.setItem(uploadTaskStorageKey, JSON.stringify(uploadTasks.slice(-8)));
     } catch { /* Keep live upload progress usable when local storage is full. */ }
   }, [uploadTasks, uploadTaskStorageKey]);
-  const uploadFile: UploadHandler = (request) =>
-    new Promise((resolve) => {
-      const uploadFolder=platform?.folders.find(folder=>folder.id===request.folderId);
-      const purpose=request.scope==="library"&&request.relationType==="final"?"media":folderTreeUploadPurpose(uploadFolder,platform?.folders||[]);
+  const uploadFile: UploadHandler = async (request) => {
+    const details = request.scopedFolderPage ? null : await filesCache.details.read().catch(() => null);
+    const folderPage = request.scopedFolderPage ? await filesCache.resource<FolderPage>(request.scopedFolderPage).read().catch(() => null) : null;
+    let folders = folderPage?.uploadFolders ?? details?.folders;
+    let uploadFolder = folders?.find(folder => folder.id === request.folderId);
+    // Collection creation and folder.ensure can return a new target before the next poll.
+    if (details && !uploadFolder) {
+      filesCache.details.invalidate();
+      folders = (await filesCache.details.read().catch(() => null))?.folders;
+      uploadFolder = folders?.find(folder => folder.id === request.folderId);
+    }
+    if (!uploadFolder || !folders) {
+      const error = locale === "zh" ? "无法核对上传目录，请重新加载文件资料后重试。" : "The upload folder could not be verified. Reload file data and retry.";
+      toast(error, "error");
+      return { ok: false, disposition: "failed", error };
+    }
+    const purpose = request.scope === "library" && request.relationType === "final" ? "media" :
+      (folderPage && uploadFolder.upload_purpose as UploadPurpose) || folderTreeUploadPurpose(uploadFolder, folders);
+    return new Promise((resolve) => {
       const typeError=uploadTypeError(request.file,purpose,locale);
       if(typeError){toast(typeError);resolve({ok:false,disposition:"failed",error:typeError});return;}
       const id = browserRandomUUID();
@@ -22449,7 +22583,16 @@ function Workspace({
         resolve({ ok: false, disposition: "failed", error: text[locale].error });
       });
     });
+  };
   const refresh = () => setRefreshKey((value) => value + 1);
+  const onProjectDeleted = (ids?: readonly string[]) => {
+    if (ids?.length) setDeletedProjectIds(current => new Set([...current, ...ids]));
+    refresh();
+  };
+  const refreshFiles = () => {
+    filesCache.invalidate();
+    syncNow.current?.();
+  };
   const retryUpload = (id: string) => {
     const request = uploadRetryRequests.current.get(id);
     if (!request) return;
@@ -22485,91 +22628,152 @@ function Workspace({
       if (generation !== platformGeneration.current) throw new Error("Workspace closed.");
       if (platformRead.current) return platformRead.current;
     }
+    const scopeBeforeRead = scopeRef.current.revision;
     const controller = new AbortController();
     platformController.current = controller;
     // 2026-12-08: the 15 s limit covers only the wait for response headers (a stalled server). A large workspace body on
     // a slow link keeps downloading under its own, longer limit instead of being cut off and retried in a loop.
     let timer = window.setTimeout(() => controller.abort(), PLATFORM_HEADERS_TIMEOUT_MS);
     const read = (async () => {
-      const response = await fetch(canOpenFileCentre(account.access) ? "/api/platform?view=files" : "/api/platform", {cache:"no-store", signal:controller.signal});
+      const response = await fetch("/api/platform?view=core", {cache:"no-store", signal:controller.signal});
       window.clearTimeout(timer);
       timer = window.setTimeout(() => controller.abort(), PLATFORM_BODY_TIMEOUT_MS);
-      if (response.status === 401 && !controller.signal.aborted) logout(sessionExitReason(response.headers.get("x-lifewood-session-reason")));
+      if (!controller.signal.aborted && (response.status === 401 || response.status === 403)) {
+        filesCache.close();
+        setPlatform(null);
+        logout(response.status === 403 ? "policy-changed" : sessionExitReason(response.headers.get("x-lifewood-session-reason")));
+      }
       if (!response.ok) throw new Error("Platform refresh failed.");
       const body = await response.json() as Platform;
+      window.clearTimeout(timer);
+      // Keep this decoded candidate across temporary probe failures. Only the
+      // lightweight permission check is retried while the candidate waits.
+      if (pollingRef.current?.scopeCheck) await pollingRef.current.waitForScope(controller.signal);
       controller.signal.throwIfAborted();
+      if (body.account.email !== account.email || body.account.access !== account.access) {
+        filesCache.close();
+        setPlatform(null);
+        logout("policy-changed");
+        throw new Error("Workspace access changed.");
+      }
+      if (!body.scopeToken || !body.coreToken) throw Error("Missing workspace versions.");
+      scopeRef.current.accept(body.scopeToken, scopeBeforeRead);
+      filesCache.observe(body.scopeToken);
+      if (body.filesToken) filesCache.prime(body.scopeToken, body.filesToken);
+      syncTokenRef.current = body.coreToken;
       setPlatform(body);
       setWorkspaceError(false);
       return body;
     })();
     platformRead.current = read;
+    pollingRef.current?.coreStarted();
     try { return await read; }
     catch (error) { if (platformController.current === controller) setWorkspaceError(true); throw error; }
     finally {
       window.clearTimeout(timer);
-      if (platformController.current === controller) { platformRead.current = null; platformController.current = null; }
+      if (platformController.current === controller) {
+        platformRead.current = null;
+        platformController.current = null;
+        pollingRef.current?.coreSettled();
+      }
     }
-  }, [account.access, logout]);
-  useEffect(() => () => {
-    platformGeneration.current++;
-    platformController.current?.abort();
-    platformController.current = null;
-    platformRead.current = null;
-  }, [account.email, refreshPlatform]);
-  useEffect(() => { void refreshPlatform().catch(() => {}); }, [account.email, refreshKey, refreshPlatform]);
+  }, [account.access, account.email, filesCache, logout]);
+  useEffect(() => {
+    filesCache.open();
+    const forgetCovers = onCoverSessionReset(() => filesCache.thumbnails.clear());
+    const generation = platformGeneration.current;
+    return () => {
+      forgetCovers();
+      filesCache.close();
+      platformGeneration.current = generation + 1;
+      platformController.current?.abort();
+      platformController.current = null;
+      platformRead.current = null;
+    };
+  }, [filesCache, refreshPlatform]);
+  useEffect(() => {
+    if (refreshKey) void refreshPlatform().catch(() => {});
+  }, [refreshKey, refreshPlatform]);
   useEffect(() => {
     let current = true;
     syncTokenRef.current = "";
-    const controller = new AbortController();
-    const checkForUpdates = async () => {
-      if (
-        !current ||
-        document.visibilityState === "hidden" ||
-        syncBusyRef.current
-      )
-        return;
-      syncBusyRef.current = true;
-      try {
-        const response = await fetch("/api/sync", { cache: "no-store", signal: controller.signal });
-        if (!current) return;
-        if (response.status === 401) {
-          logout(sessionExitReason(response.headers.get("x-lifewood-session-reason")));
+    const updateCore = coreSyncReader(syncTokenRef, () => refreshPlatform(false), () => current);
+    let timer: number;
+    const schedule = (delay: number) => {
+      window.clearTimeout(timer);
+      if (current) timer = window.setTimeout(() => poll.check(), delay);
+    };
+    const poll = new WorkbenchPoll(() => Boolean(platformRead.current), () => document.visibilityState !== "hidden",
+      async (scopeOnly, signal) => {
+        const scopeAtStart = scopeRef.current.revision;
+        const includeFiles = !scopeOnly && filesCache.needsFilesToken;
+        const url = scopeOnly ? "/api/sync?view=scope" : includeFiles ? "/api/sync" : "/api/sync?view=core";
+        const response = await fetch(url, { cache: "no-store", signal: AbortSignal.any([signal, AbortSignal.timeout(PLATFORM_HEADERS_TIMEOUT_MS)]) });
+        if (!current || signal.aborted) return;
+        const revoke = (reason: SessionExitReason) => {
+          current = false;
+          poll.close();
+          platformController.current?.abort();
+          filesCache.close();
+          setPlatform(null);
+          logout(reason);
+        };
+        if (response.status === 401 || response.status === 403) {
+          revoke(response.status === 403 ? "policy-changed" : sessionExitReason(response.headers.get("x-lifewood-session-reason")));
           return;
         }
-        if (!response.ok) return;
-        const body = (await response.json()) as { token?: string };
-        if (!current) return;
-        if (!body.token) return;
-        await confirmPlatformToken(body.token,syncTokenRef,refreshPlatform,()=>current);
-      } catch {
-        /* The next lightweight sync check will retry without replacing current data. */
-      } finally {
-        syncBusyRef.current = false;
-      }
-    };
-    const onFocus = () => {
-      void checkForUpdates();
-    };
+        if (!response.ok) throw Error("Sync unavailable.");
+        const body = (await response.json()) as { coreToken?: string; filesToken?: string; scopeToken: string; email?: string; access?: string };
+        if (!current || signal.aborted) return;
+        if (scopeOnly && (body.email !== account.email || body.access !== account.access)) {
+          revoke("policy-changed");
+          return;
+        }
+        if (!body.scopeToken || (!scopeOnly && !body.coreToken) || (includeFiles && !body.filesToken)) throw Error("Invalid sync state.");
+        const accepted = scopeRef.current.observePoll(body.scopeToken, scopeAtStart, changed => {
+          filesCache.observe(body.scopeToken, body.filesToken);
+          if (changed) {
+            platformController.current?.abort();
+            setPlatform(null);
+            syncTokenRef.current = "";
+          }
+        });
+        if (!accepted) {
+          if (scopeOnly) throw Error("Workspace changed during the scope check.");
+          poll.check();
+          return;
+        }
+        // An explicit refresh can start while an ordinary poll is in flight.
+        // Let that read publish its actual version and then check again.
+        if (scopeOnly) return;
+        if (platformRead.current) poll.check();
+        else if (body.coreToken) void updateCore(body.coreToken).catch(() => {});
+      }, schedule, () => setWorkspaceError(true));
+    pollingRef.current = poll;
+    syncNow.current = poll.check;
+    const onFocus = poll.check;
     const onVisibility = () => {
-      if (document.visibilityState === "visible") void checkForUpdates();
+      if (document.visibilityState === "visible") poll.check();
     };
-    void checkForUpdates();
-    const timer = window.setInterval(() => {
-      void checkForUpdates();
-    }, 1500);
+    // The core snapshot already includes its observed versions. A long first
+    // download still gets an independent session/permission check.
+    schedule(5000);
+    void refreshPlatform(false).catch(() => {});
     window.addEventListener("focus", onFocus);
-    const previewReady=(event:Event)=>{if((event as CustomEvent).detail?.status==='ready')setRefreshKey(value=>value+1);};
+    const previewReady=(event:Event)=>{if((event as CustomEvent).detail?.status==='ready')poll.check();};
     window.addEventListener('lifewood:automatic-preview',previewReady);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       current = false;
-      controller.abort();
-      window.clearInterval(timer);
+      poll.close();
+      pollingRef.current = null;
+      syncNow.current = null;
+      window.clearTimeout(timer);
       window.removeEventListener("focus", onFocus);
       window.removeEventListener('lifewood:automatic-preview',previewReady);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [account.email, logout, refreshPlatform]);
+  }, [account.access, account.email, filesCache, logout, refreshPlatform]);
   // Only Sales has a requests menu; the PM intake queue lives inside project management (TECH_SPEC §7.1).
   const requestsNavAvailable = hubspotRequestsNavEnabled(account.access, platform?.hubspot);
   useEffect(() => {
@@ -22776,6 +22980,7 @@ function Workspace({
     if (projectId) params.set("project", projectId);
     if (languageId) params.set("language", languageId);
     if (folderCode) params.set("folder", folderCode);
+    setProjectOverviewQuery(params.toString());
     window.history.pushState(
       { page: "files", projectId, languageId, folderCode },
       "",
@@ -22867,7 +23072,11 @@ function Workspace({
         {workspaceError ? <section className="workspace-load-error">
           <h1>{locale === "zh" ? "暂时无法加载工作台" : "Unable to load the workspace"}</h1>
           <p>{locale === "zh" ? "数据请求失败或超时。请检查网络后重试，已保存的业务资料不会因此被删除。" : "The data request failed or timed out. Check your connection and retry. Saved records have not been deleted."}</p>
-          <button className="primary-button" onClick={() => { setWorkspaceError(false); refresh(); }}>{locale === "zh" ? "重新加载" : "Retry"}</button>
+          <button className="primary-button" onClick={() => {
+            setWorkspaceError(false);
+            if (platformRead.current && pollingRef.current?.scopeCheck) pollingRef.current.check();
+            else refresh();
+          }}>{locale === "zh" ? "重新加载" : "Retry"}</button>
           <button className="secondary-button" onClick={() => logout()}>{locale === "zh" ? "返回登录" : "Back to sign in"}</button>
         </section> : <span>{locale === "zh" ? "登录已成功，正在加载工作台…" : "Signed in. Loading your workspace…"}</span>}
       </div>
@@ -22940,6 +23149,11 @@ function Workspace({
     // Projects opened from the intake queue return to it (TECH_SPEC §7.1, D-IA-2).
     navigate("projects", new URLSearchParams(projectOverviewQuery).get("returnSection") === "intake" ? { section: "intake" } : {});
   };
+  const fileQuery = new URLSearchParams(projectOverviewQuery);
+  const directoryRoot = active === "files" && canOpenFileCentre(account.access) && !search.trim()
+    && !["project", "language", "folder", "library", "browse", "node", "client", "q"].some(key => fileQuery.has(key));
+  const requiresFileDetails = active === "standards"
+    || (active === "project-detail" && !["project", "production"].includes(account.access));
   const render = () => {
     switch (active) {
       case "dashboard":
@@ -22986,7 +23200,7 @@ function Workspace({
           />
         );
       case "projects":
-if (account.access === "project") return <ProjectManagementWorkspace platform={platform} locale={locale} search={search} initialClientId={projectClientFilter} onOpen={openProject} onBack={()=>navigate("projects")} onProjectDeleted={refresh} refreshPlatform={refreshPlatform} mutate={projectActResult} toast={toast} renderFile={file=><ProjectFileActions file={file} locale={locale}/>}
+if (account.access === "project") return <ProjectManagementWorkspace platform={platform} locale={locale} search={search} initialClientId={projectClientFilter} onOpen={openProject} onBack={()=>navigate("projects")} listLocation={pmListLocation} onListLocation={setPMListLocation} onProjectDeleted={onProjectDeleted} refreshPlatform={refreshPlatform} mutate={projectActResult} toast={toast} renderFile={file=><ProjectFileActions file={file} locale={locale}/>}
           projectExtras={hubspotActive(platform.hubspot) ? project => <HubSpotProjectLinks summary={platform.hubspot} project={project} languages={platform.languages} locale={locale} refresh={refresh} accountEmail={platform.account.email} localize={message => localizedError(message, locale)} /> : undefined}
           listSection={new URLSearchParams(projectOverviewQuery).get("section") === "intake" ? "intake" : "projects"}
           onListSection={section => navigate("projects", section === "intake" ? { section: "intake" } : {})}
@@ -23023,7 +23237,7 @@ if (account.access === "project") return <ProjectManagementWorkspace platform={p
           />
         );
       case "project-detail":
-        if (account.access === "project") return <ProjectManagementWorkspace platform={platform} locale={locale} selectedProjectId={selectedProjectId} selectedLanguageId={selectedLanguageId} onOpen={openProject} onBack={returnFromProject} onProjectDeleted={refresh} refreshPlatform={refreshPlatform} mutate={projectActResult} toast={toast} renderFile={file=><ProjectFileActions file={file} locale={locale}/>}
+        if (account.access === "project") return <ProjectManagementWorkspace platform={platform} locale={locale} selectedProjectId={selectedProjectId} selectedLanguageId={selectedLanguageId} onOpen={openProject} onBack={returnFromProject} listLocation={pmListLocation} onListLocation={setPMListLocation} onProjectDeleted={onProjectDeleted} refreshPlatform={refreshPlatform} mutate={projectActResult} toast={toast} renderFile={file=><ProjectFileActions file={file} locale={locale}/>}
           onOpenDirectBrief={requestId => navigate("projects", { section: "intake", request: requestId })}
           projectExtras={hubspotActive(platform.hubspot) ? project => <HubSpotProjectLinks summary={platform.hubspot} project={project} languages={platform.languages} locale={locale} refresh={refresh} accountEmail={platform.account.email} localize={message => localizedError(message, locale)} /> : undefined}/>;
         if(account.access === "production") {
@@ -23063,12 +23277,18 @@ if (account.access === "project") return <ProjectManagementWorkspace platform={p
       case "uploads":
         return <MyUploadsPage locale={locale} refresh={refresh}/>;
       case "files":
+        if (directoryRoot) {
+          const index = Number(fileQuery.get("offset"));
+          return <FileDirectoryPage locale={locale} projects={platform.projects} offset={Number.isSafeInteger(index) && index > 0 ? index : 0} navigate={query => navigate("files", query)} />;
+        }
         return canOpenFileCentre(account.access) ? (
           <FilesPage
+            route={Object.fromEntries(fileQuery)}
+            navigate={query => navigate("files", query)}
             platform={platform}
             locale={locale}
             account={account}
-            actRefresh={refresh}
+            actRefresh={refreshFiles}
             toast={toast}
             search={search}
             clearSearch={() => setSearch("")}
@@ -23113,9 +23333,10 @@ if (account.access === "project") return <ProjectManagementWorkspace platform={p
         return (
           <AssetsPage
             platform={platform}
+            location={assetListLocation}
             locale={locale}
             account={account}
-            refresh={refresh}
+            refresh={refreshFiles}
             toast={toast}
             uploadFile={uploadFile}
             onOpen={openAsset}
@@ -23123,12 +23344,12 @@ if (account.access === "project") return <ProjectManagementWorkspace platform={p
         );
       case "asset-detail":
         return (
-          <AssetDetailPage
+          <AssetDetailPage key={selectedAssetId}
             platform={platform}
             collectionId={selectedAssetId}
             locale={locale}
             account={account}
-            refresh={refresh}
+            refresh={refreshFiles}
             toast={toast}
             uploadFile={uploadFile}
             onBack={() => navigate("assets")}
@@ -23244,7 +23465,7 @@ if (account.access === "project") return <ProjectManagementWorkspace platform={p
   };
   const displayName = account.access === "system" ? "Admin" : account.name;
   return (
-    <BusinessTextProvider source={sourcePlatform || platform} locale={locale}><div className="app-shell" data-locale={locale} data-access={account.access} data-theme={dark ? "dark" : "light"}>
+    <PlatformFilesContext.Provider value={filesCache}><BusinessTextProvider source={sourcePlatform || platform} locale={locale}><div className="app-shell" data-locale={locale} data-access={account.access} data-theme={dark ? "dark" : "light"}>
       <aside id="workspace-sidebar" ref={sidebarRef} className={`sidebar ${drawerOpen ? "open" : ""}`} inert={narrow && !drawerOpen} role={drawerOpen ? "dialog" : undefined} aria-modal={drawerOpen || undefined} aria-label={locale === "zh" ? "主导航" : "Main navigation"}>
         <div className="brand">
           <span className="brand-logo" role="img" aria-label="Lifewood" />
@@ -23324,6 +23545,10 @@ if (account.access === "project") return <ProjectManagementWorkspace platform={p
         <button className="scrim" tabIndex={-1} aria-label={locale === "zh" ? "关闭菜单遮罩" : "Close menu overlay"} onClick={() => setMobile(false)} />
       ) : null}
       <div className="workspace" inert={drawerOpen}>
+        {workspaceError && deletedProjectIds.size > 0 && <div role="status" className="notice">
+          {locale === "zh" ? "项目删除已确认。暂时无法更新工作台的其他数据。" : "Project deletion confirmed. Other workspace data could not be refreshed."}
+          <button type="button" onClick={refresh}>{locale === "zh" ? "重新加载" : "Retry"}</button>
+        </div>}
         <header className="topbar">
           <button
             ref={triggerRef}
@@ -23388,9 +23613,9 @@ if (account.access === "project") return <ProjectManagementWorkspace platform={p
           </div>
         </header>
         {account.access === "system" && <AdminPageTabs ids={activeAdminTabs([...adminTabs,active])} active={active} labels={Object.fromEntries(nav.map(id=>[id,s(t[id as keyof typeof t])]))} locale={locale} navigate={navigate} close={id=>{if(id===active&&!navigate("dashboard"))return;setAdminTabs(current=>current.filter(tab=>tab!==id));}}/>}
-        <main className="main-content">{render()}</main>
+        <main className="main-content"><FileDataBoundary needed={requiresFileDetails} locale={locale}>{render()}</FileDataBoundary></main>
         <ProductionWorkspace locale={locale} email={account.email} handovers={platform.handovers} languages={platform.languages} refresh={refresh} />
-        <BusinessFilesDialog platform={platform} locale={locale} uploadFile={uploadFile} refresh={refresh} />
+        <BusinessFilesDialog platform={platform} locale={locale} uploadFile={uploadFile} refresh={refreshFiles} />
       </div>
       {uploadTasks.length ? (
         <UploadFeedback tasks={uploadTasks} owners={uploadOwners} locale={locale} describe={item => uploadPhaseText(item, locale)} retry={retryUpload} cancel={id=>void cancelUpload(id)} dismiss={ids => { setUploadOwners(current=>new Map([...current].filter(([id])=>!ids.includes(id)))); setUploadTasks(current=>current.filter(task=>!ids.includes(task.id))); for(const id of ids) { uploadRetryRequests.current.delete(id);  } }} />
@@ -23486,7 +23711,7 @@ if (account.access === "project") return <ProjectManagementWorkspace platform={p
         <span>{toastMessage}</span>
         <button type="button" aria-label={locale === "zh" ? "关闭提示" : "Dismiss notification"} onClick={()=>setToastMessage("")}>×</button>
       </div> : null}
-    </div></BusinessTextProvider>
+    </div></BusinessTextProvider></PlatformFilesContext.Provider>
   );
 }
 
@@ -23706,7 +23931,7 @@ function WorkbenchSession() {
     </div>}
     {account && tab.owned ? account.mustChangePassword
       ? <MandatoryPasswordChange locale={locale} onExit={changed => logout(changed ? "password-changed" : "manual")} />
-      : <DraftOwner.Provider value={account.email}><Workspace key={`${account.email}:${accountEpoch}`} account={account} locale={locale} setLocale={setLocale} logout={logoutForAccount} /></DraftOwner.Provider>
+      : <DraftOwner.Provider value={account.email}><Workspace key={`${account.email}:${account.access}:${accountEpoch}`} account={account} locale={locale} setLocale={setLocale} logout={logoutForAccount} /></DraftOwner.Provider>
       : <Login locale={locale} setLocale={setLocale} onLogin={login} notice={loginNotice} progress={loginProgress} />}
   </>;
 }

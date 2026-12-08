@@ -2,9 +2,11 @@ import snapshot from "../../db/mysql/schema-contract.json" with {type:'json'};
 import {currentSchemaVersion, migrationNames} from './migrations.mjs';
 import {verifyHubSpotDefinitions, verifyHubSpotRelationships} from './verify-hubspot-schema.mjs';
 import {verifyReviewDefinitions} from './verify-review-schema.mjs';
+import {explorerIndexes, verifyExplorerIndexes} from './explorer-indexes.mjs';
 export function schemaForVersion(version=currentSchemaVersion) {
  if (!migrationNames.some(name => name.slice(0, 4) === version)) throw Error('Unknown schema version');
  const schema=structuredClone(snapshot);
+ if (version < '0017') for (const [table,name] of explorerIndexes) delete schema.tables[table].indexes[name];
  if (version < '0016' && schema.tables.hubspot_project_links) {
   const links=schema.tables.hubspot_object_links, projects=schema.tables.hubspot_project_links;
   delete links.checkConstraints.ck_hs_origin_target; delete links.checkConstraints.ck_hs_origin_owner;
@@ -87,6 +89,7 @@ export async function verifySchema(c, version=currentSchemaVersion){
   for(const index of expectedIndexes)if(!indexes.some(i=>i.INDEX_NAME===index.name&&Boolean(i.NON_UNIQUE)===!index.isUnique))throw Error('Missing index: '+index.name);
   if(indexes.length!==expectedIndexes.length+Number(Object.values(source.columns).some(c=>c.primaryKey)))throw Error('Unexpected indexes: '+source.name);
  }
+ if (version >= '0017') await verifyExplorerIndexes(c);
  if (version >= '0014') await verifyHubSpotRelationships(c, version);
  if (version >= '0013') await verifyReviewDefinitions(c, snapshot.tables);
  const [checks]=await c.query("SELECT CONSTRAINT_NAME,ENFORCED FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA=DATABASE() AND CONSTRAINT_TYPE='CHECK'");

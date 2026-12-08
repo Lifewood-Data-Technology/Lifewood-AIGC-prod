@@ -529,6 +529,29 @@ test('confirmed project cleanup clears selection and calls refresh only after co
  } finally {globalThis.fetch=previousFetch;}
 });
 
+test('returning from a file view restores the PM project filter and page', async () => {
+ const projects=Array.from({length:12},(_,index)=>({...project,id:'pm-project-'+index,name:'Campaign '+index}));
+ let location;
+ const props={platform:{...data,projects},onListLocation:value=>{location=value;}};
+ await render(props);
+ const search=document.querySelector('input[aria-label="搜索项目"]');
+ await act(async()=>{
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(search,'Campaign');
+  search.dispatchEvent(new Event('input',{bubbles:true}));
+ });
+ await click('下一页');
+ assert.equal(location.page,2);
+ const selected=document.querySelector('.pm-project-table tbody input[type=checkbox]');
+ const label=selected.getAttribute('aria-label');
+ await act(async()=>selected.click());
+ assert.equal(location.projectsSelected.length,1);
+ await render({...props,listLocation:location});
+ assert.equal(document.querySelector('input[aria-label="搜索项目"]').value,'Campaign');
+ assert.equal(document.querySelectorAll('.pm-project-table tbody tr').length,4);
+ assert.ok([...document.querySelectorAll('.pm-project-table tbody input[type=checkbox]')].some(box=>box.checked && box.getAttribute('aria-label')===label));
+ assert.equal(button('下一页').disabled,true);
+});
+
 test('project filtering remains immediate and CSV export retains filtered versus selected scope',async()=>{
  let exported;const originalCreate=URL.createObjectURL,originalRevoke=URL.revokeObjectURL;
  URL.createObjectURL=blob=>{exported=blob;return 'blob:isolated-project-export';};URL.revokeObjectURL=()=>{};

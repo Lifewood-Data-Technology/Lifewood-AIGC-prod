@@ -1,5 +1,5 @@
 import mysql, { type Pool, type PoolConnection, type ResultSetHeader, type RowDataPacket } from 'mysql2/promise';
-import type { Database, DatabaseStatement, DatabaseResult, NativeBatchHook } from '../database.ts';
+import type { Database, DatabaseStatement, DatabaseResult, NativeBatchHook, NativeReader } from '../database.ts';
 import { mysqlOptions } from './config.ts';
 import { lex, word, identifier, quote, param, matching, findTop, split, bindTokens, render, substituted, type Token, type Value } from './sql.ts';
 import snapshot from "./schema-contract.json" with { type: 'json' };
@@ -9,10 +9,71 @@ const result = (rows: Record<string, unknown>[] = [], changes = 0, lastId = 0): 
 type State = {
     changes: number;
 };
+async function configureSession(c: PoolConnection) {
+    await c.query('SET NAMES utf8mb4 COLLATE utf8mb4_0900_bin');
+    await c.query("SET SESSION sql_mode='STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,ANSI_QUOTES,NO_BACKSLASH_ESCAPES,PIPES_AS_CONCAT'");
+}
+
+function assertSnapshotSelect(tokens: Token[]) {
+    if (!word(tokens[0], 'SELECT') || tokens.some(t => t.text === ';' || t.text === '@' ||
+        (t.kind === 'word' && ['INTO', 'FOR', 'LOCK', 'GET_LOCK', 'RELEASE_LOCK', 'RELEASE_ALL_LOCKS'].includes(t.text.toUpperCase()))))
+        throw Error('Snapshot requires a non-locking SELECT');
+}
+
 export class MySqlDatabase implements Database {
     readonly pool: Pool;
     constructor(options = mysqlOptions()) { this.pool = mysql.createPool(options); }
     prepare(sql: string) { return new Statement(this, sql, []); }
+    async readSnapshot<T>(work: (db: Database, native: NativeReader) => Promise<T>) {
+        const c = await this.pool.getConnection();
+        let active = false;
+        let reusable = false;
+        const ensureActive = () => { if (!active) throw Error('Database snapshot is closed'); };
+        const native: NativeReader = { execute: (sql, values) => {
+            ensureActive();
+            // Native SQL bypasses the SQLite adapter. Reject executable MySQL comments too.
+            if (sql.includes('/*')) throw Error('Unexpected native snapshot comment');
+            assertSnapshotSelect(lex(sql));
+            return c.execute(sql, values);
+        }};
+        const reader: Database = {
+            prepare(sql) { return new Statement(reader, sql, []); },
+            async batch<R>(statements: DatabaseStatement[]) {
+                const out: DatabaseResult<R>[] = [];
+                for (const stmt of statements) {
+                    ensureActive();
+                    if (!(stmt instanceof Statement) || stmt.owner !== reader) throw Error('Foreign database statement');
+                    const tokens = lex(stmt.sql);
+                    assertSnapshotSelect(tokens);
+                    const query = render(tokens, stmt.values);
+                    const [rows] = await c.execute<RowDataPacket[]>(query.sql, query.values);
+                    out.push(result(rows) as DatabaseResult<R>);
+                }
+                return out;
+            },
+            async exec() { throw Error('Snapshot requires a prepared SELECT'); },
+        };
+        try {
+            await configureSession(c);
+            await c.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+            await c.query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY');
+            active = true;
+            const value = await work(reader, native);
+            active = false;
+            await c.commit();
+            reusable = true;
+            return value;
+        } catch (error) {
+            if (active) {
+                active = false;
+                try { await c.rollback(); reusable = true; } catch { /* discard the connection */ }
+            }
+            throw error;
+        } finally {
+            if (reusable) c.release();
+            else c.destroy(); // Setup or transaction outcome is unknown.
+        }
+    }
     async acquireBatchLock(c: PoolConnection, waitSeconds = 30) {
         if (!Number.isInteger(waitSeconds) || waitSeconds < 1 || waitSeconds > 30)
             throw new RangeError('Invalid batch lock wait');
@@ -29,8 +90,7 @@ export class MySqlDatabase implements Database {
             // This prevents range-lock/upsert lock upgrades from racing; no transaction is retried.
             await this.acquireBatchLock(c, waitSeconds);
             locked = true;
-            await c.query('SET NAMES utf8mb4 COLLATE utf8mb4_0900_bin');
-            await c.query("SET SESSION sql_mode='STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,ANSI_QUOTES,NO_BACKSLASH_ESCAPES,PIPES_AS_CONCAT'");
+            await configureSession(c);
             await c.query('SET TRANSACTION ISOLATION LEVEL SERIALIZABLE');
             await c.beginTransaction();
             const r = await work(c, { changes: 0 });
@@ -216,10 +276,10 @@ export class MySqlDatabase implements Database {
     }
 }
 class Statement implements DatabaseStatement {
-    readonly owner: MySqlDatabase;
+    readonly owner: Database;
     readonly sql: string;
     readonly values: Value[];
-    constructor(owner: MySqlDatabase, sql: string, values: Value[]) { this.owner = owner; this.sql = sql; this.values = values; }
+    constructor(owner: Database, sql: string, values: Value[]) { this.owner = owner; this.sql = sql; this.values = values; }
     bind(...values: unknown[]) { if (values.some(v => v !== null && typeof v !== 'string' && !(typeof v === 'number' && Number.isFinite(v))))
         throw Error('Invalid SQL bind value'); return new Statement(this.owner, this.sql, values as Value[]); }
     async all<T = Record<string, unknown>>(): Promise<DatabaseResult<T>> { return (await this.owner.batch<T>([this]))[0]; }

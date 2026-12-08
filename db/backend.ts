@@ -1,3 +1,4 @@
+import { activeAsset, cardSelect, liveAssetFile, memberSelect, readAssetBrowser, readAssetPreviews } from "./asset-browser";
 import { readHubSpotConfig } from "../runtime/hubspot-transport";
 import { acceptedHubSpotScope, recordHubSpotDelivery, reviseSubmittedHubSpot } from "./hubspot-workflow";
 import { enqueueHubSpotOrigin, applyHubSpotLifecycle } from "./hubspot-integration";
@@ -21,7 +22,7 @@ import { readAuditPage } from "./audit-query";
 import {resolveStorageFolders} from "./readable-storage-folders";
 import {projectStorageKey, canReuseProjectObject, putReadableRevision} from "../lib/project-storage-key";
 import {storageLocation} from "../lib/storage-location";
-import type { Database, DatabaseStatement, DatabaseResult } from "./database";
+import type { Database, DatabaseStatement, DatabaseResult, NativeReader } from "./database";
 import { hierarchyInsertStatements, type InsertRow } from "./hierarchy-insert";
 import { hasJpegStructure } from "../lib/jpeg-structure";
 import { env, waitUntil } from "../runtime/node-environment";
@@ -339,11 +340,11 @@ async function runStatementBatches(
     await db.batch(statements.slice(index, index + batchSize));
 }
 
-export async function ensureBackend() {
+export async function ensureBackend(db = database()) {
   if (initialized) return;
   // Schema and accounts are provisioned by explicit commands, never by requests.
   // Cache only completed readiness; a failed request cannot poison another request.
-  await database().prepare(`SELECT a.email, c.password_hash, s.token_hash, l.email, setting.key
+  await db.prepare(`SELECT a.email, c.password_hash, s.token_hash, l.email, setting.key
     FROM accounts a LEFT JOIN account_credentials c ON 1 = 0
     LEFT JOIN account_sessions s ON 1 = 0 LEFT JOIN login_attempts l ON 1 = 0
     LEFT JOIN settings setting ON 1 = 0 LIMIT 0`).all();
@@ -354,9 +355,9 @@ async function ensureAuthenticationBackend() {
   // Authentication queries fail closed independently of business readiness.
 }
 
-export async function getAccount(email: string) {
-  await ensureBackend();
-  const row = await database()
+export async function getAccount(email: string, db = database()) {
+  await ensureBackend(db);
+  const row = await db
     .prepare(
       `SELECT email, name, initials, access_group, must_change_password FROM accounts WHERE email = ? AND status = 'active'`,
     )
@@ -1061,9 +1062,9 @@ export async function getWorkspace(email: string) {
   };
 }
 
-async function accountCapabilitySnapshot(account: PublicAccount) {
+async function accountCapabilitySnapshot(account: PublicAccount, db = database()) {
   const capabilities = { ...rolePermissionDefaults[account.access] };
-  const rows = (await database().prepare(
+  const rows = (await db.prepare(
     `SELECT permission_key, allowed FROM account_permissions WHERE account_email = ?`,
   ).bind(account.email).all<{permission_key:string;allowed:number}>()).results;
   const denied = new Set<PermissionKey>();
@@ -1073,11 +1074,11 @@ async function accountCapabilitySnapshot(account: PublicAccount) {
     if (!row.allowed) denied.add(key);
     if (account.access !== "system" && permissionAllowedForRole(account.access,key)) capabilities[key] = Boolean(row.allowed);
   }
-  const directory = await readDirectory(database());
+  const directory = await readDirectory(db);
   return {capabilities:resolveRoleCapabilities(directory.snapshot,account.email,account.access === "system",capabilities,denied),directoryRaw:directory.raw,assignedRole:directory.snapshot.memberships.some(member=>member.email===account.email)};
 }
-async function accountCapabilities(account:PublicAccount):Promise<PermissionMap> {
-  return (await accountCapabilitySnapshot(account)).capabilities;
+async function accountCapabilities(account:PublicAccount, db = database()):Promise<PermissionMap> {
+  return (await accountCapabilitySnapshot(account, db)).capabilities;
 }
 
 export async function mutationAuthority(
@@ -1097,7 +1098,7 @@ export async function mutationAuthority(
       409,
       "STALE_AUTHORITY",
     );
-  const authority = await accountCapabilitySnapshot(account);
+  const authority = await accountCapabilitySnapshot(account, db);
   if (!authority.capabilities[permission]) throw new PublicError("This permission is disabled for the current account.",403);
   // Both account overrides and role configuration are rechecked at the commit boundary.
   const directoryGuard = authority.directoryRaw === null
@@ -1115,9 +1116,9 @@ export async function mutationAuthority(
   };
 }
 
-export async function requireCapability(account: PublicAccount, key: PermissionKey) {
+export async function requireCapability(account: PublicAccount, key: PermissionKey, db = database()) {
   if (account.mustChangePassword) throw new PublicError("PASSWORD_CHANGE_REQUIRED");
-  if (!(await accountCapabilities(account))[key])
+  if (!(await accountCapabilities(account, db))[key])
     throw new PublicError("This permission is disabled for the current account.", 403);
 }
 
@@ -1128,12 +1129,12 @@ export async function getAuditRecords(actorEmail: string, params: URLSearchParam
   return readAuditPage(database(), params);
 }
 
-export async function getManagedAccounts(actorEmail: string) {
-  const actor = await getAccount(actorEmail);
+export async function getManagedAccounts(actorEmail: string, db = database()) {
+  const actor = await getAccount(actorEmail, db);
   if (!actor || actor.access !== "system")
     throw new PublicError("Administrator access required.");
-  await requireCapability(actor, "accounts.manage");
-  const result = await database()
+  await requireCapability(actor, "accounts.manage", db);
+  const result = await db
     .prepare(
       `SELECT a.id, a.email, a.name, a.access_group, a.status, a.management_revision, a.must_change_password, a.last_sign_in,
         (SELECT MAX(last_seen_at) FROM account_sessions session WHERE session.account_email = a.email AND session.revoked_reason = '' AND session.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now') AND session.last_seen_at > strftime('%Y-%m-%dT%H:%M:%fZ','now','-30 minutes')) AS session_last_seen,
@@ -1143,13 +1144,13 @@ export async function getManagedAccounts(actorEmail: string) {
     )
     .all<Record<string, unknown>>();
   const overrides = (
-    await database()
+    await db
       .prepare(
         `SELECT account_email, permission_key, allowed FROM account_permissions`,
       )
       .all<Record<string, unknown>>()
   ).results;
-  const directory = (await readDirectory(database())).snapshot;
+  const directory = (await readDirectory(db)).snapshot;
   return result.results.map((row) => {
     const group = String(row.access_group) as AccessKey;
     const permissions = { ...rolePermissionDefaults[group] };
@@ -2528,10 +2529,11 @@ function languageAccessGuard(account: PublicAccount, languageProjectId: string) 
 async function canAccessLanguage(
   account: PublicAccount,
   languageProjectId: string,
+  db = database(),
 ) {
   const scope = languageScope(account);
   return Boolean(
-    await database()
+    await db
       .prepare(
         `SELECT lp.id FROM language_projects lp JOIN projects p ON p.id = lp.project_id WHERE lp.id = ? AND ${scope.sql}`,
       )
@@ -2584,16 +2586,234 @@ function aggregateWorkflowStatus(
   return priority.find((status) => statuses.includes(status)) ?? statuses[0];
 }
 
-export async function getPlatformData(email: string) {
+async function readPlatformFileDetails(
+  db: Database,
+  account: PublicAccount,
+  languages: Record<string, unknown>[],
+  readableProductionVersions: Set<string> | null,
+  qualityStatuses: Record<string, unknown>[],
+) {
+  const scope = projectScope(account);
+  const scopedLanguages = languageScope(account);
+  const projectFolders = (
+    await db
+      .prepare(
+        `SELECT af.*, p.name AS project_name, p.project_code, c.name AS client_name, c.client_code FROM aigc_folders af JOIN projects p ON p.id = af.project_id JOIN clients c ON c.id = p.client_id WHERE af.deleted_at IS NULL AND af.node_type <> 'legacy' AND ${scope.sql} ORDER BY c.name, p.name, af.depth, af.sort_order, af.name`,
+      )
+      .bind(...scope.values)
+      .all<Record<string, unknown>>()
+  ).results;
+  const libraryFolders = ["project", "production"].includes(account.access)
+    ? (
+        await db
+          .prepare(
+            `SELECT af.*, '' AS project_name, '' AS project_code, '' AS client_name, '' AS client_code FROM aigc_folders af WHERE af.deleted_at IS NULL AND af.node_type LIKE 'library%' ORDER BY af.depth, af.sort_order, af.name`,
+          )
+          .all<Record<string, unknown>>()
+      ).results
+    : [];
+  const rawFolders = [...projectFolders, ...libraryFolders];
+  const visibleLanguageIds = new Set(languages.map((item) => String(item.id)));
+  const folders = assignedTaskFolders(rawFolders, languages, account.access).filter(
+    (folder) =>
+      (!folder.language_project_id ||
+        visibleLanguageIds.has(String(folder.language_project_id))) &&
+      folderAreaVisible(account, String(folder.path_cache)),
+  );
+  const projectFileRecords = (
+    await db
+      .prepare(
+        `SELECT afile.*, version.version_number, version.original_name, version.db_file_name, version.mime_type, version.size_bytes, version.checksum_sha256, version.storage_object_id, storage.provider AS storage_provider, storage.bucket_name, storage.region_name, storage.endpoint_url, storage.object_key, storage.etag, preview.object_key AS thumbnail_object_key, preview.mime_type AS thumbnail_mime_type, preview.width AS thumbnail_width, preview.height AS thumbnail_height, preview.updated_at AS thumbnail_updated_at, folder.name AS folder_name, folder.folder_code, folder.path_cache AS folder_path, lp.project_id, lp.video_id, lp.language, pv.name AS video_name, p.name AS project_name, p.project_code, c.id AS client_id, c.name AS client_name, c.client_code FROM aigc_files afile JOIN aigc_folders folder ON folder.id = afile.folder_id JOIN language_projects lp ON lp.id = afile.language_project_id JOIN projects p ON p.id = lp.project_id LEFT JOIN project_videos pv ON pv.id = lp.video_id JOIN clients c ON c.id = p.client_id LEFT JOIN aigc_file_versions version ON version.id = afile.current_version_id LEFT JOIN aigc_storage_objects storage ON storage.id = version.storage_object_id LEFT JOIN aigc_file_previews preview ON preview.file_version_id = version.id WHERE afile.deleted_at IS NULL AND folder.deleted_at IS NULL AND ${scopedLanguages.sql} ORDER BY afile.updated_at DESC`,
+      )
+      .bind(...scopedLanguages.values)
+      .all<Record<string, unknown>>()
+  ).results;
+  const libraryFileRecords = ["project", "production"].includes(account.access)
+    ? (
+        await db
+          .prepare(
+            `SELECT afile.*, creator.name AS creator_name, version.version_number, version.original_name, version.db_file_name, version.mime_type, version.size_bytes, version.checksum_sha256, version.storage_object_id, storage.provider AS storage_provider, storage.bucket_name, storage.region_name, storage.endpoint_url, storage.object_key, storage.etag, preview.object_key AS thumbnail_object_key, preview.mime_type AS thumbnail_mime_type, preview.width AS thumbnail_width, preview.height AS thumbnail_height, preview.updated_at AS thumbnail_updated_at, folder.name AS folder_name, folder.name_zh AS folder_name_zh, folder.name_en AS folder_name_en, folder.folder_code, folder.path_cache AS folder_path, '' AS project_id, '' AS language, '' AS project_name, '' AS project_code, '' AS client_id, '' AS client_name, '' AS client_code FROM aigc_files afile JOIN aigc_folders folder ON folder.id = afile.folder_id LEFT JOIN accounts creator ON creator.email = afile.created_by LEFT JOIN aigc_file_versions version ON version.id = afile.current_version_id LEFT JOIN aigc_storage_objects storage ON storage.id = version.storage_object_id LEFT JOIN aigc_file_previews preview ON preview.file_version_id = version.id WHERE afile.deleted_at IS NULL AND folder.deleted_at IS NULL AND afile.source = 'internal' AND folder.node_type LIKE 'library%' ORDER BY afile.updated_at DESC`,
+          )
+          .all<Record<string, unknown>>()
+      ).results
+    : [];
+  const rawFileRecords = [...projectFileRecords, ...libraryFileRecords];
+  const versionStatus = new Map(account.access === "quality" ? qualityStatuses.map(row => [row.id, row.status]) : []);
+  const fileRecords = rawFileRecords.filter(
+    (file) =>
+      account.access === "quality" ? qualityFileVisible({ ...file, status: versionStatus.get(file.current_version_id) }) :
+      folderAreaVisible(account, String(file.folder_path)) ||
+      (account.access === "client" &&
+        ["qc_approved", "final", "delivered"].includes(String(file.status))),
+  );
+  const projectFileVersions = (
+    await db
+      .prepare(
+        `SELECT version.*, (SELECT status FROM project_files pf WHERE pf.id = version.id) AS version_status, afile.language_project_id, afile.folder_id, afile.file_kind, afile.status AS logical_status, afile.source, folder.path_cache AS folder_path, storage.object_key, lp.project_id, p.name AS project_name, lp.video_id, lp.language, pv.name AS video_name, creator.name AS creator_name FROM aigc_file_versions version JOIN aigc_files afile ON afile.id = version.file_id JOIN aigc_folders folder ON folder.id = afile.folder_id JOIN language_projects lp ON lp.id = afile.language_project_id JOIN projects p ON p.id = lp.project_id LEFT JOIN project_videos pv ON pv.id = lp.video_id LEFT JOIN aigc_storage_objects storage ON storage.id = version.storage_object_id LEFT JOIN accounts creator ON creator.email = version.created_by WHERE afile.deleted_at IS NULL AND folder.deleted_at IS NULL AND ${scopedLanguages.sql} ORDER BY version.created_at DESC`,
+      )
+      .bind(...scopedLanguages.values)
+      .all<Record<string, unknown>>()
+  ).results;
+  const libraryFileVersions = ["project", "production"].includes(account.access)
+    ? (
+        await db
+          .prepare(
+            `SELECT version.*, (SELECT status FROM project_files pf WHERE pf.id = version.id) AS version_status, afile.language_project_id, afile.folder_id, afile.file_kind, afile.status AS logical_status, afile.source, folder.path_cache AS folder_path, storage.object_key, '' AS project_id, '' AS project_name, '' AS language, creator.name AS creator_name FROM aigc_file_versions version JOIN aigc_files afile ON afile.id = version.file_id JOIN aigc_folders folder ON folder.id = afile.folder_id LEFT JOIN aigc_storage_objects storage ON storage.id = version.storage_object_id LEFT JOIN accounts creator ON creator.email = version.created_by WHERE afile.deleted_at IS NULL AND folder.deleted_at IS NULL AND afile.source = 'internal' AND folder.node_type LIKE 'library%' ORDER BY version.created_at DESC`,
+          )
+          .all<Record<string, unknown>>()
+      ).results
+    : [];
+  const rawFileVersions = [...projectFileVersions, ...libraryFileVersions];
+  const fileVersions = rawFileVersions.filter(
+    (file) =>
+      account.access === "quality" ? qualityFileVisible(file) :
+      folderAreaVisible(account, String(file.folder_path)) ||
+      (account.access === "client" &&
+        ["qc_approved", "final", "delivered"].includes(
+          String(file.version_status),
+        )),
+  );
+  // A new working draft must not hide the previous formally submitted version.
+  // Construct the QC row from that version, never retain the draft's byte URL or metadata.
+  if (account.access === "quality") {
+    const visibleIds = new Set(fileRecords.map(row => row.id));
+    const latestReviewed = new Map<unknown, Record<string, unknown>>();
+    for (const version of fileVersions) {
+      if (!latestReviewed.has(version.file_id)) latestReviewed.set(version.file_id, version);
+    }
+    for (const record of projectFileRecords) {
+      if (visibleIds.has(record.id)) continue;
+      const reviewed = latestReviewed.get(record.id);
+      if (!reviewed) continue;
+      fileRecords.push({
+        ...record, current_version_id: reviewed.id, display_name: reviewed.original_name,
+        version_number: reviewed.version_number, original_name: reviewed.original_name,
+        db_file_name: reviewed.db_file_name, mime_type: reviewed.mime_type,
+        size_bytes: reviewed.size_bytes, checksum_sha256: reviewed.checksum_sha256,
+        storage_object_id: reviewed.storage_object_id, object_key: reviewed.object_key,
+        etag: null, thumbnail_object_key: null, thumbnail_mime_type: null,
+        thumbnail_width: null, thumbnail_height: null, thumbnail_updated_at: null,
+        status: versionStatus.get(reviewed.id), updated_at: reviewed.created_at,
+      });
+    }
+  }
+  return {
+    folders,
+    fileRecords: readableProductionVersions ? fileRecords.filter(file => file.source === "internal" || readableProductionVersions.has(String(file.current_version_id))) : fileRecords,
+    fileVersions: readableProductionVersions ? fileVersions.filter(file => file.source === "internal" || readableProductionVersions.has(String(file.id))) : fileVersions,
+  };
+}
+
+export async function getPlatformDirectory(email: string, offset: number) {
+  const pageSize = 24;
+  // Keep the role check and page in one database snapshot, including empty/last pages.
+  const sql = `WITH actor AS (
+       SELECT access_group FROM accounts WHERE email=? AND status='active'
+     ), roots AS (
+       SELECT folder.id, folder.project_id, folder.node_type, folder.name, folder.name_zh, folder.name_en,
+              p.name AS project_name, p.project_code, c.name AS client_name, c.client_code,
+              CASE WHEN folder.node_type='library_root' THEN 0 ELSE 1 END AS root_order
+         FROM actor JOIN aigc_folders folder ON actor.access_group='project'
+         LEFT JOIN projects p ON p.id=folder.project_id
+         LEFT JOIN clients c ON c.id=p.client_id
+        WHERE folder.deleted_at IS NULL AND (
+          (folder.node_type='project' AND (${visibleProjectSql("p")})) OR
+          (folder.node_type='library_root' AND NULLIF(folder.project_id, '') IS NULL)
+        )
+        ORDER BY root_order, c.name, p.name, folder.name, folder.id LIMIT ? OFFSET ?
+     )
+     SELECT actor.access_group, roots.*
+       FROM actor LEFT JOIN roots ON 1=1
+      ORDER BY roots.root_order, roots.client_name, roots.project_name, roots.name, roots.id`;
+  const db = database() as Database & Partial<Pick<typeof env.DB, "pool">>;
+  const bindings = [email.toLowerCase(), pageSize + 1, offset];
+  // A single InnoDB consistent read observes authorization and roots together.
+  // It can run on the pool without an explicit write transaction or an advisory lock.
+  const rows: Record<string, unknown>[] = db.pool
+    ? (await db.pool.execute<import("mysql2/promise").RowDataPacket[]>(sql, bindings))[0]
+    : (await db.prepare(sql).bind(...bindings).all<Record<string, unknown>>()).results;
+  if (!rows.length) return null;
+  if (rows[0].access_group !== "project") throw new PublicError("File centre is available to project managers only.", 403);
+  const folders = rows.filter(row => row.id).slice(0, pageSize);
+  for (const folder of folders) {
+    delete folder.access_group;
+    delete folder.root_order;
+  }
+  return { folders, nextOffset: rows.length > pageSize ? offset + pageSize : null };
+}
+
+function workspaceRequestScope(account: PublicAccount) {
+  if (account.access !== "project" && account.access !== "client") return null;
+  const assigned = account.access === "project"
+    ? "(request.pm_email = ? OR request.pm_email IS NULL)" : "request.sales_email = ?";
+  return {sql: `request.deleted_at IS NULL AND (${visibleRequestSql("request")}) AND ${assigned}`, values: [account.email]};
+}
+
+async function workspaceScopeToken(
+  account: PublicAccount,
+  revision: number,
+  capabilities: PermissionMap,
+  projects: Record<string, unknown>[],
+  languages: Record<string, unknown>[],
+  productionFolderScope: string,
+  businessScope: string,
+) {
+  const restricted = ["client", "production", "quality"].includes(account.access);
+  return sha256(JSON.stringify([
+    account.email, account.access, Number(revision), Object.entries(capabilities).sort(),
+    restricted ? projects.map(row => String(row.id)).sort() : [],
+    restricted ? languages.map(row => String(row.id)).sort() : [],
+    ...(account.access === "production" ? [productionFolderScope] : []),
+    ...(businessScope ? [businessScope] : []),
+  ]));
+}
+
+export async function getAssetBrowser(email: string, params: URLSearchParams) {
+  const db = database();
+  const read = async (reader: Database) => {
+    const account = await getAccount(email, reader);
+    if (!account) return null;
+    return readAssetBrowser(reader, account, params, path => folderAreaVisible(account,path));
+  };
+  return db.readSnapshot ? db.readSnapshot(read) : read(db);
+}
+
+export async function getPlatformFiles(email: string) {
   const account = await getAccount(email);
   if (!account) return null;
   const db = database();
+  const scope = languageScope(account);
+  const [languages, readableVersions, qualityStatuses] = await Promise.all([
+    db.prepare(`SELECT lp.id, lp.project_id, lp.video_id FROM language_projects lp JOIN projects p ON p.id = lp.project_id WHERE ${scope.sql}`)
+      .bind(...scope.values).all<Record<string, unknown>>(),
+    account.access === "production" ? productionReadableVersionIds(db, account.email) : null,
+    account.access === "quality"
+      ? db.prepare(`SELECT pf.id, pf.status FROM project_files pf JOIN language_projects lp ON lp.id = pf.language_project_id JOIN projects p ON p.id = pf.project_id WHERE ${scope.sql}`)
+        .bind(...scope.values).all<Record<string, unknown>>()
+      : null,
+  ]);
+  return readPlatformFileDetails(db, account, languages.results, readableVersions, qualityStatuses?.results ?? []);
+}
+
+export async function getPlatformData(email: string, view: "full" | "core" = "full") {
+  const db = database();
+  if (view === "core" && db.readSnapshot) {
+    return db.readSnapshot((reader, native) => readPlatformData(email, view, reader, native));
+  }
+  return readPlatformData(email, view, db);
+}
+
+async function readPlatformData(email: string, view: "full" | "core", db: Database, native?: NativeReader) {
+  const account = await getAccount(email, db);
+  if (!account || (view === "core" && account.mustChangePassword)) return null;
   const accountRow = await db
-    .prepare(`SELECT id FROM accounts WHERE email = ?`)
+    .prepare(`SELECT id, management_revision FROM accounts WHERE email = ?`)
     .bind(account.email)
-    .first<{ id: string }>();
+    .first<{ id: string; management_revision: number }>();
   if (!accountRow) return null;
-  const capabilities = await accountCapabilities(account);
+  const capabilities = await accountCapabilities(account, db);
+  // These tokens acknowledge only the state observed before any core collection was read.
+  const observed = view === "core" ? await readWorkspaceSyncState(account, accountRow, capabilities, "all", db) : null;
   const scope = projectScope(account);
   const scopedLanguages = languageScope(account);
   const visibleClients = clientScope(account);
@@ -2749,101 +2969,9 @@ export async function getPlatformData(email: string) {
           "delivered",
         ].includes(String(file.status))),
   );
-  const projectFolders = (
-    await db
-      .prepare(
-        `SELECT af.*, p.name AS project_name, p.project_code, c.name AS client_name, c.client_code FROM aigc_folders af JOIN projects p ON p.id = af.project_id JOIN clients c ON c.id = p.client_id WHERE af.deleted_at IS NULL AND af.node_type <> 'legacy' AND ${scope.sql} ORDER BY c.name, p.name, af.depth, af.sort_order, af.name`,
-      )
-      .bind(...scope.values)
-      .all<Record<string, unknown>>()
-  ).results;
-  const libraryFolders = ["project", "production"].includes(account.access)
-    ? (
-        await db
-          .prepare(
-            `SELECT af.*, '' AS project_name, '' AS project_code, '' AS client_name, '' AS client_code FROM aigc_folders af WHERE af.deleted_at IS NULL AND af.node_type LIKE 'library%' ORDER BY af.depth, af.sort_order, af.name`,
-          )
-          .all<Record<string, unknown>>()
-      ).results
-    : [];
-  const rawFolders = [...projectFolders, ...libraryFolders];
-  const visibleLanguageIds = new Set(languages.map((item) => String(item.id)));
-  const folders = assignedTaskFolders(rawFolders, languages, account.access).filter(
-    (folder) =>
-      (!folder.language_project_id ||
-        visibleLanguageIds.has(String(folder.language_project_id))) &&
-      folderAreaVisible(account, String(folder.path_cache)),
-  );
-  const projectFileRecords = (
-    await db
-      .prepare(
-        `SELECT afile.*, version.version_number, version.original_name, version.db_file_name, version.mime_type, version.size_bytes, version.checksum_sha256, version.storage_object_id, storage.provider AS storage_provider, storage.bucket_name, storage.region_name, storage.endpoint_url, storage.object_key, storage.etag, preview.object_key AS thumbnail_object_key, preview.mime_type AS thumbnail_mime_type, preview.width AS thumbnail_width, preview.height AS thumbnail_height, preview.updated_at AS thumbnail_updated_at, folder.name AS folder_name, folder.folder_code, folder.path_cache AS folder_path, lp.project_id, lp.video_id, lp.language, pv.name AS video_name, p.name AS project_name, p.project_code, c.id AS client_id, c.name AS client_name, c.client_code FROM aigc_files afile JOIN aigc_folders folder ON folder.id = afile.folder_id JOIN language_projects lp ON lp.id = afile.language_project_id JOIN projects p ON p.id = lp.project_id LEFT JOIN project_videos pv ON pv.id = lp.video_id JOIN clients c ON c.id = p.client_id LEFT JOIN aigc_file_versions version ON version.id = afile.current_version_id LEFT JOIN aigc_storage_objects storage ON storage.id = version.storage_object_id LEFT JOIN aigc_file_previews preview ON preview.file_version_id = version.id WHERE afile.deleted_at IS NULL AND folder.deleted_at IS NULL AND ${scopedLanguages.sql} ORDER BY afile.updated_at DESC`,
-      )
-      .bind(...scopedLanguages.values)
-      .all<Record<string, unknown>>()
-  ).results;
-  const libraryFileRecords = ["project", "production"].includes(account.access)
-    ? (
-        await db
-          .prepare(
-            `SELECT afile.*, creator.name AS creator_name, version.version_number, version.original_name, version.db_file_name, version.mime_type, version.size_bytes, version.checksum_sha256, version.storage_object_id, storage.provider AS storage_provider, storage.bucket_name, storage.region_name, storage.endpoint_url, storage.object_key, storage.etag, preview.object_key AS thumbnail_object_key, preview.mime_type AS thumbnail_mime_type, preview.width AS thumbnail_width, preview.height AS thumbnail_height, preview.updated_at AS thumbnail_updated_at, folder.name AS folder_name, folder.name_zh AS folder_name_zh, folder.name_en AS folder_name_en, folder.folder_code, folder.path_cache AS folder_path, '' AS project_id, '' AS language, '' AS project_name, '' AS project_code, '' AS client_id, '' AS client_name, '' AS client_code FROM aigc_files afile JOIN aigc_folders folder ON folder.id = afile.folder_id LEFT JOIN accounts creator ON creator.email = afile.created_by LEFT JOIN aigc_file_versions version ON version.id = afile.current_version_id LEFT JOIN aigc_storage_objects storage ON storage.id = version.storage_object_id LEFT JOIN aigc_file_previews preview ON preview.file_version_id = version.id WHERE afile.deleted_at IS NULL AND folder.deleted_at IS NULL AND afile.source = 'internal' AND folder.node_type LIKE 'library%' ORDER BY afile.updated_at DESC`,
-          )
-          .all<Record<string, unknown>>()
-      ).results
-    : [];
-  const rawFileRecords = [...projectFileRecords, ...libraryFileRecords];
-  const fileRecords = rawFileRecords.filter(
-    (file) =>
-      account.access === "quality" ? qualityFileVisible({ ...file, status: rawFiles.find(version => version.id === file.current_version_id)?.status }) :
-      folderAreaVisible(account, String(file.folder_path)) ||
-      (account.access === "client" &&
-        ["qc_approved", "final", "delivered"].includes(String(file.status))),
-  );
-  const projectFileVersions = (
-    await db
-      .prepare(
-        `SELECT version.*, (SELECT status FROM project_files pf WHERE pf.id = version.id) AS version_status, afile.language_project_id, afile.folder_id, afile.file_kind, afile.status AS logical_status, afile.source, folder.path_cache AS folder_path, storage.object_key, p.name AS project_name, lp.video_id, lp.language, pv.name AS video_name, creator.name AS creator_name FROM aigc_file_versions version JOIN aigc_files afile ON afile.id = version.file_id JOIN aigc_folders folder ON folder.id = afile.folder_id JOIN language_projects lp ON lp.id = afile.language_project_id JOIN projects p ON p.id = lp.project_id LEFT JOIN project_videos pv ON pv.id = lp.video_id LEFT JOIN aigc_storage_objects storage ON storage.id = version.storage_object_id LEFT JOIN accounts creator ON creator.email = version.created_by WHERE afile.deleted_at IS NULL AND folder.deleted_at IS NULL AND ${scopedLanguages.sql} ORDER BY version.created_at DESC`,
-      )
-      .bind(...scopedLanguages.values)
-      .all<Record<string, unknown>>()
-  ).results;
-  const libraryFileVersions = ["project", "production"].includes(account.access)
-    ? (
-        await db
-          .prepare(
-            `SELECT version.*, (SELECT status FROM project_files pf WHERE pf.id = version.id) AS version_status, afile.language_project_id, afile.folder_id, afile.file_kind, afile.status AS logical_status, afile.source, folder.path_cache AS folder_path, storage.object_key, '' AS project_name, '' AS language, creator.name AS creator_name FROM aigc_file_versions version JOIN aigc_files afile ON afile.id = version.file_id JOIN aigc_folders folder ON folder.id = afile.folder_id LEFT JOIN aigc_storage_objects storage ON storage.id = version.storage_object_id LEFT JOIN accounts creator ON creator.email = version.created_by WHERE afile.deleted_at IS NULL AND folder.deleted_at IS NULL AND afile.source = 'internal' AND folder.node_type LIKE 'library%' ORDER BY version.created_at DESC`,
-          )
-          .all<Record<string, unknown>>()
-      ).results
-    : [];
-  const rawFileVersions = [...projectFileVersions, ...libraryFileVersions];
-  const fileVersions = rawFileVersions.filter(
-    (file) =>
-      account.access === "quality" ? qualityFileVisible(file) :
-      folderAreaVisible(account, String(file.folder_path)) ||
-      (account.access === "client" &&
-        ["qc_approved", "final", "delivered"].includes(
-          String(file.version_status),
-        )),
-  );
-  // A new working draft must not hide the previous formally submitted version.
-  // Construct the QC row from that version, never retain the draft's byte URL or metadata.
-  if (account.access === "quality") for (const record of projectFileRecords) {
-    if (fileRecords.some(row => row.id === record.id)) continue;
-    const reviewed = fileVersions.find(version => version.file_id === record.id);
-    if (!reviewed) continue;
-    const legacy = rawFiles.find(version => version.id === reviewed.id);
-    fileRecords.push({
-      ...record, current_version_id: reviewed.id, display_name: reviewed.original_name,
-      version_number: reviewed.version_number, original_name: reviewed.original_name,
-      db_file_name: reviewed.db_file_name, mime_type: reviewed.mime_type,
-      size_bytes: reviewed.size_bytes, checksum_sha256: reviewed.checksum_sha256,
-      storage_object_id: reviewed.storage_object_id, object_key: reviewed.object_key,
-      etag: null, thumbnail_object_key: null, thumbnail_mime_type: null,
-      thumbnail_width: null, thumbnail_height: null, thumbnail_updated_at: null,
-      status: legacy?.status, updated_at: reviewed.created_at,
-    });
-  }
+  const fileDetails = view === "core"
+    ? { folders: [], fileRecords: [], fileVersions: [] }
+    : await readPlatformFileDetails(db, account, languages, readableProductionVersions, rawFiles);
   const recycledFiles =
     account.access === "project"
       ? (
@@ -2976,54 +3104,21 @@ export async function getPlatformData(email: string) {
       .bind(accountRow.id)
       .all<Record<string, unknown>>()
   ).results;
-  const projectRequests =
-    account.access === "project"
-      ? (
-          await db
-            .prepare(
-              `SELECT request.*, (${directProjectRequestEditableSql("request")}) AS direct_editable, c.name AS client_name, sales.name AS sales_name FROM project_requests request JOIN clients c ON c.id = request.client_id LEFT JOIN accounts sales ON sales.email = request.sales_email WHERE request.deleted_at IS NULL AND (${visibleRequestSql("request")}) AND (request.pm_email = ? OR request.pm_email IS NULL) ORDER BY request.updated_at DESC`,
-            )
-            .bind(account.email)
-            .all<Record<string, unknown>>()
-        ).results
-      : account.access === "client"
-        ? (
-            await db
-              .prepare(
-                `SELECT request.*, c.name AS client_name FROM project_requests request JOIN clients c ON c.id = request.client_id WHERE request.deleted_at IS NULL AND (${visibleRequestSql("request")}) AND request.sales_email = ? ORDER BY request.updated_at DESC`,
-              )
-              .bind(account.email)
-              .all<Record<string, unknown>>()
-          ).results
-        : [];
+  const requestAccessClause = workspaceRequestScope(account);
+  const projectRequests = requestAccessClause ? (await db.prepare(
+    `SELECT request.*, ${account.access === "project" ? `(${directProjectRequestEditableSql("request")}) AS direct_editable,` : ""} c.name AS client_name${account.access === "project" ? ", sales.name AS sales_name" : ""}
+       FROM project_requests request JOIN clients c ON c.id = request.client_id
+       ${account.access === "project" ? "LEFT JOIN accounts sales ON sales.email = request.sales_email" : ""}
+      WHERE ${requestAccessClause.sql} ORDER BY request.updated_at DESC`,
+  ).bind(...requestAccessClause.values).all<Record<string, unknown>>()).results : [];
   await projectReadableDeseretRequirements(db, projectRequests, "project_id", "requirements", true);
-  const projectRequestRevisions =
-    account.access === "project"
-      ? (
-          await db
-            .prepare(
-              `SELECT revision.*, request.project_id AS project_id, account.name AS submitted_by_name FROM project_request_revisions revision JOIN project_requests request ON request.id = revision.request_id LEFT JOIN accounts account ON account.email = revision.submitted_by WHERE request.deleted_at IS NULL AND (${visibleRequestSql("request")}) AND (request.pm_email = ? OR request.pm_email IS NULL) ORDER BY revision.created_at DESC`,
-            )
-            .bind(account.email)
-            .all<Record<string, unknown>>()
-        ).results
-      : account.access === "client"
-        ? (
-            await db
-              .prepare(
-                `SELECT revision.*, request.project_id AS project_id, account.name AS submitted_by_name FROM project_request_revisions revision JOIN project_requests request ON request.id = revision.request_id LEFT JOIN accounts account ON account.email = revision.submitted_by WHERE request.deleted_at IS NULL AND (${visibleRequestSql("request")}) AND request.sales_email = ? ORDER BY revision.created_at DESC`,
-              )
-              .bind(account.email)
-              .all<Record<string, unknown>>()
-          ).results
-        : [];
+  const projectRequestRevisions = requestAccessClause ? (await db.prepare(
+    `SELECT revision.*, request.project_id AS project_id, account.name AS submitted_by_name
+       FROM project_request_revisions revision JOIN project_requests request ON request.id = revision.request_id
+       LEFT JOIN accounts account ON account.email = revision.submitted_by
+      WHERE ${requestAccessClause.sql} ORDER BY revision.created_at DESC`,
+  ).bind(...requestAccessClause.values).all<Record<string, unknown>>()).results : [];
   await projectReadableDeseretRequirements(db, projectRequestRevisions, "project_id", "requirements", true);
-  const requestAccessClause =
-    account.access === "project"
-      ? { sql: `request.deleted_at IS NULL AND (${visibleRequestSql("request")}) AND (request.pm_email = ? OR request.pm_email IS NULL)`, values: [account.email] }
-      : account.access === "client"
-        ? { sql: `request.deleted_at IS NULL AND (${visibleRequestSql("request")}) AND request.sales_email = ?`, values: [account.email] }
-        : null;
   const projectRequestDocuments = requestAccessClause
     ? (
         await db
@@ -3060,7 +3155,7 @@ export async function getPlatformData(email: string) {
             .all<Record<string, unknown>>()
         ).results;
   const accounts =
-    account.access === "system" ? await getManagedAccounts(account.email) : [];
+    account.access === "system" ? await getManagedAccounts(account.email, db) : [];
   const team =
     ["project", "system"].includes(account.access)
       ? (
@@ -3079,35 +3174,38 @@ export async function getPlatformData(email: string) {
               .all<Record<string, unknown>>()
           ).results
         : [];
-  const assetCollections = ["project", "production"].includes(account.access)
-    ? (
-        await db
-          .prepare(
-            `SELECT collection.*, creator.name AS creator_name, final_file.display_name AS final_name, final_file.file_kind AS final_kind, final_file.current_version_id AS final_version_id, version.mime_type AS final_mime_type, version.size_bytes AS final_size_bytes, storage.object_key AS final_object_key, preview.object_key AS thumbnail_object_key, preview.width AS thumbnail_width, preview.height AS thumbnail_height, preview.updated_at AS thumbnail_updated_at, (SELECT COUNT(*) FROM asset_collection_files member WHERE member.collection_id = collection.id AND member.relation_type = 'source') AS source_count FROM asset_collections collection LEFT JOIN accounts creator ON creator.email = collection.created_by LEFT JOIN aigc_files final_file ON final_file.id = collection.final_file_id AND final_file.deleted_at IS NULL LEFT JOIN aigc_file_versions version ON version.id = final_file.current_version_id LEFT JOIN aigc_storage_objects storage ON storage.id = version.storage_object_id LEFT JOIN aigc_file_previews preview ON preview.file_version_id = version.id WHERE collection.status = 'active' ORDER BY collection.updated_at DESC`,
-          )
-          .all<Record<string, unknown>>()
-      ).results
+  const libraryVisible = ["project", "production"].includes(account.access);
+  const assetCollections = libraryVisible
+    ? (await db.prepare(`${view === "core" ? cardSelect.replace("SELECT collection.*", "SELECT COUNT(*) OVER () AS visible_total, collection.*") : cardSelect} WHERE ${activeAsset} ORDER BY collection.updated_at DESC, collection.id ${view === "core" ? "LIMIT 24" : ""}`).all<Record<string, unknown>>()).results
     : [];
-  const assetCollectionFiles = ["project", "production"].includes(
-    account.access,
-  )
-    ? (
-        await db
-          .prepare(
-            `SELECT member.*, file.display_name, file.file_kind, file.current_version_id, file.folder_id, file.status, file.created_by AS file_created_by, creator.name AS creator_name, version.original_name, version.db_file_name, version.mime_type, version.size_bytes, version.created_at AS file_created_at, storage.object_key, preview.object_key AS thumbnail_object_key, preview.width AS thumbnail_width, preview.height AS thumbnail_height, preview.updated_at AS thumbnail_updated_at FROM asset_collection_files member JOIN aigc_files file ON file.id = member.file_id LEFT JOIN accounts creator ON creator.email = file.created_by LEFT JOIN aigc_file_versions version ON version.id = file.current_version_id LEFT JOIN aigc_storage_objects storage ON storage.id = version.storage_object_id LEFT JOIN aigc_file_previews preview ON preview.file_version_id = version.id WHERE file.deleted_at IS NULL ORDER BY member.created_at DESC`,
-          )
-          .all<Record<string, unknown>>()
-      ).results
+  const visibleAssetCount = Number(assetCollections[0]?.visible_total || 0);
+  for (const collection of assetCollections) delete collection.visible_total;
+  const assetCollectionFiles = view === "core" ? await readAssetPreviews(db,assetCollections) : libraryVisible
+    ? (await db.prepare(`${memberSelect} JOIN asset_collections collection ON collection.id=member.collection_id WHERE ${activeAsset} AND ${liveAssetFile("file")} ORDER BY member.created_at DESC, member.id`).all<Record<string, unknown>>()).results
     : [];
-  const assetLineage = ["project", "production"].includes(account.access)
-    ? (
-        await db
-          .prepare(
-            `SELECT lineage.*, output.display_name AS output_name, source.display_name AS source_name, output_version.version_number AS output_version_number, source_version.version_number AS source_version_number FROM asset_lineage lineage JOIN aigc_files output ON output.id = lineage.output_file_id JOIN aigc_files source ON source.id = lineage.source_asset_id LEFT JOIN aigc_file_versions output_version ON output_version.id = lineage.output_version_id LEFT JOIN aigc_file_versions source_version ON source_version.id = lineage.source_version_id WHERE (output.source = 'internal' OR EXISTS (SELECT 1 FROM language_projects lifecycle_task JOIN projects p ON p.id = lifecycle_task.project_id WHERE lifecycle_task.id = output.language_project_id AND ${visibleProjectSql("p")})) ORDER BY lineage.created_at DESC`,
-          )
-          .all<Record<string, unknown>>()
-      ).results
+  const assetLineageRows = libraryVisible
+    ? (await db.prepare(`SELECT lineage.*, output.display_name AS output_name, source.display_name AS source_name,
+        output_version.version_number AS output_version_number, source_version.version_number AS source_version_number,
+        output.source AS lineage_output_source
+      FROM asset_lineage lineage
+      JOIN aigc_files output ON output.id=lineage.output_file_id
+      JOIN aigc_file_versions output_version ON output_version.id=lineage.output_version_id AND output_version.file_id=output.id
+      JOIN aigc_files source ON source.id=lineage.source_asset_id
+      LEFT JOIN aigc_file_versions source_version ON source_version.id=lineage.source_version_id AND source_version.file_id=source.id
+      WHERE ${liveLogicalFileSql("output")} AND ${liveAssetFile("source")}
+        AND ${businessUnlockedSql("file", "output.id")} AND ${businessUnlockedSql("file", "source.id")}
+        AND ${businessUnlockedSql("version", "output_version.id")} AND ${businessUnlockedSql("version", "source_version.id")}
+        AND (lineage.source_version_id IS NULL OR source_version.id IS NOT NULL)
+        AND NOT EXISTS (SELECT 1 FROM project_files pf WHERE pf.id=output_version.id AND (pf.deleted_at IS NOT NULL OR pf.status='deleted'))
+        AND (output.source='internal' OR EXISTS (
+          SELECT 1 FROM language_projects task JOIN projects p ON p.id=task.project_id
+          WHERE task.id=output.language_project_id AND ${visibleProjectSql("p")}
+          AND ${businessUnlockedSql("language", "task.id")} AND ${businessUnlockedSql("video", "task.video_id")}))
+      ORDER BY lineage.created_at DESC`).all<Record<string, unknown>>()).results
     : [];
+  const assetLineage = assetLineageRows.filter(row => !readableProductionVersions ||
+    row.lineage_output_source === "internal" || readableProductionVersions.has(String(row.output_version_id)));
+  for (const row of assetLineage) delete row.lineage_output_source;
   const assignmentHistory =
     account.access === "project"
       ? (
@@ -3224,7 +3322,7 @@ export async function getPlatformData(email: string) {
   const canReadDelivery = Boolean(hubspotRole === "client" && capabilities["delivery.manage"]);
   const canReadHubspot = canReadIntake || canReadDelivery;
   const hubspot = canReadHubspot && (hubspotRole === "client" || hubspotRole === "project") && process.env.HUBSPOT_ENABLED==="1"
-    ? await hubSpotPlatformSummary(env.DB,{email:account.email,role:hubspotRole,guards:[
+    ? await hubSpotPlatformSummary(native ?? env.DB,{email:account.email,role:hubspotRole,guards:[
         ...(canReadIntake ? [await mutationAuthority(db,account,hubspotRole === "client" ? "requests.create" : "projects.manage")] : []),
         ...(canReadDelivery ? [await mutationAuthority(db,account,"delivery.manage")] : [])]},
       canReadIntake ? clients.map(c=>String(c.id)) : [],capabilities["integrations.hubspot.bind"],readHubSpotConfig(),
@@ -3232,6 +3330,11 @@ export async function getPlatformData(email: string) {
     : undefined;
   return {
     account,
+    ...(observed ? {
+      coreToken: observed.state.coreToken,
+      filesToken: observed.state.filesToken,
+      scopeToken: await workspaceScopeToken(account, accountRow.management_revision, capabilities, projects, languages, observed.productionFolderScope, observed.businessScope),
+    } : {}),
     ...(hubspot ? {hubspot} : {}),
     nameTranslations,
     permissions: {
@@ -3282,9 +3385,7 @@ export async function getPlatformData(email: string) {
     languages,
     standards,
     files: readableProductionVersions ? files.filter(file => readableProductionVersions.has(String(file.id))) : files,
-    folders,
-    fileRecords: readableProductionVersions ? fileRecords.filter(file => file.source === "internal" || readableProductionVersions.has(String(file.current_version_id))) : fileRecords,
-    fileVersions: readableProductionVersions ? fileVersions.filter(file => file.source === "internal" || readableProductionVersions.has(String(file.id))) : fileVersions,
+    ...fileDetails,
     pendingQuality,
     quality,
     customerFeedback,
@@ -3316,6 +3417,7 @@ export async function getPlatformData(email: string) {
     checkpointEnvironments,
     editorWorkspace,
     assetCollections,
+    ...(observed && libraryVisible ? {assetLibrary: {total:visibleAssetCount,revision:observed.assetLibrary.revision}} : {}),
     assetCollectionFiles,
     assetLineage,
     audit,
@@ -3333,15 +3435,91 @@ export async function getPlatformData(email: string) {
   };
 }
 
-export async function getWorkspaceSyncState(email: string) {
-  const account = await getAccount(email);
-  if (!account) return null;
+export async function getWorkspaceSyncState(email: string, view: "core" | "all" = "all") {
   const db = database();
-  const accountRow = await db
-    .prepare(`SELECT id, management_revision FROM accounts WHERE email = ?`)
-    .bind(account.email)
-    .first<{ id: string; management_revision: number }>();
-  if (!accountRow) return null;
+  const read = async (reader: Database) => {
+    const account = await getAccount(email, reader);
+    if (!account || account.mustChangePassword) return null;
+    const accountRow = await reader.prepare("SELECT id, management_revision FROM accounts WHERE email = ?")
+      .bind(account.email).first<{id: string; management_revision: number}>();
+    if (!accountRow) return null;
+    const observed = await readWorkspaceSyncState(account, accountRow, await accountCapabilities(account, reader), view, reader);
+    return observed.state;
+  };
+  return db.readSnapshot ? db.readSnapshot(read) : read(db);
+}
+
+function workspaceMembershipStatements(db: Database, account: PublicAccount) {
+  const scope = projectScope(account);
+  const scopedLanguages = languageScope(account);
+  const restricted = ["client", "production", "quality"].includes(account.access);
+  const requests = workspaceRequestScope(account);
+  const clients = clientScope(account);
+  const maintenance = customerMaintenanceScope(account);
+  return [
+    ...(restricted ? [
+      db.prepare(`SELECT p.id FROM projects p WHERE ${scope.sql}`).bind(...scope.values),
+      db.prepare(`SELECT lp.id FROM language_projects lp JOIN projects p ON p.id=lp.project_id WHERE ${scopedLanguages.sql}`).bind(...scopedLanguages.values),
+    ] : []),
+    // Intake and customer rights can change without altering the actor or any task assignment.
+    // Use only IDs and ownership flags, so ordinary edits keep the same scope.
+    ...(requests ? [db.prepare(
+      `SELECT 'request' AS kind, request.id, 0 AS owned FROM project_requests request WHERE ${requests.sql}
+       UNION ALL
+       ${account.access === "project" ? `SELECT 'customer' AS kind, c.id, 1 AS owned FROM clients c
+         WHERE (${maintenance.sql}) AND ${clients.sql}
+       UNION ALL
+       SELECT 'project' AS kind, p.id, 1 AS owned FROM projects p
+         WHERE p.project_owner_email = ? AND ${scope.sql}` :
+       `SELECT 'customer' AS kind, c.id, CASE WHEN ${maintenance.sql} THEN 1 ELSE 0 END AS owned
+         FROM clients c WHERE ${clients.sql}`}
+       ORDER BY kind, id`,
+    ).bind(...requests.values, ...maintenance.values, ...clients.values, ...(account.access === "project" ? [account.email, ...scope.values] : []))] : []),
+    // Editor access to drafts inherits the task's shared-materials folder (02).
+    // A custom folder can move between areas without changing any project_file or task.
+    ...(account.access === "production" ? [db.prepare(
+      `SELECT folder.id, folder.parent_folder_id, folder.language_project_id, folder.folder_code, folder.deleted_at
+         FROM aigc_folders folder JOIN language_projects lp ON lp.id=folder.language_project_id
+         JOIN projects p ON p.id=lp.project_id
+        WHERE folder.node_type='custom' AND ${scopedLanguages.sql} ORDER BY folder.id`,
+    ).bind(...scopedLanguages.values)] : []),
+  ];
+}
+
+async function workspaceMembership(account: PublicAccount, rows: DatabaseResult[]) {
+  const restricted = ["client", "production", "quality"].includes(account.access);
+  const projects = restricted ? rows.shift()!.results : [];
+  const languages = restricted ? rows.shift()!.results : [];
+  const businessScope = account.access === "project" || account.access === "client" ? await sha256(JSON.stringify(rows.shift()!.results)) : "";
+  const productionFolderScope = account.access === "production" ? await sha256(JSON.stringify(rows.shift()!.results)) : "";
+  return {projects, languages, productionFolderScope, businessScope};
+}
+
+export async function getWorkspaceScopeState(email: string) {
+  const db = database();
+  const read = async (reader: Database) => {
+    const account = await getAccount(email, reader);
+    if (!account || account.mustChangePassword) return null;
+    const row = await reader.prepare("SELECT id, management_revision FROM accounts WHERE email = ?")
+      .bind(account.email).first<{management_revision:number}>();
+    if (!row) return null;
+    const capabilities = await accountCapabilities(account, reader);
+    const statements = workspaceMembershipStatements(reader, account);
+    const rows = statements.length ? await reader.batch(statements) : [];
+    const {projects, languages, productionFolderScope, businessScope} = await workspaceMembership(account, rows);
+    const scopeToken = await workspaceScopeToken(account, row.management_revision, capabilities, projects, languages, productionFolderScope, businessScope);
+    return {email: account.email, access: account.access, scopeToken};
+  };
+  return db.readSnapshot ? db.readSnapshot(read) : read(db);
+}
+
+async function readWorkspaceSyncState(
+  account: PublicAccount,
+  accountRow: { id: string; management_revision: number },
+  capabilities: PermissionMap,
+  view: "core" | "all",
+  db = database(),
+) {
   const scopedLanguages = languageScope(account);
   const scope = projectScope(account);
   const clients = clientScope(account);
@@ -3351,6 +3529,28 @@ export async function getWorkspaceSyncState(email: string) {
       : account.access === "client"
         ? { sql: "sales_email = ?", values: [account.email] }
         : { sql: "0 = 1", values: [] as string[] };
+  const libraryAccess = ["project", "production"].includes(account.access) ? 1 : 0;
+  const fileScope = `(${scopedLanguages.sql}) OR (? = 1 AND afile.source = 'internal')`;
+  const fileJoins = "LEFT JOIN language_projects lp ON lp.id=afile.language_project_id LEFT JOIN projects p ON p.id=lp.project_id";
+  const folderScope = `(${scope.sql}) OR (? = 1 AND folder.node_type LIKE 'library%')`;
+  // Project file versions are immutable; a count and version sum capture additions and removals
+  // without serializing every historical row and probing every historical thumbnail each poll.
+  const detailStatements = view === "all" ? [
+    db.prepare(`SELECT COUNT(*) AS item_count, COALESCE(SUM(version.version_number), 0) AS version_sum,
+                       COALESCE(MAX(version.created_at), '') AS last_created
+                  FROM aigc_file_versions version JOIN aigc_files afile ON afile.id=version.file_id
+                  ${fileJoins} WHERE ${fileScope}`).bind(...scopedLanguages.values, libraryAccess),
+    db.prepare(`SELECT COUNT(*) AS item_count, COALESCE(MAX(afile.updated_at), '') AS last_updated,
+                       COUNT(preview.file_version_id) AS previews, COALESCE(MAX(preview.updated_at), '') AS last_preview,
+                       COALESCE(SUM(CRC32(afile.updated_at)), 0) AS logical_changes
+                  FROM aigc_files afile ${fileJoins}
+                  LEFT JOIN aigc_file_previews preview ON preview.file_version_id=afile.current_version_id
+                 WHERE ${fileScope}`).bind(...scopedLanguages.values, libraryAccess),
+    db.prepare(`SELECT COUNT(*) AS item_count, COALESCE(MAX(folder.updated_at), '') AS last_updated,
+                       COALESCE(SUM(CRC32(folder.updated_at)), 0) AS folder_changes
+                  FROM aigc_folders folder LEFT JOIN projects p ON p.id=folder.project_id
+                 WHERE ${folderScope}`).bind(...scope.values, libraryAccess),
+  ] : [];
   const [
     auditResult,
     notificationResult,
@@ -3360,13 +3560,19 @@ export async function getWorkspaceSyncState(email: string) {
     clientResult,
     videoResult,
     languageResult,
-    fileResult,
-    folderResult,
+    recycledFilesResult,
+    recycledFoldersResult,
     checkpointResult,
     handoverResult,
     workspaceResult,
     translationResult,
     hubspotResult,
+    projectFileResult,
+    qualityResult,
+    deliveryResult,
+    collectionResult,
+    collectionFilesResult,
+    ...scopedResults
   ] = await db.batch([
     db
       .prepare(
@@ -3408,22 +3614,13 @@ export async function getWorkspaceSyncState(email: string) {
         `SELECT COUNT(*) AS item_count, COALESCE(MAX(lp.updated_at), '') AS max_updated_at, COALESCE(SUM(lp.revision), 0) AS revision_sum FROM language_projects lp JOIN projects p ON p.id = lp.project_id WHERE ${scopedLanguages.sql}`,
       )
       .bind(...scopedLanguages.values),
-    db
-      .prepare(
-        `SELECT COUNT(*) AS item_count, COALESCE(MAX(afile.updated_at), '') AS max_updated_at, COALESCE(MAX(version.created_at), '') AS max_version_at FROM aigc_files afile LEFT JOIN language_projects lp ON lp.id = afile.language_project_id LEFT JOIN projects p ON p.id = lp.project_id LEFT JOIN aigc_file_versions version ON version.file_id = afile.id WHERE (${scopedLanguages.sql}) OR (? = 1 AND afile.source = 'internal')`,
-      )
-      .bind(
-        ...scopedLanguages.values,
-        ["project", "production"].includes(account.access) ? 1 : 0,
-      ),
-    db
-      .prepare(
-        `SELECT COUNT(*) AS item_count, COALESCE(MAX(folder.updated_at), '') AS max_updated_at FROM aigc_folders folder LEFT JOIN projects p ON p.id = folder.project_id WHERE (${scope.sql}) OR (? = 1 AND folder.node_type LIKE 'library%')`,
-      )
-      .bind(
-        ...scope.values,
-        ["project", "production"].includes(account.access) ? 1 : 0,
-      ),
+    db.prepare(`SELECT COUNT(*) AS item_count, COALESCE(MAX(afile.deleted_at), '') AS last_deleted
+                  FROM aigc_files afile ${fileJoins} WHERE afile.deleted_at IS NOT NULL AND (${fileScope})`)
+      .bind(...scopedLanguages.values, libraryAccess),
+    db.prepare(`SELECT COUNT(*) AS item_count, COALESCE(MAX(folder.deleted_at), '') AS last_deleted
+                  FROM aigc_folders folder JOIN projects p ON p.id=folder.project_id
+                 WHERE folder.deleted_at IS NOT NULL AND folder.node_type='custom' AND ? = 'project' AND ${scope.sql}`)
+      .bind(account.access, ...scope.values),
     db
       .prepare(
         `SELECT COUNT(*) AS item_count, COALESCE(MAX(cp.updated_at), '') AS max_updated_at FROM production_checkpoints cp JOIN language_projects lp ON lp.id = cp.language_project_id JOIN projects p ON p.id = lp.project_id WHERE ${scopedLanguages.sql}`,
@@ -3443,30 +3640,46 @@ export async function getWorkspaceSyncState(email: string) {
     // UAT S2: HubSpot sync changes (new Project members, review flags, releases) reach open pages without a manual reload.
     // Scoped to visible customers; only counts and revision sums enter the hashed token.
     db.prepare(`SELECT COALESCE(SUM(h.kind = 'p'), 0) AS project_links, COALESCE(SUM(CASE WHEN h.kind = 'p' THEN h.revision ELSE 0 END), 0) AS project_revisions, COALESCE(SUM(h.kind = 't'), 0) AS ticket_links, COALESCE(SUM(CASE WHEN h.kind = 't' THEN h.revision ELSE 0 END), 0) AS ticket_revisions FROM (SELECT 'p' AS kind, client_id, revision FROM hubspot_project_links UNION ALL SELECT 't' AS kind, client_id, revision FROM hubspot_object_links) h JOIN clients c ON c.id = h.client_id WHERE ${clients.sql}`).bind(...clients.values),
+    // project_files supplies the core workflow/quality rows as well as the status of each detail version.
+    db.prepare(`SELECT COUNT(*) AS item_count,
+                       COALESCE(SUM(CRC32(pf.id || ':' || pf.status || ':' || pf.directory)), 0) AS file_changes
+                  FROM project_files pf JOIN language_projects lp ON lp.id=pf.language_project_id
+                  JOIN projects p ON p.id=pf.project_id WHERE ${scopedLanguages.sql}`).bind(...scopedLanguages.values),
+    db.prepare(`SELECT COUNT(*) AS item_count, COALESCE(SUM(qr.report_revision), 0) AS report_revisions
+                  FROM quality_rounds qr JOIN language_projects lp ON lp.id=qr.language_project_id
+                  JOIN projects p ON p.id=qr.project_id WHERE ${scopedLanguages.sql} AND ? <> 'client'`).bind(...scopedLanguages.values, account.access),
+    db.prepare(`SELECT COUNT(*) AS item_count, COALESCE(MAX(d.delivered_at), '') AS last_delivery, COALESCE(SUM(CRC32(d.status)), 0) AS delivery_changes
+                  FROM deliveries d LEFT JOIN language_projects lp ON lp.id=d.language_project_id
+                  JOIN projects p ON p.id=d.project_id WHERE ${scopedLanguages.sql}`).bind(...scopedLanguages.values),
+    db.prepare(`SELECT COUNT(*) AS item_count, COALESCE(SUM(revision), 0) AS revisions, (SELECT COALESCE(SUM(CRC32(CONCAT(COALESCE(folder.updated_at,''),COALESCE(folder.deleted_at,'')))),0)
+                    FROM aigc_folders folder WHERE folder.node_type LIKE 'library%') AS library_folders
+                  FROM asset_collections WHERE ? IN ('project', 'production')`).bind(account.access),
+    db.prepare(`SELECT COUNT(*) AS item_count,
+                       COALESCE(SUM(CRC32(afile.updated_at)), 0) AS member_changes, COALESCE(MAX(preview.updated_at), '') AS last_preview
+                  FROM asset_collection_files member JOIN aigc_files afile ON afile.id=member.file_id
+                  LEFT JOIN aigc_file_previews preview ON preview.file_version_id=afile.current_version_id
+                 WHERE afile.deleted_at IS NULL AND ? IN ('project', 'production')`).bind(account.access),
+    ...workspaceMembershipStatements(db, account),
+    ...detailStatements,
   ]);
   const firstRow = (result: DatabaseResult<unknown>) =>
     (result.results?.[0] ?? {}) as Record<string, unknown>;
-  const token = await sha256(
-    JSON.stringify([
-      account.access, accountRow.management_revision,
-      firstRow(auditResult),
-      firstRow(notificationResult),
-      firstRow(projectResult),
-      firstRow(requestResult),
-      firstRow(requestAnalysisResult),
-      firstRow(clientResult),
-      firstRow(videoResult),
-      firstRow(languageResult),
-      firstRow(fileResult),
-      firstRow(folderResult),
-      firstRow(checkpointResult),
-      firstRow(handoverResult),
-      firstRow(workspaceResult),
-      firstRow(translationResult),
-      firstRow(hubspotResult),
-    ]),
-  );
-  return { token };
+  const {projects, languages, productionFolderScope, businessScope} = await workspaceMembership(account, scopedResults);
+  const scopeToken = await workspaceScopeToken(account, accountRow.management_revision, capabilities, projects, languages, productionFolderScope, businessScope);
+  // Names in directory rows and file versions follow their project, video, task and client.
+  const shared = [scopeToken, firstRow(clientResult), firstRow(projectResult), firstRow(videoResult),
+    firstRow(languageResult), firstRow(projectFileResult), firstRow(checkpointResult), firstRow(handoverResult)];
+  const coreToken = await sha256(JSON.stringify([...shared, firstRow(auditResult), firstRow(notificationResult),
+    firstRow(requestResult), firstRow(requestAnalysisResult), firstRow(workspaceResult),
+    firstRow(translationResult), firstRow(hubspotResult), firstRow(qualityResult),
+    firstRow(deliveryResult), firstRow(collectionResult), firstRow(collectionFilesResult),
+    firstRow(recycledFilesResult), firstRow(recycledFoldersResult)]));
+  const assetLibrary = {revision: await sha256(JSON.stringify([firstRow(collectionResult), firstRow(collectionFilesResult)]))};
+  if (view === "core") return { state: { coreToken, scopeToken }, productionFolderScope, businessScope, assetLibrary };
+  const fileRows = scopedResults.map(firstRow);
+  const filesToken = await sha256(JSON.stringify([...shared, ...fileRows]));
+  const token = await sha256(JSON.stringify([coreToken, filesToken]));
+  return { state: { token, coreToken, filesToken, scopeToken }, productionFolderScope, businessScope, assetLibrary };
 }
 
 function safePart(value: string) {
@@ -5634,8 +5847,8 @@ function salesFinalGuard(projectId: string, taskId: string, fileId: string, stag
   };
 }
 
-async function fileRecord(fileId: string) {
-  return database()
+async function fileRecord(fileId: string, db = database()) {
+  return db
     .prepare(
       `SELECT pf.*, logical.id AS logical_file_id, logical.created_by AS logical_created_by,
         logical.folder_id AS logical_folder_id, logical.current_version_id AS logical_current_version_id,
@@ -5676,15 +5889,9 @@ async function streamStoredObject(
   return proxyFileResponse(bucket, objectKey, originalName, download, rangeHeader, contentType, cacheControl);
 }
 
-export async function streamProjectFile(
-  actorEmail: string,
-  fileId: string,
-  download: boolean,
-  rangeHeader: string | null = null,
-  thumbnail = false,
-) {
-  const actor = await getAccount(actorEmail);
-  const file = await fileRecord(fileId);
+async function authorizedProjectFile(db: Database, actorEmail: string, fileId: string) {
+  const actor = await getAccount(actorEmail, db);
+  const file = await fileRecord(fileId, db);
   const libraryAccess =
     actor && file?.source === "internal" && canReadLibrary(actor);
   const salesFinalAccess =
@@ -5697,15 +5904,29 @@ export async function streamProjectFile(
     ].includes(String(file?.status));
   if (!actor || !file || file.deleted_at) throw new PublicError("File is not available.");
   if (!libraryAccess) {
-    const inLanguage = await canAccessLanguage(actor, String(file.language_project_id));
+    const inLanguage = await canAccessLanguage(actor, String(file.language_project_id), db);
     const inArea = actor.access === "quality" ? qualityFileVisible(file)
       : salesFinalAccess || folderAreaVisible(actor, `/${String(file.directory ?? "")}`);
     if (actor.access === "production") {
-      const ordinaryRead = inLanguage && inArea && (await productionReadableVersionIds(database(), actor.email, fileId)).has(fileId);
-      if (!ordinaryRead && !(await deseretHandoverFiles(database(), actor.email, String(file.project_id), { versionId: fileId })).length)
+      const ordinaryRead = inLanguage && inArea && (await productionReadableVersionIds(db, actor.email, fileId)).has(fileId);
+      if (!ordinaryRead && !(await deseretHandoverFiles(db, actor.email, String(file.project_id), { versionId: fileId })).length)
         throw new PublicError("File is not available.", 404);
     } else if (!inLanguage || !inArea) throw new PublicError("File is not available.");
   }
+  return file;
+}
+
+export async function streamProjectFile(
+  actorEmail: string,
+  fileId: string,
+  download: boolean,
+  rangeHeader: string | null = null,
+  thumbnail = false,
+) {
+  const db = database();
+  const authorize = (reader: Database) => authorizedProjectFile(reader, actorEmail, fileId);
+  const file = db.readSnapshot ? await db.readSnapshot(authorize) : await authorize(db);
+  // The deletion operation lease remains active, but Wasabi I/O never holds the SQL snapshot.
   if (thumbnail) {
     if (!file.thumbnail_object_key && String(file.mime_type).startsWith("image/") && file.object_key)
       return streamStoredObject(

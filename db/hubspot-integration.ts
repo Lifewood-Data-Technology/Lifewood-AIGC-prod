@@ -1,3 +1,4 @@
+import type { NativeReader } from "./database";
 import { randomUUID } from "node:crypto";
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { hubspotSql as sql } from "./hubspot-sql.ts";
@@ -27,7 +28,7 @@ export interface HubSpotTicket {
 }
 export interface HubSpotDatabase {transaction<T>(work:(c:PoolConnection)=>Promise<T>):Promise<T>}
 type Bind=string|number|Buffer|null;
-export async function hsRows(c:PoolConnection,statement:string,...values:Bind[]) {
+export async function hsRows(c:NativeReader,statement:string,...values:Bind[]) {
   return (await c.execute<RowDataPacket[]>(statement,values))[0];
 }
 export async function hsWrite(c:PoolConnection,statement:string,...values:Bind[]) {

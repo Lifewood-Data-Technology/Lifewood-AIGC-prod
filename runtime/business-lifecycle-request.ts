@@ -98,8 +98,15 @@ async function admittedBusinessLifecycleResponse(request: Request, db: Database,
         }
       }
     }
-    const scopes = await resolveInputs(db, inputs, writes);
-    await assertBusinessAvailable(db, scopes);
+    const admission = async (reader: Database) => {
+      const selected = await resolveInputs(reader, inputs, writes);
+      await assertBusinessAvailable(reader, selected);
+      return selected;
+    };
+    // Scope discovery only reads. The following guarded write still acquires a fresh
+    // operation lease before the handler can read or sign a stored object.
+    const fileRead = request.method === "GET" && url.pathname === "/api/files";
+    const scopes = fileRead && db.readSnapshot ? await db.readSnapshot(admission) : await admission(db);
     // Media may generate a thumbnail; workspace reads may repair system folders.
     // Both must finish before a deletion is allowed to freeze its inventory.
     const mayWriteOnRead = ["/api/files", "/api/public-file", "/api/production-workspace"].includes(url.pathname);
