@@ -3366,6 +3366,7 @@ export async function getWorkspaceSyncState(email: string) {
     handoverResult,
     workspaceResult,
     translationResult,
+    hubspotResult,
   ] = await db.batch([
     db
       .prepare(
@@ -3439,6 +3440,9 @@ export async function getWorkspaceSyncState(email: string) {
       )
       .bind(account.email),
     db.prepare(`SELECT COUNT(*) AS item_count, COALESCE(MAX(translation.updated_at), '') AS max_updated_at FROM business_name_translations translation LEFT JOIN project_requests request ON translation.entity_kind = 'request' AND request.id = translation.entity_id LEFT JOIN project_videos pv ON translation.entity_kind = 'video' AND pv.id = translation.entity_id LEFT JOIN projects p ON p.id = CASE WHEN translation.entity_kind = 'project' THEN translation.entity_id ELSE pv.project_id END LEFT JOIN clients c ON translation.entity_kind IN ('client', 'client_legal', 'contact') AND c.id = translation.entity_id WHERE (translation.entity_kind IN ('project', 'video') AND (${scope.sql})) OR (translation.entity_kind = 'request' AND (${requestWhere.sql.replaceAll("sales_email", "request.sales_email")})) OR (translation.entity_kind IN ('client', 'client_legal', 'contact') AND c.id IS NOT NULL AND (${clients.sql}))`).bind(...scope.values, ...requestWhere.values, ...clients.values),
+    // UAT S2: HubSpot sync changes (new Project members, review flags, releases) reach open pages without a manual reload.
+    // Scoped to visible customers; only counts and revision sums enter the hashed token.
+    db.prepare(`SELECT COALESCE(SUM(h.kind = 'p'), 0) AS project_links, COALESCE(SUM(CASE WHEN h.kind = 'p' THEN h.revision ELSE 0 END), 0) AS project_revisions, COALESCE(SUM(h.kind = 't'), 0) AS ticket_links, COALESCE(SUM(CASE WHEN h.kind = 't' THEN h.revision ELSE 0 END), 0) AS ticket_revisions FROM (SELECT 'p' AS kind, client_id, revision FROM hubspot_project_links UNION ALL SELECT 't' AS kind, client_id, revision FROM hubspot_object_links) h JOIN clients c ON c.id = h.client_id WHERE ${clients.sql}`).bind(...clients.values),
   ]);
   const firstRow = (result: DatabaseResult<unknown>) =>
     (result.results?.[0] ?? {}) as Record<string, unknown>;
@@ -3459,6 +3463,7 @@ export async function getWorkspaceSyncState(email: string) {
       firstRow(handoverResult),
       firstRow(workspaceResult),
       firstRow(translationResult),
+      firstRow(hubspotResult),
     ]),
   );
   return { token };

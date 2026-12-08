@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import type {PoolConnection} from "mysql2/promise";
 import {hubspotSql as sql} from "../db/hubspot-sql.ts";
 import {applyHubSpotLifecycle,ingestHubSpotTicket,type HubSpotConfig,type HubSpotTicket} from "../db/hubspot-integration.ts";
-import {hubspotProjectSql as psql,ingestHubSpotProject,projectLanguages,type HubSpotProject} from "../db/hubspot-project.ts";
+import {hubspotProjectSql as psql,ingestHubSpotProject,projectLanguages,projectReviewChanges,type HubSpotProject} from "../db/hubspot-project.ts";
 import {pollProjects} from "../runtime/hubspot-sync.ts";
 import {createHubSpotTransport,readHubSpotConfig} from "../runtime/hubspot-transport.ts";
 import {hubspotProjectPipelineId,hubspotProjectStageIds,hubspotStageIds} from "../lib/hubspot-contract.ts";
@@ -478,4 +478,23 @@ test("an unknown Project association keeps an earlier ownership change, so moved
   assert.ok(written,"the read was stored");
   assert.ok(JSON.parse(String(link.intake_flags_json)).includes("ownership_changed"));
   assert.equal(link.sync_state,"pending_review");
+});
+
+test("UAT S2-B8 review changes list only the Project inputs that differ, and tolerate missing or broken snapshots",()=>{
+  const conflict=JSON.stringify({base:{properties:{hs_name:"A",hs_target_due_date:"2027-01-06T00:00:00Z",language:"English",hs_lastmodifieddate:"1"}},
+    remote:{properties:{hs_name:"A",hs_target_due_date:"2027-01-13T00:00:00Z",language:"English;Mandarin Chinese",hs_description:"",hs_lastmodifieddate:"2"}}});
+  assert.deepEqual(projectReviewChanges(conflict),[
+    {field:"hs_target_due_date",before:"2027-01-06T00:00:00Z",after:"2027-01-13T00:00:00Z"},
+    {field:"language",before:"English",after:"English;Mandarin Chinese"}]);
+  assert.deepEqual(projectReviewChanges(null),[]);
+  assert.deepEqual(projectReviewChanges("{"),[]);
+  assert.deepEqual(projectReviewChanges(JSON.stringify({remote:{properties:{}}})),[]);
+});
+
+test("UAT S2: the workspace sync token covers HubSpot links of visible customers, so open pages reload after a sync",async()=>{
+  const {readFileSync}=await import("node:fs");
+  const source=readFileSync(new URL("../db/backend.ts",import.meta.url),"utf8");
+  const body=source.slice(source.indexOf("export async function getWorkspaceSyncState"),source.indexOf("function safePart"));
+  assert.match(body,/FROM hubspot_project_links UNION ALL SELECT 't' AS kind, client_id, revision FROM hubspot_object_links\) h JOIN clients c ON c\.id = h\.client_id WHERE \$\{clients\.sql\}`\)\.bind\(\.\.\.clients\.values\)/);
+  assert.match(body,/firstRow\(hubspotResult\)/);
 });

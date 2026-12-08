@@ -4,7 +4,7 @@ import type { HubSpotAction, HubSpotLinkSummary, HubSpotPlatformSummary, HubSpot
 import { describeHubSpotTicket, hubspotProjectStageName, hubspotStageName } from "../lib/hubspot-contract";
 import { hubspotSql as sql } from "./hubspot-sql";
 import { hubspotProjectSql as psql } from "./hubspot-project-sql";
-import { pendingProjectTickets } from "./hubspot-project";
+import { pendingProjectTickets, projectReviewChanges } from "./hubspot-project";
 import { canResolveTicketDiff, visibleLink, type Actor, recheck } from "./hubspot-api-access";
 import { PublicError } from "../lib/security-controls";
 
@@ -120,6 +120,7 @@ export async function hubSpotPlatformSummary(db:HubSpotDatabase,actor:Actor,clie
           ticketCount:Array.isArray(raw.ticketIds)?raw.ticketIds.length:0,revision:Number(row.revision),
           ticketIds:!hideRemote && Array.isArray(raw.ticketIds)?raw.ticketIds.map(String):[],
           pendingTicketIds:!hideRemote && row.project_id?await pendingProjectTickets(c,row):[],
+          ...(!hideRemote && row.sync_state==="pending_review" ? {reviewChanges:projectReviewChanges(row.conflict_snapshot_json)} : {}),
           outbound:row.op?{op:row.op,state:String(row.op_state),resultCode:row.op_result_code??null}:null});
       }
     }

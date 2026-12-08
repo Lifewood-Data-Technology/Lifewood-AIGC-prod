@@ -1029,4 +1029,24 @@ describe("HubSpot Project intake", () => {
     assert.ok(waiting, "awaiting tickets are collapsed under their own heading");
     assert.doesNotMatch(text(), /资料待补齐的 HubSpot 工单/);
   });
+  it("UAT S2-B1: a bind refusal names its actual reason instead of a generic conflict", () => {
+    assert.match(P.hubspotBindRefusalText("zh", "TICKET_NOT_IN_PROJECT", "77"), /#77 不属于本项目关联的 HubSpot 项目/);
+    assert.match(P.hubspotBindRefusalText("en", "TICKET_LANGUAGE_MISMATCH", "77"), /language of HubSpot #77 differs/);
+    assert.match(P.hubspotBindRefusalText("zh", "TICKET_OUT_OF_SCOPE", "77"), /同步范围/);
+    assert.match(P.hubspotBindRefusalText("zh", "HUBSPOT_CONFLICT", "77"), /存在冲突/);
+    assert.match(P.hubspotBindRefusalText("en", undefined, "77"), /conflicts/);
+  });
+  it("UAT S2-B8: a Project under review lists what HubSpot changed before the PM keeps the local version", async () => {
+    const link = { id: "pl", externalProjectId: "5001", requestId: "r1", projectId: "p1", clientId: "c1", name: "Synthetic project", stage: "Planning",
+      syncState: "pending_review", flags: ["remote_changed_after_acceptance"], externalDueDate: "2027-01-13", languages: "English", ticketCount: 0, revision: 5,
+      ticketIds: [], pendingTicketIds: [], outbound: null,
+      reviewChanges: [{ field: "hs_target_due_date", before: "2027-01-06T00:00:00Z", after: "2027-01-13T00:00:00Z" }, { field: "hs_description", before: null, after: "New brief" }] };
+    const summary = { mode: "readonly_poll", createEnabled: false, completedWriteback: false, actions: ["sync", "bind"], links: [], projectLinks: [link] } as unknown as import("../lib/hubspot-contract.ts").HubSpotPlatformSummary;
+    await render(React.createElement(P.HubSpotProjectLinks, { summary, project: { id: "p1", client_id: "c1", pm_email: "pm@example.test" }, languages: [], locale: "zh", refresh: () => {}, accountEmail: "pm@example.test" }));
+    const list = document.querySelector(".hs-review-changes");
+    assert.ok(list, "the changed fields are listed");
+    assert.match(list!.textContent ?? "", /截止日期2027-01-06 → 2027-01-13/);
+    assert.match(list!.textContent ?? "", /项目描述（空） → New brief/);
+    assert.match(text(), /已核对，保留本地内容并继续同步/);
+  });
 });

@@ -157,6 +157,8 @@ export interface HubSpotProjectLinkSummary {
   readonly ticketIds:string[];
   /** Existing Tickets neither linked nor released: while any remain, AIGC creates no Ticket for the project. */
   readonly pendingTicketIds:string[];
+  /** Under review: the Project inputs HubSpot changed since the reviewed base (hidden after an ownership change). */
+  readonly reviewChanges?:{field:"hs_name"|"hs_description"|"hs_target_due_date"|"language";before:string|null;after:string|null}[];
   /** Single-slot Project write (S4 completion, S5 Deseret creation); null when none was queued. */
   readonly outbound:{op:"project_create"|"project_complete";state:string;resultCode:string|null}|null;
 }

@@ -25,6 +25,16 @@ const projectInputKeys=["hs_name","hs_description","hs_target_due_date","languag
 export function projectInputsChanged(a:HubSpotProject|undefined,b:HubSpotProject) {
   return projectInputKeys.filter(k=>!a?.properties || Object.hasOwn(a.properties,k)!==Object.hasOwn(b.properties,k) || a.properties[k]!==b.properties[k]);
 }
+/** UAT S2-B8: the Project inputs that differ between the reviewed base and the latest remote, so a PM sees what changed. */
+export function projectReviewChanges(conflictJson:unknown) {
+  if(typeof conflictJson!=="string" || !conflictJson) return [];
+  let snapshot:{base?:{properties?:Record<string,unknown>};remote?:{properties?:Record<string,unknown>}};
+  try {snapshot=JSON.parse(conflictJson)} catch {return []}
+  const before=snapshot?.base?.properties,after=snapshot?.remote?.properties;
+  if(!before || !after) return [];
+  const text=(value:unknown)=>typeof value==="string" && value!=="" ? value : null;
+  return projectInputKeys.filter(k=>text(before[k])!==text(after[k])).map(field=>({field,before:text(before[field]),after:text(after[field])}));
+}
 export function safeProject(project:HubSpotProject) {
   const keys=[...hubspotProjectPropertyNames,"hs_lastmodifieddate","aigc_project_id"];
   const properties=Object.fromEntries(keys.filter(k=>Object.hasOwn(project.properties,k)).map(k=>[k,project.properties[k]]));

@@ -253,3 +253,8 @@ td .hs-link-actions .row-action, .hs-link-actions .row-action { min-height: 30px
 .hs-candidates button.hs-pill { cursor: pointer; border: 1px solid var(--line, #d9ddd8); background: transparent; }
 .hs-candidates button.hs-pill[aria-pressed="true"] { border-color: currentColor; }
 .hs-warn-text { color: var(--warn, #744516); }
+/* UAT S2-B8: what HubSpot changed on a Project under review. */
+.hs-review-changes { margin: 6px 0 8px; display: grid; gap: 4px; font-size: 13px; }
+.hs-review-changes > div { display: grid; grid-template-columns: minmax(64px, max-content) 1fr; gap: 8px; }
+.hs-review-changes dt { color: var(--muted, inherit); }
+.hs-review-changes dd { margin: 0; overflow-wrap: anywhere; }

@@ -223,6 +223,13 @@ export function hubspotErrorText(locale: HubSpotLocale, status: number, message 
   if (status === 422 || status === 400) return pick(locale, "提交内容未通过校验，请核对后重试。", "The submission did not pass validation. Check it and try again.");
   return (message && localize?.(message)) || pick(locale, "操作未完成，请稍后重试。", "The action did not complete. Try again.");
 }
+/** UAT S2-B1: a bind refusal names its actual reason, so the PM knows what to correct; other conflicts keep the generic text. */
+export function hubspotBindRefusalText(locale: HubSpotLocale, code: string | undefined, ticketId: string) {
+  if (code === "TICKET_NOT_IN_PROJECT") return pick(locale, `HubSpot #${ticketId} 不属于本项目关联的 HubSpot 项目。请先在 HubSpot 中把该工单关联到这个项目，等同步后再查询。`, `HubSpot #${ticketId} does not belong to this project's HubSpot project. Associate it with that project in HubSpot, wait for sync, then look it up again.`);
+  if (code === "TICKET_LANGUAGE_MISMATCH") return pick(locale, `HubSpot #${ticketId} 的语种与所选语言任务不一致（或语种未映射）。请选择对应语种的任务，或先在 HubSpot 更正语种。`, `The language of HubSpot #${ticketId} differs from the selected language task (or is unmapped). Choose the matching task, or correct the language in HubSpot.`);
+  if (code === "TICKET_OUT_OF_SCOPE") return pick(locale, "本项目没有关联到同步范围内的 HubSpot 项目，不能补绑工单。", "This project is not linked to a HubSpot project in the sync scope, so tickets cannot be bound to it.");
+  return pick(locale, "该工单或范围存在冲突：可能已被关联、已放行、范围重叠，或项目与语言任务已变化。请重新加载后再查询。", "The ticket or scope conflicts: it may already be linked or released, overlap another scope, or the project changed. Reload and look it up again.");
+}
 
 /* ---------- small building blocks ---------- */
 export function HubSpotStageBadge({ stage, locale, english = false, prefixed = true }: { stage: HubSpotStage | null; locale: HubSpotLocale; english?: boolean; prefixed?: boolean }) {
@@ -986,6 +993,23 @@ function HubSpotProjectSource({ link, canRelease, unlinked, locale, refresh, loc
     {error && <Notice tone="bad" alert title={error} />}
   </div>;
 }
+const REVIEW_FIELDS: Record<string, [string, string]> = {
+  hs_name: ["项目名称", "Project name"], hs_description: ["项目描述", "Description"], hs_target_due_date: ["截止日期", "Due date"], language: ["语种", "Languages"],
+};
+/** UAT S2-B8: what HubSpot changed, so the PM can decide whether the local version stays. */
+export function HubSpotReviewChanges({ changes, locale }: { changes: NonNullable<HubSpotProjectLinkSummary["reviewChanges"]>; locale: HubSpotLocale }) {
+  const show = (field: string, value: string | null) => {
+    if (value === null) return pick(locale, "（空）", "(empty)");
+    if (field === "hs_target_due_date") return hubspotDate(value) || value;
+    return value.length > 120 ? value.slice(0, 120) + "…" : value;
+  };
+  return <dl className="hs-review-changes" aria-label={pick(locale, "HubSpot 侧改动", "Changes in HubSpot")}>
+    {changes.map(change => <div key={change.field}>
+      <dt>{pick(locale, ...(REVIEW_FIELDS[change.field] ?? [change.field, change.field]))}</dt>
+      <dd><span className="hs-num">{show(change.field, change.before)}</span> → <strong className="hs-num">{show(change.field, change.after)}</strong></dd>
+    </div>)}
+  </dl>;
+}
 const ACKNOWLEDGEABLE = ["remote_changed_after_planning", "remote_changed_after_acceptance", "legacy_ticket_intake", "task_added_after_completion", "external_stage_changed"];
 /** D-SYNC-1 §9.12: a PM keeps the local version after checking a reviewed HubSpot Project. */
 function HubSpotAcknowledge({ link, locale, refresh, localize }: { link: HubSpotProjectLinkSummary; locale: HubSpotLocale; refresh: () => void; localize?: Localize }) {
@@ -1006,6 +1030,7 @@ function HubSpotAcknowledge({ link, locale, refresh, localize }: { link: HubSpot
     : blocked ? pick(locale, "HubSpot 项目的客户已变更、项目已不存在，或本地需求已不存在，请先在 HubSpot 更正。", "The HubSpot project changed customer, no longer exists, or its local request is gone. Correct HubSpot first.")
     : link.flags.includes("legacy_ticket_intake") ? pick(locale, "该项目的工单已按旧方式受理过，不会再生成需求。", "Tickets of this project were already taken in through the old flow; no new request will be created.")
     : pick(locale, "HubSpot 项目有变化，已暂停同步。请核对后决定是否保留本地内容。", "The HubSpot project changed and sync is paused. Review it and keep the local version if correct.")}>
+    {!blocked && !frozen && (link.reviewChanges?.length ?? 0) > 0 && <HubSpotReviewChanges changes={link.reviewChanges!} locale={locale} />}
     {!blocked && <div><button type="button" className="secondary-button" aria-busy={busy || undefined} disabled={busy} onClick={() => void run()}>
       {busy ? pick(locale, "正在提交…", "Submitting…") : link.flags.includes("legacy_ticket_intake") ? pick(locale, "确认，仅保留为历史记录", "Confirm and keep as history") : pick(locale, "已核对，保留本地内容并继续同步", "Reviewed; keep local and continue")}</button></div>}
     {error && <p className="hs-status" role="alert">{error}</p>}
@@ -1070,7 +1095,7 @@ export function HubSpotBindDialog({ summary, project, languages, locale, localiz
     setError({
       reload: result.status === 409,
       text: result.status === 404 ? pick(locale, `未找到 HubSpot #${ticketId}，或它不属于本项目客户与 AIGC 视频制作管线。`, `HubSpot #${ticketId} was not found, or it is outside this customer and the AIGC Video Production Pipeline.`)
-        : result.status === 409 ? pick(locale, "该工单或范围存在冲突：可能已被关联、范围重叠，或项目与语言任务已变化。请重新加载后再查询。", "The ticket or scope conflicts: it may already be linked, overlap another scope, or the project changed. Reload and look it up again.")
+        : result.status === 409 ? hubspotBindRefusalText(locale, result.code, ticketId)
         : hubspotErrorText(locale, result.status, result.message, localize),
     });
   };
@@ -1083,7 +1108,7 @@ export function HubSpotBindDialog({ summary, project, languages, locale, localiz
     confirmLock.current = false;
     setBusy("");
     if (!result.ok) {
-      setError({ text: hubspotErrorText(locale, result.status, result.message, localize), reload: result.status === 409 });
+      setError({ text: result.status === 409 ? hubspotBindRefusalText(locale, result.code, ticketId) : hubspotErrorText(locale, result.status, result.message, localize), reload: result.status === 409 });
       if (result.status === 409) { lookupSeq.current += 1; setLookup(null); setAck(false); }
       return;
     }

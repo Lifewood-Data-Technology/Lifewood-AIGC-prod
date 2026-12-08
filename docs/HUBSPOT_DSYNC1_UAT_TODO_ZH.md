@@ -37,8 +37,8 @@
 - [ ] PRE-1 生产已部署 D-SYNC-1（3c5950e），迁移到 0016。（已完成）
 - [ ] PRE-2 HubSpot 测试数据已建：公司 378030854845、Project 929903283961、存量 Ticket 366705531623。（已完成）
 - [ ] PRE-3 Project 语种映射修复（"Mandarin Chinese" 等）已提交、推送并部署。**待用户授权**
-- [ ] PRE-4 生产「客户管理」里已建客户「UAT TEST - Lifewood AIGC Sync」，负责人为 `george@lifewood.com`（sales）；处理 PM 为 `sunny@lifewood.com`。提前告知两人；PM 公共池上线前，新需求会分给最近登录的 PM，测试前请 sunny 先登录。**待用户操作**
-- [ ] PRE-5 已配置环境变量：`HUBSPOT_INTAKE_PROJECT_ALLOWLIST=929903283961`（只收 UAT Project，§9.17）、`HUBSPOT_COMPANY_CLIENTS`、`HUBSPOT_INTAKE_UNIT=project`、`HUBSPOT_ENABLED=1`，连接保持 `readonly_poll`。脚本：`enable-project-readonly.sh`（须先加上白名单）。
+- [x] PRE-4 生产「客户管理」里已建客户「UAT TEST - Lifewood AIGC Sync」，负责人为 `george@lifewood.com`（sales）；处理 PM 为 `sunny@lifewood.com`。提前告知两人；PM 公共池上线前，新需求会分给最近登录的 PM，测试前请 sunny 先登录。**待用户操作**
+- [x] PRE-5 已配置环境变量：`HUBSPOT_INTAKE_PROJECT_ALLOWLIST=929903283961`（只收 UAT Project，§9.17）、`HUBSPOT_COMPANY_CLIENTS`、`HUBSPOT_INTAKE_UNIT=project`、`HUBSPOT_ENABLED=1`，连接保持 `readonly_poll`。脚本：`enable-project-readonly.sh`（须先加上白名单）。
 - [x] PRE-9 删除 12-07 Ticket 受理试运行留下的 17 条纯暂存 Ticket 链接（2026-12-08 完成，已备份）。
 - [ ] PRE-6 已确认 HubSpot Workflows 对 UAT 记录的副作用（见第 8 节），尤其是 Acceptance Status=Accepted 触发的开票通知。
 - [ ] PRE-8 写模式前设置 `HUBSPOT_WRITE_PROJECT_ALLOWLIST` 为 UAT 项目的本地 AIGC 项目 ID，确保其他项目只读。
@@ -47,14 +47,14 @@
 ## 2. S1 Project 受理（生产 + 仿真）
 
 **主流程**
-- [ ] S1-P1 UAT Project 在一个轮询周期内进入「需求受理」，字段正确：
+- [x] S1-P1 UAT Project 在一个轮询周期内进入「需求受理」，字段正确（2026-12-08 通过：需求 9c1a1463，sales george、PM sunny，语种 ["en-US","zh-CN"]，交期 2027-01-06，来源 hubspot_intake）：
   - 语种 en-US 和 zh-CN（需 PRE-3），交期 2027-01-06，客户正确。
   - 证据：`hubspot_project_links` 一行，`request_id` 非空。
 - [ ] S1-P2 需求的来源显示「HubSpot 项目 #929903283961」，sales（客户负责人）和 PM 都能看到。
 
 **边界**
 - [ ] S1-B1 公司未映射：进入待分配区，带 `missing_company` 标记，不归属任何客户，sales 看不到。（仿真；生产因白名单只收 UAT Project）
-- [ ] S1-B14 受理范围（§9.17）：白名单外的真实 Project 不写任何行，需求受理里看不到；已收进的链接不受范围影响。
+- [x] S1-B14 受理范围（§9.17）（2026-12-08 通过：只生成 1 条 Project 链接与 1 条需求；Ticket 全量扫描后只暂存了 UAT 存量 Ticket 366705531623）：白名单外的真实 Project 不写任何行，需求受理里看不到；已收进的链接不受范围影响。
 - [ ] S1-B2 business_line 不是 AIGC 或 AEO / GEO：首次发现即排除（`excluded`），不生成需求。
 - [ ] S1-B3 阶段：
   - Planning 和 Execution 正常受理。
@@ -80,20 +80,26 @@
 
 ## 3. S2 受理、绑定、存量 Ticket（生产 + 仿真）
 
-- [ ] S2-P1 PM 受理后，HubSpot Project 只绑定一个新的 AIGC 项目（P09），并写审计。重复点受理是幂等的，不会生成第二个项目。
-- [ ] S2-P2 存量 Ticket 366705531623 出现在「待补绑」里，补绑到英文语言任务后状态为 `synced`。
-- [ ] S2-P3 换一个场景：「放行」存量 Ticket，它记入 `released_ticket_ids`，建单闸门打开。
-- [ ] S2-B1 补绑不在该 Project 下的 Ticket：409 `TICKET_NOT_IN_PROJECT`。
+- [x] S2-P1 PM 受理后，HubSpot Project 只绑定一个新的 AIGC 项目（P09），并写审计。重复点受理是幂等的，不会生成第二个项目。（2026-12-08 通过：sunny 在界面受理，生成项目 df429431，含 en-US / zh-CN 两个语言任务；Project 链接 `synced`，审计 `hubspot.project_accepted`。受理后界面不再提供受理入口；“重复受理幂等”只有离线测试覆盖，生产未单独测。）
+- [x] S2-P2 存量 Ticket 366705531623 出现在「待补绑」里，补绑到英文语言任务后状态为 `synced`。（2026-12-08 通过：须先由管理员给 sunny 单独开通 `integrations.hubspot.bind`，角色默认不授予。补绑后链接为 `manual_bind` / `synced`，绑定 en-US 任务 ea4992b0，主别名 1 条，同步作业 0 条。**观察：** 确认后面板要等 3 秒以上才更新，期间没有加载提示（`onDone` 会调用 `refresh`，`/api/platform` 响应较慢）。）
+  - 补充边界（通过）：同一 Ticket 再补绑到中文任务，返回冲突提示，数据库无新链接；已绑语种和“关联整个项目”选项都被锁定。
+- [x] S2-P3 换一个场景：「放行」存量 Ticket，它记入 `released_ticket_ids`，建单闸门打开。（2026-12-08 通过：经用户授权，新建第二张测试 Ticket 366712880837（中文 30s）并关联到 UAT Project。下一次轮询后 Project 快照列出两张 Ticket；sunny 点「其余存量工单无需关联，开始自动建单」，返回 200，`released_ticket_ids=["366712880837"]`。`HUBSPOT_CREATE_ENABLED=0`，同步作业 0 条。）
+  - **观察 1：** 工作台只在显式刷新时才重读 `/api/platform`，`/api/sync` 轮询不感知 HubSpot 侧变化。轮询把新 Ticket 收进 Project 后，项目页仍显示旧数据，直到触发刷新（这次用的是补绑弹窗里的「重新加载」）。
+  - **修复（未部署）：** `/api/sync` 令牌加入可见客户的 HubSpot Project/Ticket 链接数量和修订号合计，同步结果变化后页面会自动重读。已在一次性 MySQL 8.4 上执行迁移，并预编译、执行新 SQL。
+  - **观察 2：** 先建 Ticket、后关联 Project 时，该 Ticket 不会被暂存成 Ticket 链接：首次读取时它不属于任何 Project，按范围外跳过；之后加关联不会更新它的最后修改时间。待处理和放行以 Project 快照为准，不受影响。
+- [x] S2-B1 补绑不在该 Project 下的 Ticket：409 `TICKET_NOT_IN_PROJECT`。（2026-12-08 通过：不存在的 ID 999999999999 被拒，提示“未找到或不属于本项目客户与管线”。同客户、尚未关联 Project 的测试 Ticket 366712880837 被拒，返回 409；按服务端检查顺序，命中的是 `TICKET_NOT_IN_PROJECT`。数据库无新链接。）
+  - **体验问题：** 界面对所有 409 都显示同一条“存在冲突”提示，没有显示服务端给出的具体原因（例如“该工单不属于已关联的 HubSpot 项目”）。PM 无法判断该怎么处理，建议按 `code` 分别给出提示。**已修复（未部署）：** 补绑查询与确认的 409 按 `TICKET_NOT_IN_PROJECT` / `TICKET_LANGUAGE_MISMATCH` / `TICKET_OUT_OF_SCOPE` 显示具体原因，其余冲突仍用通用提示（`hubspotBindRefusalText`）。
 - [ ] S2-B2 补绑语种不一致的 Ticket（例如把 English 的 Ticket 绑到中文任务）：409 `TICKET_LANGUAGE_MISMATCH`。未映射的语种同样返回这个错误。
 - [ ] S2-B3 补绑一个已交付但未关闭的 Ticket：带 `delivered_before_link` 标记，界面显示提示。
-- [ ] S2-B4 Ticket 被移到同一客户的另一个 Project：标记 `ownership_changed`，原项目差异接口 409，不泄露正文。（第 4 轮阻断项）
+- [ ] S2-B4 Ticket 被移到同一客户的另一个 Project：标记 `ownership_changed`，原项目差异接口 409，不泄露正文。（第 4 轮阻断项）（2026-12-08 数据层通过：经用户授权，新建 Project 930340470509（同公司，不在受理白名单），把已补绑的 Ticket 366705531623 从 UAT Project 移过去。HubSpot 上该 Ticket 的 `hs_lastmodifieddate` 没有变化，但两次轮询内，已绑定的 Ticket 仍被逐个重读：链接转为 `pending_review` + `ownership_changed`，`projectIds=["930340470509"]`；UAT Project 快照只剩 366712880837；同步作业 0 条。**界面上“不泄露正文”待 sunny 重新登录后核对**，会话已过期。）
 - [ ] S2-B5 Ticket 被换到另一家公司：同上，交付视图和交期也一起隐藏。
-- [ ] S2-B6 「确认复核」只清除可以确认的原因；旧链接确认后转为 `history_only`；冻结但从未发送的写入被清除（P41）。
+- [ ] S2-B6 「确认复核」只清除可以确认的原因；旧链接确认后转为 `history_only`；冻结但从未发送的写入被清除（P41）。（2026-12-08 部分通过：配合 S2-B8，确认后状态回到 `synced`，只清除了 `remote_changed_after_acceptance`，`default_region_assumed` 保留，本地交期不变。旧链接转 `history_only` 和 P41 只有离线测试覆盖。）
 - [ ] S2-B7 权限：
   - 其他客户的 sales 看不到这个需求或项目。
   - 不管这个项目的 PM 看不到。
   - 删除锁定时这一行不可见。
-- [ ] S2-B8 受理后远端修改：标记 `remote_changed_after_acceptance`，进入复核，不自动覆盖。
+- [x] S2-B8 受理后远端修改：标记 `remote_changed_after_acceptance`，进入复核，不自动覆盖。（2026-12-08 通过：经用户授权，把 UAT Project 的 `hs_target_due_date` 从 2027-01-06 改为 2027-01-13。一次轮询后，Project 链接为 `pending_review` + `remote_changed_after_acceptance`；本地项目 `due_date` 仍是 2027-01-06；同步作业 0 条。）
+  - **体验问题：** 复核提示只写“HubSpot 项目有变化”，没有列出具体改了什么（例如交期 01-06 → 01-13）。PM 看不到差异，无法判断是否该保留本地内容，建议在提示中显示字段差异。**已修复（未部署）：** 复核中的 Project 在摘要里带 `reviewChanges`（名称、描述、截止日期、语种的“原值 → 新值”），归属变更时不返回；复核提示中列出这些差异。
 
 ## 4. S3 按语言任务建 Ticket
 
