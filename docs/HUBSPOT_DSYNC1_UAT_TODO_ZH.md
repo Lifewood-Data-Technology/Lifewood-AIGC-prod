@@ -135,7 +135,7 @@
   - `aigc_origin_key=task:<lpId>`
   - 关联到 Project（1241）和 Primary 公司
   - 负责人取 `HUBSPOT_OWNER_EMAILS` 里映射的 PM
-- [ ] S3-P2 响应超时或结果不确定：标记 `REMOTE_OUTCOME_UNKNOWN`，之后按唯一 ID 查回并认领为 `ALREADY_CREATED`，不重复建单。
+- [ ] S3-P2 响应超时或结果不确定：标记 `REMOTE_OUTCOME_UNKNOWN`，下一轮对账按唯一 ID 查回并认领为 `APPLIED_RECONCILED`（`runtime/hubspot-jobs.ts` `reconcileLink`），不重复建单。`ALREADY_CREATED` 只在发送前查重已找到同键 Ticket 时出现。
 - [ ] S3-P3 唯一值冲突（409）：查重后认领；身份不符时返回 `CREATE_ID_CONFLICT`，多个匹配时返回 `CREATE_ID_AMBIGUOUS`。
 - [ ] S3-B1 按阻断码逐一造场景验证：
   - `CREATE_TASK_UNAVAILABLE`：任务已终止或已交付
