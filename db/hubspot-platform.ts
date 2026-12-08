@@ -1,3 +1,4 @@
+import type { NativeReader } from "./database";
 import type { RowDataPacket } from "mysql2/promise";
 import { calendarDay, type HubSpotConfig, type HubSpotDatabase } from "./hubspot-integration";
 import type { HubSpotAction, HubSpotLinkSummary, HubSpotPlatformSummary, HubSpotProjectLinkSummary } from "../lib/hubspot-contract";
@@ -5,7 +6,7 @@ import { describeHubSpotTicket, hubspotProjectStageName, hubspotStageName } from
 import { hubspotSql as sql } from "./hubspot-sql";
 import { hubspotProjectSql as psql } from "./hubspot-project-sql";
 import { pendingProjectTickets, projectReviewChanges } from "./hubspot-project";
-import { canResolveTicketDiff, visibleLink, type Actor, recheck } from "./hubspot-api-access";
+import { canResolveTicketDiff, visibleLink, linkReadSql, type Actor, recheck } from "./hubspot-api-access";
 import { PublicError } from "../lib/security-controls";
 
 function textValue(value:unknown):string|null {
@@ -31,7 +32,7 @@ function deliveryLinkSummary(row:RowDataPacket):HubSpotLinkSummary {
 
 /** A Project link is visible when its request or project is: Sales sees their own requests and projects; a PM sees requests
  * assigned to them or unassigned, and projects they manage; unaccepted staging is a binding PM's intake queue only. */
-async function visibleProjectLink(c:import("mysql2/promise").PoolConnection,actor:Actor,row:RowDataPacket,canBind:boolean) {
+async function visibleProjectLink(c:NativeReader,actor:Actor,row:RowDataPacket,canBind:boolean) {
   // Round-2 review #1: a customer or project under a deletion lock is hidden, as in every business query.
   const [locks]=await c.execute<RowDataPacket[]>("SELECT 1 FROM business_deletion_locks WHERE scope_id=? OR scope_id=? LIMIT 1",["customer:"+String(row.client_id??""),"project:"+String(row.project_id??"")]);
   if(locks.length) return false;
@@ -52,22 +53,23 @@ async function visibleProjectLink(c:import("mysql2/promise").PoolConnection,acto
  * `access.intake` (default) is the request/intake view; `access.delivery` adds, for Sales, the
  * links of projects they sign off (projects.sales_email), even when another account owns the
  * customer. A delivery-only view gets no actions, no Ticket creation and no requests access. */
-export async function hubSpotPlatformSummary(db:HubSpotDatabase,actor:Actor,clientIds:string[],canBind:boolean,
+export async function hubSpotPlatformSummary(db:HubSpotDatabase|NativeReader,actor:Actor,clientIds:string[],canBind:boolean,
   config:Pick<HubSpotConfig,"createEnabled"|"uniqueRequestPropertyVerified">|{createEnabled?:boolean;uniqueRequestPropertyVerified?:boolean;timeZone?:string;intakeUnit?:"ticket"|"project";writeProjectAllowlist?:readonly string[]}|null=null,
   access:{intake?:boolean;delivery?:boolean}={}):Promise<HubSpotPlatformSummary>{
   const intake=access.intake!==false,delivery=access.delivery===true && actor.role==="client";
   const timeZone=(config && "timeZone" in config && config.timeZone) ? config.timeZone : "Asia/Singapore";
   const serverBusinessDate=calendarDay(new Date().toISOString(),timeZone) || new Date().toISOString().slice(0,10);
-  return db.transaction(async c=>{
-    const [conn]=(await c.execute<RowDataPacket[]>(sql.C01))[0];
+  const lock = 'transaction' in db;
+  const read = async (c:NativeReader):Promise<HubSpotPlatformSummary>=>{
+    const [conn]=(await c.execute<RowDataPacket[]>(linkReadSql(sql.C01,lock)))[0];
     if(!conn || conn.mode==="off")return {mode:"off",createEnabled:false,completedWriteback:false,serverBusinessDate,links:[],actions:[],requestsAccess:intake};
     await recheck(c,actor);
     const links:HubSpotLinkSummary[]=[];
     for(const id of intake?clientIds:[]){
-      const refs=(await c.execute<RowDataPacket[]>(sql.L07,[id,null,null]))[0];
+      const refs=(await c.execute<RowDataPacket[]>(linkReadSql(sql.L07,lock),[id,null,null]))[0];
       for(const ref of refs){
         let row:RowDataPacket;
-        try { row=(await visibleLink(c,actor,ref.id)).link; }
+        try { row=(await visibleLink(c,actor,ref.id,lock)).link; }
         catch(err){if(err instanceof PublicError && (err.status===404 || err.status===409)) continue;throw err;}
         if(row.connection_id!==conn.id || row.client_id!==id) continue;
         const flags:string[]=JSON.parse(row.intake_flags_json);
@@ -136,5 +138,6 @@ export async function hubSpotPlatformSummary(db:HubSpotDatabase,actor:Actor,clie
       serverBusinessDate,links,...(projectMode?{projectLinks}:{}),
       ...(config && "writeProjectAllowlist" in config && config.writeProjectAllowlist?.length ? {writeProjects:config.writeProjectAllowlist.filter(id=>links.some(link=>link.projectId===id))} : {}),actions:!intake?[]:actor.role==="project" && canBind?["sync","bind"]:["sync"],requestsAccess:intake,
       ...(config && "intakeUnit" in config && config.intakeUnit==="project" ? {intakeUnit:"project" as const} : {})};
-  });
+  };
+  return 'transaction' in db ? db.transaction(read) : read(db);
 }

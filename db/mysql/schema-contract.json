@@ -794,6 +794,14 @@
             "size_bytes"
           ],
           "isUnique": false
+        },
+        "idx_explorer_version_file": {
+          "name": "idx_explorer_version_file",
+          "columns": [
+            "file_id",
+            "version_number"
+          ],
+          "isUnique": false
         }
       },
       "foreignKeys": {},
@@ -890,7 +898,16 @@
           "autoincrement": false
         }
       },
-      "indexes": {},
+      "indexes": {
+        "idx_explorer_file_folder": {
+          "name": "idx_explorer_file_folder",
+          "columns": [
+            "folder_id",
+            "deleted_at"
+          ],
+          "isUnique": false
+        }
+      },
       "foreignKeys": {},
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
@@ -1037,7 +1054,16 @@
           "autoincrement": false
         }
       },
-      "indexes": {},
+      "indexes": {
+        "idx_explorer_folder_parent": {
+          "name": "idx_explorer_folder_parent",
+          "columns": [
+            "parent_folder_id",
+            "deleted_at"
+          ],
+          "isUnique": false
+        }
+      },
       "foreignKeys": {},
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},

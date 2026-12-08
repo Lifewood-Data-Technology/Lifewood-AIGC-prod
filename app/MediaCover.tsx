@@ -16,7 +16,8 @@
 //   produced it is still valid; after that the server is asked again, and a
 //   denial clears every cover of that file. Proxy-mode reads have no signature
 //   to bound reuse, so their frames are never retained.
-import { useCallback, useEffect, useRef, useState, type SyntheticEvent } from "react";
+import { createContext, useContext, useCallback, useEffect, useRef, useState, type SyntheticEvent } from "react";
+import type { FolderThumbnails } from "../lib/folder-thumbnails";
 import { workspaceFetch } from "../lib/tab-session";
 import { directTransferEnabled, validateSignedTransferUrl } from "../lib/direct-upload-client";
 import { coverSessionEpoch, onCoverSessionReset } from "../lib/media-cover-session";
@@ -41,6 +42,7 @@ const signedSource = (src: string) => /^\/api\/(?:files|request-documents|produc
 /** Bounded FIFO slots; a waiter cancelled before it starts never runs. A priority waiter (a cover the user opened) queues first but never exceeds the limit. */
 export const coverReadSlots = new MediaSlots(4);
 const coverSignSlots = new MediaSlots(4);
+export const FolderThumbnailContext = createContext<FolderThumbnails | undefined>(undefined);
 
 // ---- authorization -------------------------------------------------------
 type Access = { kind: "ok"; url: string; expiresAt: number } | { kind: "missing" } | { kind: "denied" } | { kind: "error" };
@@ -486,6 +488,7 @@ export function CoverImage(props: CoverImageProps) {
 }
 
 function CoverImageForFile({ src, className, alt = "", onLoad, onFault, onDenied }: CoverImageProps) {
+  const folder = useContext(FolderThumbnailContext);
   const [node, setNode] = useState<Element | null>(null);
   const image = useRef<HTMLImageElement | null>(null);
   const attachImage = useCallback((element: HTMLImageElement | null) => {
@@ -493,12 +496,13 @@ function CoverImageForFile({ src, className, alt = "", onLoad, onFault, onDenied
     image.current = element;
     if (element) setNode(element);
   }, []);
-  const near = useNearViewport(node);
+  const near = useNearViewport(node, folder ? "0px" : "240px");
   const [url, setUrl] = useState<string | undefined>();
   const [state, setState] = useState<"waiting" | "loading" | "ready" | "failed">("waiting");
   const [attempt, setAttempt] = useState(0);
   const recoverSign = useSignRecovery(near, () => setAttempt(value => value + 1));
   const job = useRef<ReadJob | null>(null);
+  const folderGeneration = useRef(0);
   const handlers = useRef({ onFault, onDenied, onLoad });
   useEffect(() => { handlers.current = { onFault, onDenied, onLoad }; });
 
@@ -536,13 +540,15 @@ function CoverImageForFile({ src, className, alt = "", onLoad, onFault, onDenied
     job.current = current;
     void (async () => {
       let release: () => void;
-      try { release = await coverReadSlots.acquire(current.controller.signal); }
+      try { release = await (folder?.slots ?? coverReadSlots).acquire(current.controller.signal); }
       catch { return; }
       if (current.done) { release(); return; }
       current.release = release;
       // One deadline covers signing and the image read; on expiry the source is removed before the slot is reused.
       current.deadline = window.setTimeout(() => { if (current.url) fail(current, "fault"); else signFailed(current); }, mediaCoverLimits.readMs);
-      const access = await coverAccess(src, current.controller.signal);
+      folderGeneration.current = folder?.generation ?? 0;
+      const cached = folder?.get(src);
+      const access = cached ? {kind:"ok" as const, url:cached.url, expiresAt:cached.expiresAt} : await coverAccess(src, current.controller.signal);
       if (current.done) return;
       if (access.kind === "error") return signFailed(current);
       if (access.kind === "ok") { current.expiresAt = access.expiresAt; current.url = access.url; setUrl(access.url); setState("loading"); return; }
@@ -551,7 +557,7 @@ function CoverImageForFile({ src, className, alt = "", onLoad, onFault, onDenied
     return () => { if (state === "waiting" && !current.url) finish(current); };
   // `fail`/`finish` only touch refs and setters; `state` gates the start.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [near, src, attempt]);
+  }, [near, src, attempt, folder]);
 
   // Leaving the page or the file ends any unfinished read.
   useEffect(() => () => { const current = job.current; if (current) finish(current); }, []);
@@ -563,7 +569,9 @@ function CoverImageForFile({ src, className, alt = "", onLoad, onFault, onDenied
   // Private signed reads cannot use the Next.js image optimiser.
   // eslint-disable-next-line @next/next/no-img-element
   return <img ref={attachImage} className={className} alt={url ? alt : ""} src={url} crossOrigin={url?.startsWith("https://") ? "anonymous" : undefined} decoding="async" data-cover-state={state}
-    onLoad={event => { const current = own(event); if (!current) return; finish(current, true); setState("ready"); handlers.current.onLoad?.(event); }}
+    onLoad={event => { const current = own(event); if (!current) return;
+      folder?.remember(src,current.url,current.expiresAt,folderGeneration.current,event.currentTarget);
+      finish(current, true); setState("ready"); handlers.current.onLoad?.(event); }}
     onError={event => {
       const current = own(event);
       if (!current) return;

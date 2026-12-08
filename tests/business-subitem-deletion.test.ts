@@ -250,6 +250,32 @@ describe("request gate while a video or language deletion is pending", () => {
     const response = await businessLifecycleResponse(request, db, async () => { handled.push(`${method} ${path}`); return Response.json({ ok: true }); });
     return { status: response.status, code: ((await response.json()) as { code?: string }).code };
   };
+  it("holds the file operation lease while serving bytes, and rechecks deletion after the read snapshot", async () => {
+    const req = () => new Request("https://aigc.example.test/api/files?id=en-eng&access=1", {
+      headers: {"x-lifewood-actor-email":LEAD},
+    });
+    let afterRead = () => {};
+    let snapshots = 0;
+    const scopedDb: import("../db/database").Database = {...db, readSnapshot: async work => {
+      snapshots++;
+      const result = await work(db, {execute:async () => {throw Error("Unexpected native SQL");}});
+      afterRead();
+      return result;
+    }};
+    let served = 0;
+    const handle = async () => {
+      served++;
+      assert.ok(db.sqlite.prepare("SELECT id FROM business_deletion_operations WHERE scope_id='language:t-en'").get());
+      return Response.json({ok:true});
+    };
+    assert.equal((await businessLifecycleResponse(req(),scopedDb,handle)).status,200);
+    assert.equal(db.sqlite.prepare("SELECT id FROM business_deletion_operations").get(),undefined);
+    afterRead = () => db.insert("business_deletion_locks",{scope_id:"language:t-en",job_id:"new-delete"});
+    const blocked = await businessLifecycleResponse(req(),scopedDb,handle);
+    assert.equal(blocked.status,409);
+    assert.equal(snapshots,2);
+    assert.equal(served,1);
+  });
   async function pending(target: DeletionTarget, n: number) {
     const preview = await service.preview(LEAD, target);
     await service.start(LEAD, { ...target, submissionId: submission(n), revision: preview.revision, previewHash: preview.previewHash, confirmationName: preview.name, unlinkShared: [] });

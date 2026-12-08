@@ -8,7 +8,10 @@ export const fileCategories = [
 ] as const;
 export function categoryId(languageId: unknown, category: string) { return `category:${str(languageId)}:${category}`; }
 export function categoryForFolder(folder: Row, folders: Row[]) {
-  const map = new Map(folders.map(row => [str(row.id), row]));
+  return categoryFromIndex(folder, new Map(folders.map(row => [str(row.id), row])));
+}
+
+function categoryFromIndex(folder: Row, map: ReadonlyMap<string, Row>) {
   let cursor: Row | undefined = folder;
   const seen = new Set<string>();
   while (cursor && !seen.has(str(cursor.id))) {
@@ -38,7 +41,7 @@ export function fileCategoryView(folders: Row[], files: Row[], delivered: Row[],
   const viewFolders: Row[] = [];
   for (const folder of folders) {
     const language = languages.get(str(folder.language_project_id));
-    const category = categoryForFolder(folder, folders);
+    const category = categoryFromIndex(folder, folderById);
     if (language && category) { mapping.set(str(folder.id), categoryId(folder.language_project_id, category)); continue; }
     // Presentation only: remove video shared scaffolding without deleting its contents.
     if (hiddenContainers.has(str(folder.id))) continue;
@@ -49,7 +52,7 @@ export function fileCategoryView(folders: Row[], files: Row[], delivered: Row[],
     // Category visibility follows the server's scoped folders/files; never broaden it.
     const visible = (access === "quality" && ["production", "quality"].includes(category.id)) || [...mapping.values()].includes(categoryId(languageId, category.id)) ||
       (category.id === "delivery" && delivered.some(row => str(row.language_project_id) === languageId)) ||
-      files.some(row => str(row.language_project_id) === languageId && categoryForFolder(folderById.get(str(row.folder_id)) || { folder_code: row.folder_code }, folders) === category.id);
+      files.some(row => str(row.language_project_id) === languageId && categoryFromIndex(folderById.get(str(row.folder_id)) || { folder_code: row.folder_code }, folderById) === category.id);
     if (!visible) continue;
     viewFolders.push({ ...language, id: categoryId(languageId, category.id), parent_folder_id: language.id, node_type: "category", folder_code: category.folderCode, is_system: 1,
       name: access === "quality" && category.id === "production" ? (locale === "zh" ? "审核成片" : "Submitted videos") : category[locale],
@@ -58,7 +61,7 @@ export function fileCategoryView(folders: Row[], files: Row[], delivered: Row[],
   }
   const mapFile = (file: Row): Row => {
     const folder = folderById.get(str(file.folder_id));
-    const category = categoryForFolder(folder || { folder_code: file.folder_code }, folders);
+    const category = categoryFromIndex(folder || { folder_code: file.folder_code }, folderById);
     const destination = mapping.get(str(file.folder_id)) || (languages.has(str(file.language_project_id)) && category ? categoryId(file.language_project_id, category) : "");
     return destination ? { ...file, physical_folder_id: file.folder_id, folder_id: destination, folder_name: folder?.name || file.folder_name } : { ...file, folder_id: visibleParent(file.folder_id) };
   };

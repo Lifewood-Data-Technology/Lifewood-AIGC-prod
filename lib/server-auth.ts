@@ -1,4 +1,5 @@
 import type {Database} from "../db/database";
+import type { Pool } from "mysql2/promise";
 import {readCookie} from "./request-security";
 import {readAccountSession,sessionFailureResponse} from "./session-policy";
 import {auditMutationResponse} from "../runtime/audit-request";
@@ -41,7 +42,11 @@ export async function authenticatedResponse(request:Request,db:Database,clientIp
           const tokenHash = await sha256(token);
           const fileRead = request.method === "GET" && (["/api/files", "/api/request-documents"].includes(url.pathname) || (url.pathname === "/api/production-workspace" && url.searchParams.has("file")));
           const tabHash = fileRead ? undefined : await sha256(request.headers.get("x-lifewood-tab") ?? "");
-          const state = await readAccountSession(db, tokenHash, undefined, !["/api/sync", "/api/presence", "/api/account-access", "/api/session-close"].includes(url.pathname), tabHash);
+          const directoryPage = request.method === "GET" && (url.pathname === "/api/platform/assets" ||
+            (url.pathname === "/api/platform/files" && ["directory", "children", "versions"].includes(url.searchParams.get("view") ?? "")));
+          const scopeProbe = request.method === "GET" && url.pathname === "/api/sync" && url.searchParams.get("view") === "scope";
+          const sessionPool = directoryPage || scopeProbe || (request.method === "GET" && url.pathname === "/api/files") ? (db as Database & {pool?: Pool}).pool : undefined;
+          const state = await readAccountSession(db, tokenHash, undefined, !["/api/sync", "/api/presence", "/api/account-access", "/api/session-close"].includes(url.pathname), tabHash, sessionPool);
           if (!state.account) return sessionFailureResponse(state.code ?? undefined);
           account = state.account;
         } catch {

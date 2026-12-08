@@ -142,3 +142,20 @@ it("shows a subitem recovery action only for this account's saved receipt, and k
     assert.equal(host.querySelector(":scope > button"), null);
   } finally { await act(async () => root.unmount()); host.remove(); window.localStorage.clear(); }
 });
+
+it("describes an unavailable preview without claiming a previous deletion receipt", async () => {
+  const host = window.document.createElement("div"), root = ReactDOM.createRoot(host);
+  window.document.body.append(host);
+  globalThis.fetch = (async (_url, init) => {
+    assert.notEqual(init?.method, "POST");
+    return Response.json({}, { status: 404 });
+  }) as typeof fetch;
+  try {
+    await act(async () => root.render(React.createElement(Dialog, {
+      targets: [{ kind: "project", id: "unavailable" }], locale: "en", close() {}, onDeleted() { assert.fail("Unexpected completion"); },
+    })));
+    await settle();
+    assert.match(host.textContent || "", /No deletion was submitted/);
+    assert.doesNotMatch(host.textContent || "", /receipt is retained/);
+  } finally { await act(async () => root.unmount()); host.remove(); }
+});

@@ -1,3 +1,4 @@
+import type { NativeReader } from "./database";
 import { randomUUID } from "node:crypto";
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { env } from "../runtime/node-environment";
@@ -25,7 +26,7 @@ export async function actorFor(email:string,action:"read"|"manage"|"bind",loadAu
   if(action==="bind") guards.push(await guard(account,"integrations.hubspot.bind"));
   return {email:account.email,role:account.access,guards};
 }
-export async function recheck(c:PoolConnection, actor:Actor) {
+export async function recheck(c:NativeReader, actor:Actor) {
   for(const guard of actor.guards) {
     // The shared driver quotes SQLite's settings.key when converting to MySQL.
     // This native transaction executes the identical fixed authority predicate.
@@ -42,13 +43,17 @@ export async function connectionFor(c:PoolConnection, portalId:string, pipelineI
   if(!row || row.mode==="off" || row.portal_id!==portalId || row.pipeline_id!==pipelineId) throw new PublicError("Ticket connection unavailable.",503);
   return row;
 }
-export async function activeProject(c:PoolConnection,actor:Actor,id:string,languageId:string|null) {
-  const [[project]]=await c.execute<RowDataPacket[]>(sql.B07,[id]);
+// Only the consistent snapshot projection opts out of row locks. Mutation callers keep them.
+export function linkReadSql(sql:string, lock:boolean) {
+  return lock ? sql : sql.replace(/ FOR UPDATE$/, "");
+}
+export async function activeProject(c:NativeReader,actor:Actor,id:string,languageId:string|null,lock=true) {
+  const [[project]]=await c.execute<RowDataPacket[]>(linkReadSql(sql.B07,lock),[id]);
   if(!project || (actor.role==="project"?project.project_owner_email!==actor.email:project.sales_email!==actor.email)) throw hidden();
   if(["已归档","已终止"].includes(String(project.status))) throw conflict();
-  const [[client]]=await c.execute<RowDataPacket[]>(sql.B06,[project.client_id]);
+  const [[client]]=await c.execute<RowDataPacket[]>(linkReadSql(sql.B06,lock),[project.client_id]);
   if(!client || (actor.role==="client" && client.owner_email!==actor.email)) throw hidden();
-  const [[language]]=await c.execute<RowDataPacket[]>("SELECT id,revision,video_id,status FROM language_projects WHERE id=? AND project_id=? FOR UPDATE",[languageId,id]);
+  const [[language]]=await c.execute<RowDataPacket[]>(linkReadSql("SELECT id,revision,video_id,status FROM language_projects WHERE id=? AND project_id=? FOR UPDATE",lock),[languageId,id]);
   if(languageId && !language) throw hidden();
   if(language && String(language.status)==="已终止") throw conflict();
   const [locks]=await c.execute<RowDataPacket[]>("SELECT scope_id FROM business_deletion_locks WHERE scope_id IN (?,?,?,?) LIMIT 1",[
@@ -57,26 +62,26 @@ export async function activeProject(c:PoolConnection,actor:Actor,id:string,langu
   if(locks.length) throw hidden();
   return {project,client,language};
 }
-export async function visibleLink(c:PoolConnection,actor:Actor,id:string) {
-  const [[link]]=await c.execute<RowDataPacket[]>(sql.L02,[id]);
+export async function visibleLink(c:NativeReader,actor:Actor,id:string,lock=true) {
+  const [[link]]=await c.execute<RowDataPacket[]>(linkReadSql(sql.L02,lock),[id]);
   if(!link || link.sync_state==="paused_recycled") throw hidden();
   if(link.request_id) {
     const [[visible]]=actor.role==="client"
       ? await c.execute<RowDataPacket[]>(sql.L09,[id,actor.email,actor.email])
       : await c.execute<RowDataPacket[]>(sql.L10,[id,actor.email]);
     if(!visible) throw hidden();
-    const [[request]]=await c.execute<RowDataPacket[]>(sql.B01,[link.request_id]);
+    const [[request]]=await c.execute<RowDataPacket[]>(linkReadSql(sql.B01,lock),[link.request_id]);
     if(!request || (link.client_id && link.client_id!==request.client_id)) throw hidden();
     const projectId=link.project_id || request.project_id;
     if(link.project_id && request.project_id && link.project_id!==request.project_id) throw hidden();
     if(projectId) {
-      const {client}=await activeProject(c,actor,projectId,link.language_project_id);
+      const {client}=await activeProject(c,actor,projectId,link.language_project_id,lock);
       if(client.id!==request.client_id) throw hidden();
     }
     return {link,request};
   }
   if(link.project_id) {
-    const {client}=await activeProject(c,actor,link.project_id,link.language_project_id);
+    const {client}=await activeProject(c,actor,link.project_id,link.language_project_id,lock);
     if(client.id!==link.client_id) throw hidden();
   }
   else {

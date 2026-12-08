@@ -1,11 +1,12 @@
 "use client";
+import { FileDataBoundary, FileReadNotice, PlatformFilesContext, useFileRead } from "./PlatformFileData";
 import { assignmentRoles, reconcileAssignments } from "../lib/assignment-review";
 import type { AssignmentRole } from "../lib/assignment-request";
 import {FileVideo, FileAudio, FileDocument, FileImage} from "./DirectFileMedia";
 import DeseretProductionPanel from "./DeseretProductionPanel";
 import { VideoAspect } from "./VideoAspect";
 
-import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, type FormEvent } from "react";
+import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, type FormEvent } from "react";
 import UploadDropzone from "./UploadDropzone";
 import {directTransferEnabled} from "../lib/direct-upload-client";
 import {uploadSizeError,uploadSizeLabel} from "../lib/upload-policy";
@@ -182,7 +183,13 @@ export function ProjectFileActions({ file, locale }: { file: Row; locale: Locale
       <FileImage className="pm-media-preview" alt={name} src={url} onError={()=>setError(zh?"预览失败，请下载查看。":"Preview failed. Download the file.")}/>:kind==="video"?<FileVideo className="pm-media-preview" src={url} controls preload="metadata"><track kind="captions"/></FileVideo>:kind==="audio"?<FileAudio className="pm-media-preview" src={url} controls><track kind="captions"/></FileAudio>:kind==="pdf"?<FileDocument className="pm-document-preview" title={name} src={url} sandbox="allow-same-origin"/>:<p className="pm-empty">{zh?"此格式请下载后使用相应软件查看。":"Download this format and open it with the appropriate application."}</p>}</ProjectModal>}</div>;
 }
 
-export default function ProjectManagementWorkspace({ platform: data, locale, selectedProjectId = "", selectedLanguageId = "", initialClientId = "", search = "", onOpen, onBack, onProjectDeleted, mutate, toast, renderFile, projectWorkflow, refreshPlatform, projectExtras, listSection = "projects", onListSection, intakeQueue, onOpenDirectBrief }: {
+export interface PMListLocation {
+  initialClientId: string; search: string; query: string; owner: string; client: string;
+  status: string; priority: string; from: string; to: string; sort: string; signal: string; page: number; projectsSelected: string[];
+}
+
+export default function ProjectManagementWorkspace({ platform: data, listLocation, onListLocation, locale, selectedProjectId = "", selectedLanguageId = "", initialClientId = "", search = "", onOpen, onBack, onProjectDeleted, mutate, toast, renderFile, projectWorkflow, refreshPlatform, projectExtras, listSection = "projects", onListSection, intakeQueue, onOpenDirectBrief }: {
+  listLocation?: PMListLocation | null; onListLocation?: (location: PMListLocation) => void;
   /** Optional project-level panel (for example the HubSpot ticket links). */
   projectExtras?: (project: Row) => ReactNode;
   /** List-page sections (TECH_SPEC §7.1): project list and request intake. The URL owns the active section. */
@@ -192,12 +199,18 @@ export default function ProjectManagementWorkspace({ platform: data, locale, sel
   /** Opens the pm_direct brief of a PM-created project (upload original documents, AI extraction) before assignment (D-IA-3). */
   onOpenDirectBrief?: (requestId: string) => void;
   platform: Platform; refreshPlatform: () => Promise<Platform>; locale: Locale; projectWorkflow?: ReactNode; selectedProjectId?: string; selectedLanguageId?: string; initialClientId?: string; search?: string;
-  onOpen: (id: string) => void; onBack: () => void; onProjectDeleted?: () => void; mutate: Mutation; toast: (message: string) => void; renderFile: (file: Row) => ReactNode;
+  onOpen: (id: string) => void; onBack: () => void; onProjectDeleted?: (ids?: readonly string[]) => void; mutate: Mutation; toast: (message: string, kind?: "success") => void; renderFile: (file: Row) => ReactNode;
 }) {
   const zh = locale === "zh", t = (a: string, b: string) => zh ? a : b;
-  const [query, setQuery] = useState(search), [owner, setOwner] = useState(""), [client, setClient] = useState(initialClientId), [status, setStatus] = useState("");
-  const [priority, setPriority] = useState(""), [from, setFrom] = useState(""), [to, setTo] = useState(""), [sort, setSort] = useState("due"), [signal, setSignal] = useState("all"), [page, setPage] = useState(1);
-  const [projectsSelected, setProjectsSelected] = useState<string[]>([]), [tasksSelected, setTasksSelected] = useState<string[]>([]);
+  const saved = listLocation?.search === search && listLocation.initialClientId === initialClientId ? listLocation : null;
+  const [query, setQuery] = useState(saved?.query ?? search), [owner, setOwner] = useState(saved?.owner ?? "");
+  const [client, setClient] = useState(saved?.client ?? initialClientId), [status, setStatus] = useState(saved?.status ?? "");
+  const [priority, setPriority] = useState(saved?.priority ?? ""), [from, setFrom] = useState(saved?.from ?? ""), [to, setTo] = useState(saved?.to ?? "");
+  const [sort, setSort] = useState(saved?.sort ?? "due"), [signal, setSignal] = useState(saved?.signal ?? "all"), [page, setPage] = useState(saved?.page ?? 1);
+  const [projectsSelected, setProjectsSelected] = useState<string[]>(saved?.projectsSelected ?? []), [tasksSelected, setTasksSelected] = useState<string[]>([]);
+  useEffect(() => {
+    if (!selectedProjectId) onListLocation?.({initialClientId, search, query, owner, client, status, priority, from, to, sort, signal, page, projectsSelected});
+  }, [selectedProjectId, onListLocation, initialClientId, search, query, owner, client, status, priority, from, to, sort, signal, page, projectsSelected]);
   const [creating, setCreating] = useState(false);
   const [config, setConfig] = useState<Config | null>(null), [taskId, setTaskId] = useState(selectedLanguageId), [tab, setTab] = useState("overview"), [assignment, setAssignment] = useState<string[] | null>(null);
   const [teamOpen, setTeamOpen] = useState(false), [member, setMember] = useState(""), [lifecycle, setLifecycle] = useState<Row | null>(null), [feedback, setFeedback] = useState("");
@@ -265,7 +278,7 @@ export default function ProjectManagementWorkspace({ platform: data, locale, sel
   const deletingVisibleProject = data.projects.find(target => target.id === deleteProjectId);
   const deletionAccessReviewKey = JSON.stringify([data.account.email, data.account.access, canManage, deletingVisibleProject?.project_owner_email ?? null, deletingVisibleProject?.revision ?? null]);
   const deletionAccessRevoked = !canManage || data.account.access !== "project" || Boolean(deletingVisibleProject && !canDeleteProject(deletingVisibleProject));
-  const handleProjectDeleted = (ids: string[]) => { setDeleteProjectId(""); setProjectsSelected(current => current.filter(id => !ids.includes(id))); if (ids.includes(selectedProjectId)) onBack(); onProjectDeleted?.(); toast(t("项目已永久删除，关联记录与独占文件已清理。", "Project permanently deleted. Its linked records and exclusive files were removed.")); };
+  const handleProjectDeleted = (ids: string[]) => { setDeleteProjectId(""); setProjectsSelected(current => current.filter(id => !ids.includes(id))); if (ids.includes(selectedProjectId)) onBack(); onProjectDeleted?.(ids); toast(t("项目已永久删除，关联记录与独占文件已清理。", "Project permanently deleted. Its linked records and exclusive files were removed."), "success"); };
   const tasksOf = (p: Row) => data.languages.filter(task => task.project_id === p.id);
   const videosOf = (p: Row) => data.videos.filter(video => video.project_id === p.id);
   const archiveAction = (target: Row) => {
@@ -499,7 +512,7 @@ function ProjectTaskDetails({task,data,locale,tab,setTab,onClose,onEdit,onAssign
       ? <section className="pm-detail-card"><h3>{publisherStage ? t(...publisherStage) : t("出版社审核","Publisher review")}</h3><button className="pm-link" onClick={onOpenPublisher}>{currentProject ? t("查看出版社资料与审核","View publisher brief & review") : t("打开项目","Open project")}</button></section>
       : <ProjectProductionFlow key={str(task.id)} taskId={str(task.id)} locale={locale}/>)} {tab==="overview"&&<div className="pm-task-overview"><section className="pm-detail-card"><h3>{t("当前制作情况","Current production")}</h3><p>{str(task.requirements)}</p><div className="pm-info">{reports[0]?`${reports[0].date} · ${person(reports[0].latest.editor_email)}：${str(reports[0].latest.completed_work)}`:t("尚未提交工作日报。","No daily reports yet.")}</div></section><section className="pm-detail-card"><h3>{t("成片版本记录","Final versions")}</h3>{finals.length?finals.map(row=><div className="pm-record" key={str(row.id)}><b>v{str(row.version_number)} · {person(row.submitted_by)} · {str(row.submitted_at)}</b><p>{str(row.notes)}</p><FileList locale={locale} renderFile={renderFile} files={[{...row,current_version_id:row.final_version_id}]}/></div>):<p className="pm-muted">{t("尚未提交成片","No final version submitted")}</p>}<small>{t("制作进度来自剪辑师填报，业务状态由制作和质检事件更新。","Reported production progress and workflow status are tracked separately.")}</small></section></div>}
     {tab==="reports"&&<>{reports.length?reports.map(report=><article className="pm-record" key={report.date}><div className="pm-record-head"><b>{report.date} · {person(report.latest.editor_email)}</b><Progress value={report.latest.production_progress} locale={locale}/></div><p>{str(report.latest.completed_work)}</p><FileList files={attachments(report.latest.id)} locale={locale} renderFile={renderFile}/>{report.revisions.length>1&&<details><summary>{t(`查看 ${report.revisions.length-1} 次历史修订`,`View ${report.revisions.length-1} earlier revisions`)}</summary>{report.revisions.filter(row=>row.id!==report.latest.id).reverse().map(row=><div className="pm-record" key={str(row.id)}><b>{str(row.created_at)} · {person(row.editor_email)}</b><Progress value={row.production_progress} locale={locale}/><p>{str(row.completed_work)}</p><FileList files={attachments(row.id)} locale={locale} renderFile={renderFile}/></div>)}</details>}</article>):<p className="pm-empty">{t("暂无工作日报","No daily reports")}</p>}</>}
-    {tab==="files"&&<><h3>{t("任务文件","Task files")}</h3><FileList files={files} locale={locale} renderFile={renderFile}/><h3>{t("日报与交接附件","Report & handover attachments")}</h3><FileList files={[...new Map(data.checkpointFiles.filter(file=>file.language_project_id===task.id).map(file=>[str(file.file_version_id),{...file,current_version_id:file.file_version_id}])).values()]} locale={locale} renderFile={renderFile}/></>}
+    {tab==="files"&&<FileDataBoundary locale={locale}><h3>{t("任务文件","Task files")}</h3><FileList files={files} locale={locale} renderFile={renderFile}/><h3>{t("日报与交接附件","Report & handover attachments")}</h3><FileList files={[...new Map(data.checkpointFiles.filter(file=>file.language_project_id===task.id).map(file=>[str(file.file_version_id),{...file,current_version_id:file.file_version_id}])).values()]} locale={locale} renderFile={renderFile}/></FileDataBoundary>}
     {tab==="history"&&<>{history.length?history.map(row=><article className="pm-record" key={`${row.kind}:${row.id}`}><div className="pm-record-head"><b>{row.kind==="assignment"?t("人员分配 / 调度","Assignment"):row.kind==="handover"?t("交接记录","Handover"):t(str(row.action).replace("project.pause","暂停制作").replace("project.resume","恢复制作").replace("project.terminate","终止版本"),str(row.action))}</b><small>{str(row.created_at)} · {person(row.changed_by||row.initiated_by||row.actor_email)}</small></div>{row.kind==="assignment"?<><p>{t("剪辑师：","Editor: ")}{person(row.previous_editor_email)} → {person(row.new_editor_email)}</p><p>{t("质检员：","Reviewer: ")}{person(row.previous_reviewer_email)} → {person(row.new_reviewer_email)}</p></>:row.kind==="handover"?<><p>{person(row.from_user_email)} → {person(row.to_user_email)} · {str(row.status)}</p><p>{str(row.risk_notes)}</p><p>{row.handover_type==="pm_confirmed"?t("项目管理人员确认后已立即生效","Applied immediately after project manager confirmation"):str(row.accept_notes)}</p><FileList files={[...new Map([...attachments(row.checkpoint_id),...handoverFiles(row)].map(file=>[str(file.file_version_id),file])).values()]} locale={locale} renderFile={renderFile}/></>:null}<p>{str(row.reason||row.details)}</p></article>):<p className="pm-empty">{t("暂无人员或交接记录","No assignment or handover records")}</p>}</>}
     </div>
   </ProjectModal>;
@@ -522,7 +535,10 @@ function ProjectAssignment({ids,data,locale,mutate,onClose,onDone,refreshPlatfor
   const roleName=(role:AssignmentRole)=>role==="editor"?t("剪辑师","Editor"):t("质检员","Reviewer");
   const pending=data.handovers.some(row=>ids.includes(str(row.language_project_id))&&row.status==="pending");
   const locked=data.languages.some(task=>ids.includes(str(task.id))&&(closed(task)||closed(data.projects.find(row=>row.id===task.project_id)??{})));
-  const blocked=locked||pending||tasks.length>20||needsRead||busy;
+  const fileResource = useContext(PlatformFilesContext)?.details;
+  const fileState = useFileRead(fileResource);
+  const filesReady = fileState.status === "ready";
+  const blocked=locked||pending||tasks.length>20||needsRead||busy||!filesReady;
   const attachments:Row[]=[...new Map([...data.fileRecords.filter(file=>ids.includes(str(file.language_project_id))),...data.checkpointFiles.filter(file=>ids.includes(str(file.language_project_id))).map(file=>({...file,current_version_id:file.file_version_id}) as Row)].filter(file=>file.current_version_id).map(file=>[str(file.current_version_id),file])).values()];
   useDraftRisk(!done&&(busy||dirty));
   const close=()=>{if(!lock.current&&(done||!dirty||window.confirm(t("尚未确认，放弃本次人员安排？","Discard this unconfirmed assignment?"))))onClose();};
@@ -591,7 +607,8 @@ function ProjectAssignment({ids,data,locale,mutate,onClose,onDone,refreshPlatfor
     {locked&&<p role="alert">{t("任务已关闭，人员安排已锁定。","Closed tasks cannot be reassigned.")}</p>}
     {pending&&<p role="alert">{t("请先处理已有的待确认交接。","Resolve the existing pending handover first.")}</p>}
     {tasks.length>20&&<p role="alert">{t("每次最多选择20项。","Select up to 20 tasks.")}</p>}
-    {!done&&<form id={formId} className="pm-assignment-roles" onSubmit={event=>{
+    {!filesReady && <FileReadNotice locale={locale} failed={fileState.status === "error"} retry={() => { void fileResource?.read().catch(() => {}); }} />}
+    {!done&&filesReady&&<form id={formId} className="pm-assignment-roles" onSubmit={event=>{
       event.preventDefault();
       if (blocked || !selected.length) return;
       for (const role of selected) {

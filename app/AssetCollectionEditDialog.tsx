@@ -61,7 +61,7 @@ export default function AssetCollectionEditDialog({ collection, locale, close, s
       if (!response.ok && response.status === 409 && pending) {
         // A lost response followed by the same revision may mean the first write succeeded.
         // Read through the existing authorized platform endpoint before confirming anything.
-        const check = await workspaceFetch("/api/platform", { cache: "no-store", signal: AbortSignal.timeout(30000) });
+        const check = await workspaceFetch("/api/platform?view=core", { cache: "no-store", signal: AbortSignal.timeout(30000) });
         const platform: unknown = await check.json();
         if (!current()) return;
         if (!check.ok || !platform || typeof platform !== "object" || !Array.isArray((platform as Row).assetCollections)) throw Error("UNCONFIRMED");

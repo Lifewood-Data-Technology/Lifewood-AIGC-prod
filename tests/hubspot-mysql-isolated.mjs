@@ -1,7 +1,7 @@
 // Run from the repository root: node tests/hubspot-mysql-isolated.mjs --owned-docker
 import assert from 'node:assert/strict';
 import {createHash,randomBytes} from 'node:crypto';
-import {readMigrations} from '../scripts/mysql/migrations.mjs';
+import {currentSchemaVersion,readMigrations} from '../scripts/mysql/migrations.mjs';
 import {runMigrations} from '../scripts/mysql-migrate.mjs';
 import {verifySchema,schemaForVersion} from '../scripts/mysql/verify-schema.mjs';
 import {verifyHubSpotRelationships} from '../scripts/mysql/verify-hubspot-schema.mjs';
@@ -21,11 +21,10 @@ async function rehearsal({c,assertOwned,loopback,nativeDump,nativeImport}) {
   await assertOwned(c);
   const suffix=randomBytes(8).toString('hex');
   const db='hs_src_'+suffix, target='hs_dst_'+suffix, user='hs_dml_'+suffix, password=randomBytes(32).toString('hex');
-  const old='0013', latest='0016';
+  const old='0013', latest=currentSchemaVersion;
   for(const schema of [db,target]) await c.query('CREATE DATABASE '+schema+' CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin');
   await c.query('USE '+db);
-  const migrations=await readMigrations(), base=migrations.filter(m=>m.version<=old), delta=migrations.find(m=>m.version==='0014'), projectIntake=migrations.find(m=>m.version==='0015'), aigcOrigin=migrations.at(-1);
-  assert.equal(aigcOrigin.version,latest);
+  const migrations=await readMigrations(), base=migrations.filter(m=>m.version<=old), delta=migrations.find(m=>m.version==='0014'), projectIntake=migrations.find(m=>m.version==='0015'), aigcOrigin=migrations.find(m=>m.version==='0016');
   assert.equal(projectIntake.statements.length,2);
   assert.equal(aigcOrigin.statements.length,4);
   assert.equal(base.at(-1).digest,'9b34a55fe093a0658dc88462c259509507199fea9a31fff01d62b1f2f59f1457');

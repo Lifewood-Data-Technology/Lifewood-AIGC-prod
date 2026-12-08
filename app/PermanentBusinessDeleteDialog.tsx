@@ -197,6 +197,9 @@ function DeleteTarget({ target, owner, locale, close, position, total, completed
       const subitem = target.kind === "video" || target.kind === "language";
       if (subitem && subitemMessages[reason.code]) return subitemMessages[reason.code][zh ? 0 : 1];
       if (messages[reason.code]) return messages[reason.code][zh ? 0 : 1];
+      if (!submitted && (reason.status === 403 || reason.status === 404)) return zh
+        ? "当前无法查看这条记录。请关闭弹窗并刷新列表，核对你仍可访问的项目。本次尚未提交删除。"
+        : "This record is unavailable. Close this dialog and refresh the list to see your current records. No deletion was submitted.";
       if (reason.status === 403 || reason.status === 404) return zh ? "记录不存在或访问权限已变化。原操作记录已保留，请核对权限后再继续。" : "Record unavailable or access changed. The original operation receipt is retained. Review access before continuing.";
     }
     if (!submitted) return zh ? "删除影响范围加载失败，尚未提交删除。请关闭后重新核对；若仍失败，请联系管理员检查服务端错误。" : "The deletion impact could not be loaded. No deletion was submitted. Close and review again; if this persists, ask an administrator to check the server error.";

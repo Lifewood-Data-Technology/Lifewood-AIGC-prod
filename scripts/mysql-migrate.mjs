@@ -6,6 +6,7 @@ import {verifyTriggers} from './mysql/verify-triggers.mjs';
 import {mysqlOptions} from '../db/mysql/config.ts';
 import {readMigrations} from './mysql/migrations.mjs';
 import {backfillDeseretVideoAspects} from './mysql/deseret-video-backfill.mjs';
+import {applyExplorerIndexes} from './mysql/explorer-indexes.mjs';
 
 async function applyVideoProvenance(c, migration) {
   const [columns] = await c.query(
@@ -43,7 +44,9 @@ export async function runMigrations(c, verifyComplete = false) {
       const previous = history.find(h => h.version === migration.version);
       if (previous?.completed === 1) continue;
       if (!previous) await c.execute('INSERT INTO _lifewood_migrations(version,sha256) VALUES (?,?)', [migration.version, migration.digest]);
-      if (migration.version === '0012') {
+      if (migration.version === '0017') {
+        await applyExplorerIndexes(c, migration);
+      } else if (migration.version === '0012') {
         await applyVideoProvenance(c, migration);
       } else if (!previous || migration.version === '0011') {
         // 0011 is transactional and idempotent. Schema verification cannot detect a rolled-back repair.
