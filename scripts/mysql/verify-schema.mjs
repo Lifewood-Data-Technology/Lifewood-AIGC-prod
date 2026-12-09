@@ -6,6 +6,12 @@ import {explorerIndexes, verifyExplorerIndexes} from './explorer-indexes.mjs';
 export function schemaForVersion(version=currentSchemaVersion) {
  if (!migrationNames.some(name => name.slice(0, 4) === version)) throw Error('Unknown schema version');
  const schema=structuredClone(snapshot);
+ if (version < '0018' && schema.tables.hubspot_project_links) {
+  delete schema.tables.hubspot_company_clients;
+  const projects=schema.tables.hubspot_project_links;
+  for (const name of ['client_source','confirmed_company_id','planned_due_date']) delete projects.columns[name];
+  delete projects.checkConstraints.ck_hs_project_confirmation;
+ }
  if (version < '0017') for (const [table,name] of explorerIndexes) delete schema.tables[table].indexes[name];
  if (version < '0016' && schema.tables.hubspot_project_links) {
   const links=schema.tables.hubspot_object_links, projects=schema.tables.hubspot_project_links;

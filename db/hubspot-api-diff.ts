@@ -3,8 +3,9 @@ import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { env } from "../runtime/node-environment";
 import { getHubSpotConfig, readHubSpotTicket } from "../runtime/hubspot-sync";
 import { hashHubSpotProperties, hubspotPropertyNames } from "../lib/hubspot-contract";
-import { ticketInLinkScope, dateInstant, hsConnection, hsRows, requestSnapshot, resumeQueuedJobsAfterReview, reviseFromHubSpot, safeTicket, ticketIds, updateHubSpotLink, type HubSpotConfig, type HubSpotDatabase, type HubSpotTicket } from "./hubspot-integration";
+import { companyForLink, ticketInLinkScope, dateInstant, hsConnection, hsRows, requestSnapshot, resumeQueuedJobsAfterReview, reviseFromHubSpot, safeTicket, ticketIds, updateHubSpotLink, type HubSpotConfig, type HubSpotDatabase, type HubSpotTicket } from "./hubspot-integration";
 import { hubspotSql as sql } from "./hubspot-sql";
+import { hubspotProjectSql as psql } from "./hubspot-project-sql";
 import { audit, canResolveTicketDiff, connectionFor, conflict, invalidField, priorReceipt, recheck, recordReceipt, visibleLink, type Actor } from "./hubspot-api-access";
 
 type Ticket=HubSpotTicket;
@@ -58,10 +59,12 @@ export async function resolveTicket(actor:Actor,id:string,input:Record<string,un
   return service.db.transaction(async c=>{
     const {config,link,request,view,data,base,remote,flags,prior}=await inspect(c);
     if(prior) return prior.result;
+    // Plan v3 §3.3 (review blocker): the same company rule as every other Ticket check, including a project confirmed in AIGC.
+    const [scopeLink]=link.project_id ? (await c.execute<RowDataPacket[]>(psql.P14,[link.project_id]))[0] : [];
     if(fresh.archived || fresh.id!==link.external_object_id || fresh.portalId!==config.portalId || fresh.properties.hs_pipeline!==config.pipelineId ||
        fresh.properties.service_type!=="video_generation" || freshHash!==view.remoteHash || dateInstant(fresh.properties.hs_lastmodifieddate)!==Number(link.remote_modified_ms) ||
        JSON.stringify(ticketIds(fresh).slice(1).sort())!==JSON.stringify((JSON.parse(link.hs_merged_object_ids) as string[]).sort()) || fresh.primaryCompanyId!==remote.primaryCompanyId ||
-       !fresh.primaryCompanyId || !Object.hasOwn(config.companyClients,fresh.primaryCompanyId) || config.companyClients[fresh.primaryCompanyId]!==link.client_id) throw conflict();
+       !fresh.primaryCompanyId || !companyForLink(config,scopeLink,fresh.primaryCompanyId,link.client_id)) throw conflict();
     let revision=view.expectedRevision,planVersion=view.expectedPlanVersion;
     const projectId=link.project_id || request?.project_id;
     const changeRequest=decision==="accept_remote" && projectId ? {id:receiptId,projectId,actor:actor.email,status:"requested",baseHash:view.baseHash,remoteHash:view.remoteHash,base:view.base,proposed:view.remote,local:view.local}:null;

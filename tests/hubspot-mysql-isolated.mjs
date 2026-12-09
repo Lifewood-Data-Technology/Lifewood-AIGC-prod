@@ -48,7 +48,7 @@ async function rehearsal({c,assertOwned,loopback,nativeDump,nativeImport}) {
   await runMigrations(c);await runMigrations(c);
   const now=await tableSnapshot(c);
   for(const name of Object.keys(legacy.tables)) assert.deepEqual(now[name],counts[name],name);
-  assert.equal(Object.keys(now).length,91);
+  assert.equal(Object.keys(now).length,92);
   assert.deepEqual(await triggers(c),oldTriggers);
 
   await c.query("CREATE USER '"+user+"'@'%' IDENTIFIED BY ?",[password]);

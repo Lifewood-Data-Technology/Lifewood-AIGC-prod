@@ -1026,6 +1026,15 @@ describe("HubSpot Project intake", () => {
       assert.ok(state.blocked.length);assert.equal(P.hubspotAcceptancePayload(state,{scope:"",taskId:""}),null);
     }
     assert.ok(P.hubspotAcceptance(summary(projectLink()),request,[],[],"en")!.blocked.some(text=>/at least one video/.test(text)));
+    // Plan v3 §2.3: during a company review the withheld stage reads as unknown; point to the review, not the stage.
+    const companyReview={fromCompanyId:"22",toCompanyId:"23",fromCompanyName:null,toCompanyName:null,toKind:"customer",toClientId:"other",
+      sameCustomer:false,accepted:false,actions:["restore_hubspot","reassign_request"]} as NonNullable<ProjectLink["companyReview"]>;
+    const review=projectLink({syncState:"pending_review",stage:null,companyReview});
+    const paused=P.hubspotAcceptance(summary(review),request,[["en-US"]],[],"zh")!;
+    assert.equal(paused.blocked.length,1);assert.match(paused.blocked[0],/公司有变动/);assert.doesNotMatch(paused.blocked.join(),/阶段/);
+    assert.equal(P.hubspotCompanyReviewPending(review),true);
+    assert.equal(P.hubspotCompanyReviewPending(projectLink({companyReview})),false);
+    assert.equal(P.hubspotCompanyReviewPending(projectLink()),false);
   });
   it("lists staged Projects separately and collapses Tickets waiting for their Project", async () => {
     const summary = { mode: "readonly_poll", createEnabled: false, completedWriteback: false, actions: ["sync"],
@@ -1064,5 +1073,243 @@ describe("HubSpot Project intake", () => {
     assert.match(list!.textContent ?? "", /截止日期2027-01-06 → 2027-01-13/);
     assert.match(list!.textContent ?? "", /项目描述（空） → New brief/);
     assert.match(text(), /已核对，保留本地内容并继续同步/);
+  });
+});
+
+describe("plan v3 · completing staged Projects, company review and company settings", () => {
+  type PL = import("../lib/hubspot-contract.ts").HubSpotProjectLinkSummary;
+  const staged = (patch: Partial<PL> = {}): PL => ({ id: "pl1", externalProjectId: "931200000102", requestId: null, projectId: null, clientId: null, name: "Harbor Dental intro",
+    stage: "Planning", syncState: "staging", flags: ["missing_company", "missing_due_date"], externalDueDate: null, languages: "English", ticketCount: 0, revision: 3,
+    ticketIds: [], pendingTicketIds: [], outbound: null, companyId: "24019977031", companyName: "Harbor Dental Group", plannedDueDate: null, clientSource: null,
+    intake: { situation: "both", knownClientId: null, salesEmail: null, suggestedSalesEmail: "sunny@example.test", needsDue: false, canComplete: true, canRemember: true, shared: false }, ...patch }) as PL;
+  const panelSummary = (links: PL[]) => ({ mode: "controlled_bidirectional", createEnabled: false, completedWriteback: false, actions: ["sync", "bind"], links: [],
+    projectLinks: links, serverBusinessDate: "2026-12-09" }) as unknown as import("../lib/hubspot-contract.ts").HubSpotPlatformSummary;
+  const clients = [
+    { id: "c-fitmi", name: "FITMI", legal_name: "FITMI Pte Ltd", owner_email: "sunny@example.test", owner_name: "Sunny He", status: "Active" },
+    { id: "c-md", name: "MDLand", legal_name: "MDLand Holdings", owner_email: "georges@example.test", owner_name: "Georges Yip", status: "Active" },
+    { id: "c-harbor", name: "Harbor Dental", legal_name: "", owner_email: "sunny@example.test", owner_name: "Sunny He", status: "Active" },
+  ];
+  const salesOwners = [{ email: "sunny@example.test", name: "Sunny He" }, { email: "georges@example.test", name: "Georges Yip" }];
+  const company = (patch: Partial<import("../app/HubSpotPanels.tsx").HubSpotCompanySetting>) => ({ companyId: "1", companyName: null, kind: "customer", clientId: "c-fitmi",
+    outboundPrimary: false, source: "settings", revision: 1, editable: true, ...patch });
+  const radio = (value: string) => document.querySelector<HTMLInputElement>(`input[type=radio][value="${value}"]`);
+  const choice = (label: RegExp) => [...document.querySelectorAll("label")].find(item => label.test(item.textContent ?? ""))?.querySelector<HTMLInputElement>("input[type=radio]");
+  async function check(input: HTMLInputElement | null | undefined) { assert.ok(input, "missing radio"); await React.act(async () => input!.click()); await flush(); }
+  const panel = (links: PL[], extra: Row = {}) => React.createElement(P.HubSpotIntakePanel, { summary: panelSummary(links), clients, locale: "zh", refresh: () => {}, showStaging: true,
+    salesOwners, canCreateCustomer: true, ...extra });
+
+  it("matches customers by name or legal name in both directions and word by word", () => {
+    const harbor = { name: "Harbor Dental", legal_name: "Harbor Dental Group Pte. Ltd." };
+    assert.equal(P.hubspotCustomerMatches(harbor, ""), true);
+    assert.equal(P.hubspotCustomerMatches(harbor, "HARBOR"), true);
+    assert.equal(P.hubspotCustomerMatches(harbor, "Harbor Dental Group (Singapore)"), true, "the query may contain the name");
+    assert.equal(P.hubspotCustomerMatches(harbor, "dental harbor"), true);
+    assert.equal(P.hubspotCustomerMatches(harbor, "fitmi"), false);
+  });
+
+  it("starts with an empty search, drops a choice the new search hides with its remember option, and names the refusal", async () => {
+    routes["GET /api/integrations/hubspot/companies"] = () => ({ status: 200, body: { connectionMode: "controlled_bidirectional",
+      companies: [company({ companyId: "24019977001", companyName: "FITMI Pte Ltd", outboundPrimary: true })] } });
+    routes["POST /api/integrations/hubspot/project-links/pl1/complete"] = () => ({ status: 409, body: { error: "The HubSpot Project cannot go to the PM pool yet: missing_owner.", code: "HUBSPOT_INTAKE_BLOCKED" } });
+    await render(panel([staged()]));
+    assert.match(text(), /还没有对应的 AIGC 客户/);
+    await click("补齐项目资料");
+    const search = dialog()!.querySelector<HTMLInputElement>("input[type=search]")!;
+    assert.equal(search.value, "", "the search box starts empty");
+    assert.ok(radio("c-fitmi") && radio("c-md") && radio("c-harbor"));
+    await setValue(search, "harbor dental group pte ltd");
+    assert.equal(radio("c-fitmi"), null);
+    await check(radio("c-harbor"));
+    assert.match(text(), /已选：Harbor Dental/);
+    await check(choice(/以后 HubSpot 公司「Harbor Dental Group」的项目也归到这个客户/));
+    await setValue(search, "fitmi");
+    assert.match(text(), /已选：未选择/);
+    assert.equal(choice(/只用于这个项目/)!.checked, true, "the remember option is cleared with the hidden choice");
+    await check(radio("c-fitmi"));
+    assert.match(text(), /这个客户已有公司 FITMI Pte Ltd，AIGC 建单仍默认用 FITMI Pte Ltd/);
+    assert.match(text(), /客户要求交付日HubSpot 未提供/, "both dates are shown side by side");
+    const date = dialog()!.querySelector<HTMLInputElement>("input[type=date]")!;
+    assert.equal(date.min, "2026-12-09"); assert.equal(date.max, "2028-12-09");
+    await setValue(date, "2026-12-28");
+    assert.match(text(), /即将提交：客户 FITMI · 负责销售 Sunny He · 计划交付日 2026-12-28 · 只用于这个项目/);
+    await click("提交到 PM 待受理");
+    const posted = calls.find(call => call.method === "POST")!;
+    assert.deepEqual(posted.body, { revision: 3, client: { mode: "existing", clientId: "c-fitmi" }, plannedDueDate: "2026-12-28" });
+    assert.match(text(), /这个客户的负责销售账号已停用或未指定，请客户管理员更换/);
+    assert.ok(dialog(), "the dialog stays open after a refusal");
+    assertHygiene("completion refusal");
+  });
+
+  it("creates a new customer for customer managers and remembers the company when chosen", async () => {
+    routes["GET /api/integrations/hubspot/companies"] = () => ({ status: 200, body: { companies: [] } });
+    routes["POST /api/integrations/hubspot/project-links/pl1/complete"] = () => ({ status: 200, body: { requestId: "r9" } });
+    let refreshed = 0;
+    await render(panel([staged()], { refresh: () => { refreshed += 1; } }));
+    await click("补齐项目资料");
+    await click("新建客户");
+    const inputs = [...dialog()!.querySelectorAll<HTMLInputElement>(".hs-form input:not([type])")];
+    assert.deepEqual(inputs.map(input => input.value), ["Harbor Dental Group", "Harbor Dental Group"], "name and legal name start from the HubSpot company");
+    const selects = [...dialog()!.querySelectorAll<HTMLSelectElement>("select")];
+    assert.equal(selects[0].value, "sunny@example.test", "the HubSpot owner's sales account is preselected");
+    assert.deepEqual([selects[1].value, selects[2].value], ["", "Other"], "the region is chosen by hand; the industry starts at Other");
+    assert.match(text(), /HubSpot 项目负责人对应的销售是 Sunny He，仅供参考/);
+    await setValue(selects[1], "Singapore");
+    await setValue(selects[2], "Healthcare");
+    await setValue(dialog()!.querySelector<HTMLInputElement>("input[type=date]")!, "2026-12-28");
+    await check(choice(/以后 HubSpot 公司/));
+    assert.match(text(), /即将提交：客户 新建客户「Harbor Dental Group」 · 负责销售 Sunny He/);
+    await click("提交到 PM 待受理");
+    assert.deepEqual(calls.find(call => call.method === "POST")!.body, { revision: 3, scope: "remember", plannedDueDate: "2026-12-28",
+      client: { mode: "new", name: "Harbor Dental Group", legalName: "Harbor Dental Group", salesEmail: "sunny@example.test", region: "Singapore", industry: "Healthcare" } });
+    assert.equal(dialog(), null);
+    assert.match(text(), /已进入 PM 待受理/);
+    assert.equal(refreshed, 1);
+
+    await render(panel([staged({ intake: { situation: "client", knownClientId: null, salesEmail: null, suggestedSalesEmail: null, needsDue: false, canComplete: true, canRemember: false, shared: true } })], { canCreateCustomer: false }));
+    await click("确认客户归属");
+    assert.equal(button("新建客户"), undefined, "only customer managers create customers");
+    assert.match(text(), /这家公司由多个个人客户共用，这次选择只用于这个项目/);
+    assert.equal(choice(/以后 HubSpot 公司/), undefined);
+  });
+
+  it("only asks for the planned date when the customer is already known", async () => {
+    routes["POST /api/integrations/hubspot/project-links/pl1/complete"] = () => ({ status: 200, body: { requestId: "r9" } });
+    await render(panel([staged({ flags: ["missing_due_date"], intake: { situation: "due", knownClientId: "c-fitmi", salesEmail: "sunny@example.test", suggestedSalesEmail: null, needsDue: true, canComplete: true, canRemember: false, shared: false } })]));
+    assert.match(text(), /客户：FITMI/);
+    await click("填写计划交付日");
+    assert.equal(dialog()!.querySelector("input[type=search]"), null, "no customer step");
+    assert.match(dialog()!.textContent ?? "", /客户FITMI/); assert.match(dialog()!.textContent ?? "", /负责销售Sunny He/);
+    await setValue(dialog()!.querySelector<HTMLInputElement>("input[type=date]")!, "2026-12-20");
+    await click("提交到 PM 待受理");
+    assert.deepEqual(calls.find(call => call.method === "POST")!.body, { revision: 3, client: { mode: "keep" }, plannedDueDate: "2026-12-20" });
+  });
+
+  it("a Project made by hand under the Deseret company waits for an explicit confirmation as Deseret Book", async () => {
+    routes["POST /api/integrations/hubspot/project-links/pl1/complete"] = () => ({ status: 200, body: { requestId: "r9" } });
+    for (const needsDue of [false, true]) {
+      calls.length = 0;
+      await render(panel([staged({ flags: needsDue ? ["deseret_confirm_required", "missing_due_date"] : ["deseret_confirm_required"], externalDueDate: needsDue ? null : "2026-12-20",
+        intake: { situation: "deseret", knownClientId: "c-fitmi", salesEmail: "sunny@example.test", suggestedSalesEmail: null, needsDue, canComplete: true, canRemember: false, shared: false } })]));
+      assert.match(text(), /Deseret 手动建单，请确认非系统已自动推送的书后再提交/);
+      assert.match(text(), /Deseret 手动建单，待确认/);
+      assert.doesNotMatch(text(), /缺少客户映射|还没有对应的 AIGC 客户/, "no contradicting customer labels");
+      await click("确认归入 Deseret Book");
+      assert.equal(dialog()!.querySelector("input[type=search]"), null, "the customer is fixed, never chosen");
+      assert.match(dialog()!.textContent ?? "", /Deseret 手动建单，请确认非系统已自动推送的书后再提交/);
+      assert.equal(Boolean(dialog()!.querySelector("input[type=date]")), needsDue);
+      if (needsDue) await setValue(dialog()!.querySelector<HTMLInputElement>("input[type=date]")!, "2026-12-28");
+      await click("提交到 PM 待受理");
+      assert.deepEqual(calls.find(call => call.method === "POST")!.body, { revision: 3, client: { mode: "keep" }, ...(needsDue ? { plannedDueDate: "2026-12-28" } : {}) });
+    }
+  });
+
+  it("explains every staged reason AIGC cannot complete", async () => {
+    const other = { situation: "other", knownClientId: null, salesEmail: null, suggestedSalesEmail: null, needsDue: false, canComplete: false, canRemember: false, shared: false } as const;
+    await render(panel([
+      staged({ id: "a", name: "Locked", flags: ["customer_locked"], intake: other }),
+      staged({ id: "b", name: "Legacy", flags: ["legacy_ticket_intake"], intake: other }),
+      staged({ id: "c", name: "No company", companyId: null, flags: ["missing_company"], intake: other }),
+      staged({ id: "d", name: "Hold", stage: "On Hold", flags: ["external_hold"], intake: other }),
+      staged({ id: "e", name: "Sales", flags: ["missing_owner"], intake: { ...other, situation: "sales", knownClientId: "c-md" } }),
+    ]));
+    for (const reason of [/这个客户正在删除，删除完成或撤销后再处理/, /这个项目的工单已按旧方式受理过，不会再生成需求/, /请在 HubSpot 为项目设置主公司/,
+      /HubSpot 阶段恢复为规划中或执行中后自动处理/, /待客户管理员指定负责销售/]) assert.match(text(), reason);
+    assert.equal(document.querySelectorAll(".hs-staging tbody button").length, 0);
+  });
+
+  const review = (patch: Partial<NonNullable<PL["companyReview"]>> = {}) => ({ fromCompanyId: "24019977001", toCompanyId: "24019977010", fromCompanyName: null, toCompanyName: null, toKind: "customer" as const,
+    toClientId: "c-md", sameCustomer: false, accepted: false, actions: ["restore_hubspot", "reassign_request"] as NonNullable<PL["companyReview"]>["actions"], ...patch });
+  it("an accepted project with another customer's company can only be put back, after an in-form confirmation", async () => {
+    routes["POST /api/integrations/hubspot/project-links/pl1/review"] = () => ({ status: 200, body: { action: "restore_hubspot" } });
+    const link = staged({ requestId: "r1", projectId: "p1", clientId: "c-fitmi", syncState: "pending_review", flags: ["ownership_changed"], companyId: null, companyName: null, intake: undefined,
+      companyReview: review({ accepted: true, actions: ["restore_hubspot"] }) });
+    await render(React.createElement(P.HubSpotProjectLinks, { summary: panelSummary([link]), project: { id: "p1", project_owner_email: "pm@example.test" }, languages: [], clients,
+      locale: "zh", refresh: () => {}, accountEmail: "pm@example.test" }));
+    assert.match(text(), /它属于另一个客户「MDLand」/);
+    assert.match(text(), /项目已受理，暂不支持转到其他客户，请联系管理员/);
+    assert.equal(button(/已核对/), undefined, "no generic acknowledge for a company change");
+    assert.equal(button(/改归/), undefined);
+    await click("改回 HubSpot");
+    assert.equal(calls.length, 0, "nothing is written before the confirmation");
+    assert.match(text(), /将把 HubSpot 项目的主公司从「HubSpot 公司 #24019977010」改回「HubSpot 公司 #24019977001」/);
+    await click("确认改回 HubSpot");
+    assert.deepEqual(calls[0].body, { revision: 3, action: "restore_hubspot" });
+    assert.match(text(), /已改回 HubSpot，下一次同步确认后自动恢复/);
+  });
+
+  it("same-customer changes continue after review; a pending request moves to a chosen customer", async () => {
+    routes["POST /api/integrations/hubspot/project-links/pl1/review"] = () => ({ status: 200, body: {} });
+    const link = staged({ requestId: "r1", clientId: "c-fitmi", syncState: "pending_review", flags: ["ownership_changed"], companyId: null, companyName: null, intake: undefined,
+      companyReview: review({ toClientId: "c-fitmi", sameCustomer: true, actions: ["accept_new_company", "restore_hubspot"] }) });
+    const accept = (target: PL) => React.createElement(P.HubSpotAcceptanceScope, { locale: "zh", value: { scope: "", taskId: "" }, onChange: () => {},
+      state: P.hubspotAcceptance(panelSummary([target]), { id: "r1", creation_mode: "hubspot_intake", status: "submitted" }, [["en-US"]], [], "zh"),
+      acknowledge: { refresh: () => {}, clients, salesOwners, canCreateCustomer: false } });
+    await render(accept(link));
+    assert.match(text(), /两家公司都属于 FITMI/);
+    await click("已核对，继续同步");
+    assert.deepEqual(calls[0].body, { revision: 3, action: "accept_new_company" });
+
+    calls = [];
+    await render(accept({ ...link, companyReview: review({ toKind: "none", toClientId: null }) } as PL));
+    assert.match(text(), /这家公司没有固定的 AIGC 客户/);
+    await click("改归客户…");
+    assert.equal(button("改归所选客户")!.disabled, true);
+    await check(radio("c-md"));
+    await click("改归所选客户");
+    assert.deepEqual(calls[0].body, { revision: 3, action: "reassign_request", client: { mode: "existing", clientId: "c-md" } });
+
+    calls = [];
+    routes["POST /api/integrations/hubspot/project-links/pl1/review"] = () => ({ status: 409, body: { error: "The project is already accepted.", code: "HUBSPOT_PROJECT_ACCEPTED" } });
+    await render(accept({ ...link, companyReview: review() } as PL));
+    await click("改归 MDLand");
+    await click("确认改归 MDLand");
+    assert.deepEqual(calls[0].body, { revision: 3, action: "reassign_request", client: { mode: "keep" } });
+    assert.match(text(), /项目已受理，暂不支持转到其他客户，请联系管理员/);
+  });
+
+  it("maps refusals to business wording", () => {
+    assert.match(P.hubspotIntakeErrorText("zh", { status: 409, message: "x", code: "HUBSPOT_CONFLICT" }), /HubSpot 或本地资料刚变过，请刷新后再试/);
+    assert.match(P.hubspotIntakeErrorText("zh", { status: 409, message: "x", code: "CUSTOMER_DUPLICATE" }), /已有同名客户/);
+    assert.match(P.hubspotIntakeErrorText("en", { status: 409, message: "The HubSpot Project cannot go to the PM pool yet: customer_locked, external_hold.", code: "HUBSPOT_INTAKE_BLOCKED" }), /being deleted.*on hold/);
+    assert.doesNotMatch(P.hubspotIntakeErrorText("zh", { status: 409, message: "x", code: "HUBSPOT_CONFLICT" }), /工单/);
+  });
+
+  it("lists HubSpot companies with their customers, defaults and locked rows, and changes them with revisions", async () => {
+    const companies = [
+      company({ companyId: "24019977001", companyName: "FITMI Pte Ltd", outboundPrimary: true, revision: 2 }),
+      company({ companyId: "24019977002", companyName: "Victory Concept", revision: 4 }),
+      company({ companyId: "341576835801", companyName: "Individual", kind: "shared", clientId: null, source: "env_import" }),
+      company({ companyId: "24019977010", kind: "customer", clientId: "c-md", source: "env", revision: null, editable: false }),
+      company({ companyId: "338487480054", companyName: "Deseret Book", kind: "deseret", clientId: "c-deseret", outboundPrimary: true, source: "deseret", revision: null, editable: false }),
+    ];
+    routes["GET /api/integrations/hubspot/companies"] = () => ({ status: 200, body: { connectionMode: "controlled_bidirectional", companies } });
+    routes["POST /api/integrations/hubspot/companies"] = () => ({ status: 200, body: { companyId: "x", revision: 2 } });
+    await render(React.createElement(P.HubSpotCompanySettingsDialog, { clients, locale: "zh", onClose: () => {} }));
+    for (const expected of [/FITMI Pte Ltd/, /不固定，每个项目单独选/, /共用公司/, /系统对接（锁定）/, /服务器配置（启动时自动导入）/, /MDLand/, /默认/]) assert.match(text(), expected);
+    const rows = [...document.querySelectorAll(".hs-company-settings tbody tr")];
+    const row = (id: string) => rows.find(item => (item.textContent ?? "").includes(`#${id}`))!;
+    assert.match(row("338487480054").textContent ?? "", /不可修改/);
+    assert.match(row("24019977010").textContent ?? "", /不可修改/);
+    await click("设为默认", row("24019977002"));
+    assert.deepEqual(calls.find(call => call.method === "POST")!.body, { op: "default", companyId: "24019977002", revision: 4 });
+
+    calls = [];
+    await click("删除", row("24019977002"));
+    assert.equal(calls.length, 0, "deleting asks first, inside the row");
+    await click("确认删除");
+    assert.deepEqual(calls.find(call => call.method === "POST")!.body, { op: "delete", companyId: "24019977002", revision: 4 });
+
+    calls = [];
+    await click("添加对应");
+    const card = document.querySelector<HTMLElement>(".hs-company-settings .hs-card")!;
+    await setValue(card.querySelector<HTMLInputElement>("input[inputmode=numeric]")!, "555001");
+    await setValue(card.querySelector<HTMLSelectElement>("select")!, "c-md");
+    await click("保存", card);
+    assert.deepEqual(calls.find(call => call.method === "POST")!.body, { op: "add", companyId: "555001", kind: "customer", clientId: "c-md" });
+    assert.match(text(), /已添加对应/);
+
+    routes["GET /api/integrations/hubspot/companies"] = () => ({ status: 403, body: { error: "Forbidden", code: "HUBSPOT_FORBIDDEN" } });
+    await render(React.createElement(P.HubSpotCompanySettings, { clients, locale: "zh" }));
+    assert.match(text(), /需要客户资料管理权限/);
   });
 });

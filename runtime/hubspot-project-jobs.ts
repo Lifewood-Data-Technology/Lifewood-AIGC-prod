@@ -2,11 +2,11 @@ import { randomUUID } from "node:crypto";
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { hubspotSql as sql } from "../db/hubspot-sql.ts";
 import { hubspotProjectSql as psql } from "../db/hubspot-project-sql.ts";
-import { calendarDay, companyForClient as mappedCompany, dateInstant, enqueueHubSpotTaskOrigin, hsAudit, hsConnection, hsRows, hsWrite, one, ownedConnection, validHubSpotId, writeScopeAllows, type HubSpotConfig } from "../db/hubspot-integration.ts";
+import { calendarDay, companyForClient as mappedCompany, companyForLink, dateInstant, enqueueHubSpotTaskOrigin, hsAudit, hsConnection, hsRows, hsWrite, one, ownedConnection, validHubSpotId, writeScopeAllows, type HubSpotConfig } from "../db/hubspot-integration.ts";
 import { hashHubSpotProject, pendingProjectTickets, safeProject, type HubSpotProject } from "../db/hubspot-project.ts";
 import { hubspotProjectPipelineId, hubspotProjectStageIds, hubspotProjectStageName, hubspotStageName } from "../lib/hubspot-contract.ts";
 import { readHubSpotDeliveryProof } from "../db/hubspot-delivery.ts";
-import { companyForClient, HubSpotRejectedWrite, retryAt, type HubSpotWorkerOptions } from "./hubspot-jobs.ts";
+import { HubSpotRejectedWrite, retryAt, type HubSpotWorkerOptions } from "./hubspot-jobs.ts";
 
 /* D-SYNC-1 §9.11. Each cycle (inside the polling lease): enqueue Deseret Project creation (S5), backfill one AIGC Ticket
  * per language task (S3), detect Project completion (S4), then dispatch the single-slot Project outbox. */
@@ -69,7 +69,7 @@ async function enqueueTaskTickets(c:PoolConnection,config:HubSpotConfig,conn:Row
     const activeStage=hubspotProjectStageName(snapshotOf(link).properties?.hs_pipeline_stage);
     if(link.sync_state!=="synced" || !(activeStage==="Planning" || activeStage==="Execution" || activeStage==="Review") || (await pendingProjectTickets(c,link)).length) continue;
     const [project]=await hsRows(c,liveProject,link.project_id);
-    if(!project || !companyForClient(config,snapshotOf(link).primaryCompanyId,project.client_id) || !writeScopeAllows(config,link.project_id)) continue;
+    if(!project || !companyForLink(config,link,snapshotOf(link).primaryCompanyId,project.client_id) || !writeScopeAllows(config,link.project_id)) continue;
     for(const task of await hsRows(c,psql.P17,project.id)) {
       if(await enqueueHubSpotTaskOrigin(c,config,String(project.id),String(task.id),String(project.client_id))!=null) queued++;
       if(queued>=20) break;
@@ -294,7 +294,7 @@ async function dispatchProjectOp(options:HubSpotWorkerOptions,owner:string,row:R
     const completion=await projectCompletion(c,link,config.timeZone,before?.ticketIds);
     if(!completion.ready || completion.actualCompletionDate!==date) return finish("blocked","COMPLETION_CHANGED");
     if(!before || before.id!==link.external_project_id || before.archived || before.properties.hs_pipeline!==(config.projectPipelineId ?? hubspotProjectPipelineId) ||
-      before.primaryCompanyId!==payload.companyId || !companyForClient(config,before.primaryCompanyId,link.client_id)) {
+      before.primaryCompanyId!==payload.companyId || !companyForLink(config,link,before.primaryCompanyId,link.client_id)) {
       await finish("blocked","REMOTE_SCOPE_CHANGED");
       const [fresh]=await hsRows(c,psql.P06,link.id);
       if(before) await review(c,fresh,"ownership_changed",{remote:safeProject(before)});

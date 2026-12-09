@@ -6,7 +6,7 @@ import type { HubSpotProject } from "../db/hubspot-project.ts";
 import { canCloseHubSpotStage, hashHubSpotProperties, hubspotLanguageForCode, hubspotProjectStageName, hubspotPropertyNames, hubspotStageName } from "../lib/hubspot-contract.ts";
 import { hubspotProjectSql as psql } from "../db/hubspot-project-sql.ts";
 import { pendingProjectTickets } from "../db/hubspot-project.ts";
-import { advanceHubSpotHead,companyForClient,isTaskOrigin,writeScopeAllows,calendarDay,changedInputs,completionProperties,dateInstant,hsAudit,hsConnection,hsNow,hsRows,hsWrite,lockTicketAliases,one,operationAllowed,ownedConnection,persistTicketAliases,requestSnapshot,resumeQueuedJobsAfterReview,safeTicket,ticketIds,updateHubSpotLink,validHubSpotId,type HubSpotCompletion,type HubSpotConfig,type HubSpotDatabase,type HubSpotTicket } from "../db/hubspot-integration.ts";
+import { advanceHubSpotHead,companyForClient,companyForLink,isTaskOrigin,outboundCompanyFor,writeScopeAllows,calendarDay,changedInputs,completionProperties,dateInstant,hsAudit,hsConnection,hsNow,hsRows,hsWrite,lockTicketAliases,one,operationAllowed,ownedConnection,persistTicketAliases,requestSnapshot,resumeQueuedJobsAfterReview,safeTicket,ticketIds,updateHubSpotLink,validHubSpotId,type HubSpotCompletion,type HubSpotConfig,type HubSpotDatabase,type HubSpotTicket } from "../db/hubspot-integration.ts";
 
 export interface HubSpotTransport {
   page(input:{windowStart:number;upper:number;after:string|null},signal:AbortSignal):Promise<{ids:string[];after:string|null}>;
@@ -25,6 +25,10 @@ export interface HubSpotTransport {
   prepareProjectCreate?(signal:AbortSignal):Promise<void>;
   createProject?(properties:Record<string,string>,signal:AbortSignal,companyId:string,dealId:string):Promise<{id:string}>;
   patchProject?(id:string,properties:Record<string,string>,signal:AbortSignal):Promise<void>;
+  /** Plan v3 §2.3: put a Project's Primary company back to the one it was confirmed for (association labels, v4). */
+  setProjectPrimaryCompany?(projectId:string,companyId:string,signal:AbortSignal):Promise<void>;
+  /** Plan v3 §3.4: a company's display name (null when unknown or unreadable). */
+  readCompanyName?(companyId:string,signal:AbortSignal):Promise<string|null>;
 }
 export interface HubSpotWorkerOptions {db:HubSpotDatabase;config:HubSpotConfig;transport:HubSpotTransport}
 export class HubSpotRejectedWrite extends Error {
@@ -85,8 +89,10 @@ async function liveScope(c:PoolConnection,link:RowDataPacket) {
   return true;
 }
 export { companyForClient };
-async function companyMatches(_c:PoolConnection,config:HubSpotConfig,link:RowDataPacket,companyId:string) {
-  return companyForClient(config,companyId,link.client_id);
+async function companyMatches(c:PoolConnection,config:HubSpotConfig,link:RowDataPacket,companyId:string) {
+  // Plan v3 §3.3: writes follow the same rule as reads — a Project's recorded company, else the mapping.
+  const [projectLink]=link.project_id ? await hsRows(c,psql.P14,link.project_id) : [];
+  return companyForLink(config,projectLink,companyId,link.client_id);
 }
 /** The unique Ticket key of a language task. Kept apart from request IDs, which use the same property (review #15). */
 export const taskOriginKey=(languageProjectId:unknown)=>"task:"+String(languageProjectId);
@@ -103,7 +109,7 @@ export async function taskTicket(c:PoolConnection,config:HubSpotConfig,link:RowD
   if(!task || !project || ["已终止","已暂停","已交付","已归档"].includes(String(task.status)) || ["已暂停","已终止"].includes(String(project.status))) return {blocked:"CREATE_TASK_UNAVAILABLE"};
   if(!projectLink?.external_project_id || projectLink.sync_state!=="synced") return {blocked:"CREATE_PROJECT_UNLINKED"};
   const companyId=JSON.parse(projectLink.raw_snapshot_json).primaryCompanyId;
-  if(!validHubSpotId(companyId) || !companyForClient(config,companyId,project.client_id) || project.client_id!==link.client_id) return {blocked:"CREATE_COMPANY_UNKNOWN"};
+  if(!validHubSpotId(companyId) || !companyForLink(config,projectLink,companyId,project.client_id) || project.client_id!==link.client_id) return {blocked:"CREATE_COMPANY_UNKNOWN"};
   // Round-2 review #2/#3: the gate and the company are checked against the Project read live just before sending.
   const liveStage=live ? hubspotProjectStageName(live.properties.hs_pipeline_stage) : null;
   if(live && (live.id!==String(projectLink.external_project_id) || live.archived || live.primaryCompanyId!==companyId ||
@@ -280,10 +286,11 @@ export async function dispatchHubSpotHead(options:HubSpotWorkerOptions,owner:str
       const [client]=await hsRows(c,sql.B06,l.client_id);
       const [sales]=await hsRows(c,"SELECT email FROM accounts WHERE email=? AND access_group='client' AND status='active' AND must_change_password=0 AND NOT EXISTS (SELECT 1 FROM account_permissions d WHERE d.account_email=accounts.email AND d.permission_key='requests.create' AND d.allowed=0) FOR UPDATE",r.sales_email);
       if(!sales || client.owner_email!==r.sales_email) return stop("blocked","CREATE_OWNER_CHANGED");
-      const companyIds=Object.keys(config.companyClients).filter(id=>config.companyClients[id]===r.client_id);
+      // Plan v2 §4.3: one candidate company, or the customer's explicit outbound primary among several.
+      const company=outboundCompanyFor(config,r.client_id);
       const owners=Object.keys(config.ownerEmails).filter(id=>config.ownerEmails[id]===r.sales_email);
-      if(companyIds.length!==1 || owners.length!==1 || !validHubSpotId(companyIds[0]) || !validHubSpotId(owners[0])) return stop("blocked","CREATE_MAPPING_AMBIGUOUS");
-      primaryCompanyId=companyIds[0];
+      if(!company || owners.length!==1 || !validHubSpotId(company) || !validHubSpotId(owners[0])) return stop("blocked","CREATE_MAPPING_AMBIGUOUS");
+      primaryCompanyId=company;
       if(lookupMatch && created) {
         if(created.properties.aigc_origin_key!==r.id || !(await assertRemoteIdentity(c,conn,l,created,config,true)) || await occupiedElsewhere(c,l,created,j.sequence_no)) return stop("blocked","CREATE_ID_CONFLICT");
         await recordEcho(c,l,created);{const held=await holdCompletedClaim(c,l,created);if(held) l.sync_state=held;}

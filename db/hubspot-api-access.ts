@@ -17,13 +17,15 @@ type AuthorizationBackend = {getAccount:typeof getAccount;guard:(account:Paramet
 export async function actorFor(email:string,action:"read"|"manage"|"bind",loadAuthorities:()=>Promise<AuthorizationBackend>=async()=>{
   const {getAccount,mutationAuthority}=await import("./backend");
   return {getAccount,guard:(account,permission)=>mutationAuthority(env.DB,account,permission)};
-}):Promise<Actor> {
+},extra:readonly Parameters<typeof mutationAuthority>[2][]=[]):Promise<Actor> {
   const {getAccount,guard}=await loadAuthorities();
   const account=await getAccount(email);
   if(!account) throw new PublicError("Authentication is required.",401);
   if(account.access!=="project" && (action!=="read" || account.access!=="client")) throw forbidden();
   const guards=[await guard(account,account.access==="project"?"projects.manage":"requests.create")];
   if(action==="bind") guards.push(await guard(account,"integrations.hubspot.bind"));
+  // Plan v2 §4.3: remembering a company or choosing an outbound primary also needs customer management, rechecked in the transaction.
+  for(const permission of extra) guards.push(await guard(account,permission));
   return {email:account.email,role:account.access,guards};
 }
 export async function recheck(c:NativeReader, actor:Actor) {

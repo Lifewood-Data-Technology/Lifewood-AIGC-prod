@@ -27,6 +27,7 @@ import { pendingBusinessDeletionTargets } from "../lib/business-deletion-receipt
 import AssetCollectionEditDialog from "./AssetCollectionEditDialog";
 import CustomerImportDialog from "./CustomerImportDialog";
 import {customerRegionOptions} from "../lib/customer-regions";
+import {customerIndustryOptions} from "./customer-industries";
 import { downloadCustomerSheet } from "../lib/customer-spreadsheet";
 import { browserRandomUUID } from "../lib/browser-crypto";
 import { copyText } from "../lib/clipboard";
@@ -70,7 +71,7 @@ import { VideoPlanEditor, newVideoPlan, serializeVideoPlans, projectLanguageOpti
 import ProjectFormDialog from "./ProjectFormDialog";
 import type { HubSpotPlatformSummary } from "../lib/hubspot-contract";
 import { isDeseretIntakeRow, pmIntakeQueue, type DeseretIntakeRow } from "../lib/intake-queue";
-import { HubSpotAcceptanceScope, HubSpotBriefNotice, HubSpotIntakePanel, HubSpotLinkActions, HubSpotProjectLinks, HubSpotRequestComparison, HubSpotReviseDialog, hubspotIntakeHint, canReviseSubmitted, hubspotAcceptance, hubspotAcceptancePayload, hubspotActive, hubspotDeliveryConfirmNote, hubspotIntakeActive, hubspotSalesRequestsEnabled, hubspotLinkForRequest, hubspotProjectLinkForRequest, localizeHubSpotDeliveryError, hubspotRequestsNavEnabled, hubspotSanitizeText, useHubSpotDelivery, type HubSpotAcceptanceValue } from "./HubSpotPanels";
+import { HubSpotAcceptanceScope, HubSpotBriefNotice, HubSpotCompanySettingsDialog, HubSpotIntakePanel, HubSpotLinkActions, HubSpotProjectLinks, HubSpotRequestComparison, HubSpotReviseDialog, hubspotIntakeHint, canReviseSubmitted, hubspotAcceptance, hubspotAcceptancePayload, hubspotActive, hubspotDeliveryConfirmNote, hubspotIntakeActive, hubspotSalesRequestsEnabled, hubspotLinkForRequest, hubspotProjectLinkForRequest, hubspotCompanyReviewPending, localizeHubSpotDeliveryError, hubspotRequestsNavEnabled, hubspotSanitizeText, useHubSpotDelivery, type HubSpotAcceptanceValue } from "./HubSpotPanels";
 import { type ProgressTask } from "./UploadProgressDialog";
 import { uploadErrorForStaff } from "../lib/production-workspace-errors";
 import UploadFeedback from "./UploadFeedback";
@@ -637,6 +638,7 @@ const sessionIdleTimeoutMs = 30 * 60_000;
 /** Workspace read limits: headers must arrive quickly; the (possibly multi-MB) body gets its own, longer limit. */
 const PLATFORM_HEADERS_TIMEOUT_MS = 15_000;
 const PLATFORM_BODY_TIMEOUT_MS = 120_000;
+const SCOPE_CHANGED_ABORT = "workspace-scope-changed";
 const sessionNotice = sessionExitNotice;
 
 const recordSessionActivity = () => {
@@ -1304,18 +1306,6 @@ function languageRequirement(language: Row | null | undefined) {
     .trim();
 }
 
-const customerIndustryOptions = [
-  ["FMCG", "快消"],
-  ["Retail", "零售"],
-  ["Technology", "科技"],
-  ["Automotive", "汽车"],
-  ["Food & Beverage", "食品与饮料"],
-  ["Media & Entertainment", "媒体与娱乐"],
-  ["Financial Services", "金融服务"],
-  ["Healthcare", "医疗健康"],
-  ["Education", "教育"],
-  ["Other", "其他"],
-] as const;
 const localizedDirectories: Record<Locale, string[]> = {
   zh: ["客户资料", "客户素材", "项目制作", "质检", "客户交付"],
   en: [
@@ -3925,6 +3915,9 @@ function CustomersPage({
   const canManage = ["client", "project"].includes(platform.account.access) && Boolean(platform.permissions["customers.manage"]);
   const [importOpen, setImportOpen] = useState(false);
   const canCreateCustomer = ["client", "project"].includes(platform.account.access) && Boolean(platform.permissions["customers.manage"]);
+  // Plan v3 §2.4: HubSpot company → customer settings, for project-side customer managers (the API requires both).
+  const canManageHubSpotCompanies = platform.account.access === "project" && Boolean(platform.permissions["customers.manage"]) && hubspotActive(platform.hubspot);
+  const [hubspotCompaniesOpen, setHubspotCompaniesOpen] = useState(false);
   const [deleteCustomerId, setDeleteCustomerId] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
   const [editingClient, setEditingClient] = useState<Row | null>(null);
@@ -4203,9 +4196,10 @@ function CustomersPage({
       </div>
     </div>
   ) : null;
-  const headingActions = canCreateCustomer ? <div className="crm-heading-actions"><button className="secondary-button" onClick={() => setImportOpen(true)}>{locale === "zh" ? "导入客户" : "Import customers"}</button><button className="primary-button" onClick={() => setCreateOpen(true)}>＋ {t.createCustomer}</button></div> : null;
+  const headingActions = canCreateCustomer ? <div className="crm-heading-actions">{canManageHubSpotCompanies && <button className="secondary-button" onClick={() => setHubspotCompaniesOpen(true)}>{locale === "zh" ? "HubSpot 公司与客户" : "HubSpot companies"}</button>}<button className="secondary-button" onClick={() => setImportOpen(true)}>{locale === "zh" ? "导入客户" : "Import customers"}</button><button className="primary-button" onClick={() => setCreateOpen(true)}>＋ {t.createCustomer}</button></div> : null;
   return (
     <>
+      {hubspotCompaniesOpen && canManageHubSpotCompanies && <HubSpotCompanySettingsDialog clients={platform.clients} locale={locale} localize={message => localizedError(message, locale)} onClose={() => setHubspotCompaniesOpen(false)} />}
       {importOpen && canCreateCustomer && <CustomerImportDialog locale={locale} clients={platform.clients} salesOwners={platform.account.access === "project" ? platform.team.filter(account => account.access_group === "client" && account.status === "active") : undefined} validate={row => validateClientForm(row, locale)} close={() => setImportOpen(false)} refresh={refresh}/>}
       {deactivateTarget && <ConfirmationDialog title={locale === "zh" ? "停用客户" : "Disable customer"}
         message={locale === "zh" ? `确认停用“${s(deactivateTarget.name)}”？记录和历史项目会保留。` : `Disable “${s(deactivateTarget.name)}”? Its records and project history will be retained.`}
@@ -5514,7 +5508,8 @@ export function ProjectRequestsPage({
             (locale === "zh" ? "需求已提交给项目负责人。" : "Request submitted to the project manager."));
           return true;
         }} />}
-      <HubSpotIntakePanel summary={platform.hubspot} clients={platform.clients} locale={locale} refresh={refresh} localize={message => localizedError(message, locale)} showStaging={!sales} />
+      <HubSpotIntakePanel summary={platform.hubspot} clients={platform.clients} locale={locale} refresh={refresh} localize={message => localizedError(message, locale)} showStaging={!sales}
+        salesOwners={platform.team.filter(account => account.access_group === "client" && account.status === "active")} canCreateCustomer={platform.account.access === "project" && Boolean(platform.permissions["customers.manage"])} />
       <section className="request-summary-grid">
         {summaryCards.map(card => (
           <article key={card.id}>
@@ -5692,6 +5687,7 @@ export function ProjectRequestsPage({
                       HubSpot{link.ticketId ? ` #${link.ticketId}` : ""}</button>}
                     {projectSource && <button type="button" className="hs-source request-source-tag" onClick={event => { event.stopPropagation(); setSelectedId(s(item.id)); }}>
                       {locale === "zh" ? "HubSpot 项目" : "HubSpot project"}{projectSource.externalProjectId ? ` #${projectSource.externalProjectId}` : ""}</button>}
+                    {projectSource && hubspotCompanyReviewPending(projectSource) && <span className="hs-pill warn request-review-tag">{locale === "zh" ? "HubSpot 公司待核对" : "HubSpot company to review"}</span>}
                     <small>
                       {n(item.revision) > 1 && <b>R{n(item.revision)} · </b>}{<BusinessText value={hubspotSanitizeText(item.requirements, locale)} />}
                     </small>
@@ -5849,6 +5845,9 @@ export function ProjectRequestsPage({
                     {formatDate(selected.updated_at, locale)}
                   </span>
                 </div>
+                {!selectedLink && hubspotCompanyReviewPending(hubspotProjectLinkForRequest(platform.hubspot, selected.id)) && <p className="request-review-note" role="status">
+                  <span className="hs-pill warn">{locale === "zh" ? "HubSpot 公司待核对" : "HubSpot company to review"}</span>
+                  {locale === "zh" ? `HubSpot 把这个项目的公司改了，已暂停同步。点「${acceptRequestLabel}」后在确认页里选择核对结果。` : `HubSpot changed this project's company and sync is paused. Choose the review outcome on the confirmation page after "${acceptRequestLabel}".`}</p>}
                 {selectedLink && platform.hubspot && <HubSpotRequestComparison summary={platform.hubspot} link={selectedLink}
                   localStatus={requestStatus(selected.status, selected.creation_mode)}
                   progress={linkedProject ? labelStatus(projectDisplayStatus(linkedProject), locale) : ""}
@@ -6610,7 +6609,8 @@ export function ProjectRequestsPage({
                   <p>{locale === "zh" ? "项目截止：" : "Project due: "}{formatDate(currentPlanning.projectDueDate, locale)} · {priorityLabel(currentPlanning.priority, locale)}</p>
                   {currentPlanning.notes && <p>{currentPlanning.notes}</p>}
                 </div>
-                <HubSpotAcceptanceScope state={hubspotAccept} value={hubspotScope} onChange={setHubspotScope} locale={locale} acknowledge={{ refresh, localize: message => localizedError(message, locale) }} />
+                <HubSpotAcceptanceScope state={hubspotAccept} value={hubspotScope} onChange={setHubspotScope} locale={locale} acknowledge={{ refresh, localize: message => localizedError(message, locale), clients: platform.clients,
+                  salesOwners: platform.team.filter(account => account.access_group === "client" && account.status === "active"), canCreateCustomer: platform.account.access === "project" && Boolean(platform.permissions["customers.manage"]) }} />
                 <p className="full-field request-decision-tip">
                   {locale === "zh"
                     ? "受理后立即创建项目，可从列表进入项目详情分配剪辑师与质检人员。"
@@ -22683,7 +22683,11 @@ function Workspace({
     platformRead.current = read;
     pollingRef.current?.coreStarted();
     try { return await read; }
-    catch (error) { if (platformController.current === controller) setWorkspaceError(true); throw error; }
+    catch (error) {
+      // A read cancelled because the workspace scope changed is not a load failure: the poll reads the new scope next.
+      if (platformController.current === controller && controller.signal.reason !== SCOPE_CHANGED_ABORT) setWorkspaceError(true);
+      throw error;
+    }
     finally {
       window.clearTimeout(timer);
       if (platformController.current === controller) {
@@ -22748,7 +22752,7 @@ function Workspace({
         const accepted = scopeRef.current.observePoll(body.scopeToken, scopeAtStart, changed => {
           filesCache.observe(body.scopeToken, body.filesToken);
           if (changed) {
-            platformController.current?.abort();
+            platformController.current?.abort(SCOPE_CHANGED_ABORT);
             setPlatform(null);
             syncTokenRef.current = "";
           }
@@ -23216,7 +23220,7 @@ function Workspace({
         );
       case "projects":
 if (account.access === "project") return <ProjectManagementWorkspace platform={platform} locale={locale} search={search} initialClientId={projectClientFilter} onOpen={openProject} onBack={()=>navigate("projects")} listLocation={pmListLocation} onListLocation={setPMListLocation} onProjectDeleted={onProjectDeleted} refreshPlatform={refreshPlatform} mutate={projectActResult} toast={toast} renderFile={file=><ProjectFileActions file={file} locale={locale}/>}
-          projectExtras={hubspotActive(platform.hubspot) ? project => <HubSpotProjectLinks summary={platform.hubspot} project={project} languages={platform.languages} locale={locale} refresh={refresh} accountEmail={platform.account.email} localize={message => localizedError(message, locale)} /> : undefined}
+          projectExtras={hubspotActive(platform.hubspot) ? project => <HubSpotProjectLinks summary={platform.hubspot} project={project} languages={platform.languages} clients={platform.clients} locale={locale} refresh={refresh} accountEmail={platform.account.email} localize={message => localizedError(message, locale)} /> : undefined}
           listSection={new URLSearchParams(projectOverviewQuery).get("section") === "intake" ? "intake" : "projects"}
           onListSection={section => navigate("projects", section === "intake" ? { section: "intake" } : {})}
           intakeQueue={platform.permissions["projects.manage"] ? {
@@ -23254,7 +23258,7 @@ if (account.access === "project") return <ProjectManagementWorkspace platform={p
       case "project-detail":
         if (account.access === "project") return <ProjectManagementWorkspace platform={platform} locale={locale} selectedProjectId={selectedProjectId} selectedLanguageId={selectedLanguageId} onOpen={openProject} onBack={returnFromProject} listLocation={pmListLocation} onListLocation={setPMListLocation} onProjectDeleted={onProjectDeleted} refreshPlatform={refreshPlatform} mutate={projectActResult} toast={toast} renderFile={file=><ProjectFileActions file={file} locale={locale}/>}
           onOpenDirectBrief={requestId => navigate("projects", { section: "intake", request: requestId })}
-          projectExtras={hubspotActive(platform.hubspot) ? project => <HubSpotProjectLinks summary={platform.hubspot} project={project} languages={platform.languages} locale={locale} refresh={refresh} accountEmail={platform.account.email} localize={message => localizedError(message, locale)} /> : undefined}/>;
+          projectExtras={hubspotActive(platform.hubspot) ? project => <HubSpotProjectLinks summary={platform.hubspot} project={project} languages={platform.languages} clients={platform.clients} locale={locale} refresh={refresh} accountEmail={platform.account.email} localize={message => localizedError(message, locale)} /> : undefined}/>;
         if(account.access === "production") {
           const task=platform.languages.find(item=>item.id===selectedLanguageId&&item.project_id===selectedProjectId);
           const project=platform.projects.find(item=>item.id===selectedProjectId);

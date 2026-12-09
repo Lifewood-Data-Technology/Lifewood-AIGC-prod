@@ -44,7 +44,10 @@ export function readHubSpotConfig(values: Readonly<Record<string,string|undefine
   }
   // The intake scope is defined on HubSpot Projects: with Ticket intake it would silently do nothing.
   if ((intakeAllowlist.length || intakeSince !== undefined) && intakeUnit !== "project") throw Error("HubSpot intake scope requires HUBSPOT_INTAKE_UNIT=project");
-  return {portalId,pipelineId,timeZone,companyClients:mappings(values.HUBSPOT_COMPANY_CLIENTS),
+  const sharedCompanies=(values.HUBSPOT_SHARED_COMPANIES ?? "").split(",").map(id=>id.trim()).filter(Boolean);
+  if(sharedCompanies.some(id=>!/^[1-9]\d{0,254}$/.test(id))) throw Error("Invalid HubSpot shared company");
+  const companyClients=mappings(values.HUBSPOT_COMPANY_CLIENTS);
+  return {portalId,pipelineId,timeZone,companyClients,envCompanyIds:Object.keys(companyClients),...(sharedCompanies.length?{sharedCompanies}:{}),
     ownerEmails:mappings(values.HUBSPOT_OWNER_EMAILS),integrationSourceId:values.HUBSPOT_SOURCE_ID,
     createEnabled:values.HUBSPOT_CREATE_ENABLED === "1",uniqueRequestPropertyVerified:values.HUBSPOT_UNIQUE_REQUEST_ID_VERIFIED === "1",
     noteEnabled:values.HUBSPOT_NOTE_ENABLED === "1",workbenchOrigin:values.LIFEWOOD_PUBLIC_ORIGIN,intakeUnit,projectPipelineId,
@@ -169,12 +172,14 @@ export function createHubSpotTransport(config:HubSpotConfig, token:string, send:
     let raw:Result;
     try {raw=await request<Result>(path,signal);}
     catch (error) {if((error as {status?:number}).status!==404) throw error; raw=await request<Result>(path+"&archived=true",signal);}
-    let primaryCompanyId:string|null=null;
+    let primaryCompanyId:string|null=null,ambiguousPrimary=false;
     const ticketIds:string[]=[],dealIds:string[]=[];
     if(!raw.archived) {
       for(const row of await associated("0-970",raw.id,"companies",signal))
         if(row.associationTypes.some(type=>type.category==="HUBSPOT_DEFINED" && type.typeId===hubspotAssociationTypes.projectPrimaryCompany)) {
-          if(primaryCompanyId && primaryCompanyId!==String(row.toObjectId)) throw Error("Ambiguous primary company");
+          // Two Primary companies (HubSpot left both labelled): no company is trusted. The Project is staged or reviewed on its
+          // own instead of failing the whole run (plan v3 review finding 4).
+          if(primaryCompanyId && primaryCompanyId!==decimal(String(row.toObjectId))) {ambiguousPrimary=true;continue;}
           primaryCompanyId=decimal(String(row.toObjectId));
         }
       for(const row of await associated("0-970",raw.id,"deals",signal))
@@ -195,8 +200,18 @@ export function createHubSpotTransport(config:HubSpotConfig, token:string, send:
       }
       ticketIds.splice(0,ticketIds.length,...ticketIds.filter(id=>!otherPipeline.has(id)));
     }
+    if(ambiguousPrimary) primaryCompanyId=null;
     return {id:decimal(raw.id),portalId:config.portalId,archived:raw.archived===true,properties:raw.properties,primaryCompanyId,ticketIds,dealIds,
       propertiesWithHistory:raw.propertiesWithHistory ?? {}};
+  }
+  /** Plan v3 §3.4: a company's display name, read only for companies the settings do not know (staged or project-only). */
+  async function readCompanyName(id:string,signal:AbortSignal) {
+    await checkIdentity(signal);
+    try {
+      const company=await request<{properties?:{name?:string|null}}>("/crm/v3/objects/companies/"+decimal(id)+"?properties=name",signal);
+      const name=company.properties?.name;
+      return typeof name==="string" && name.trim() ? name.trim().slice(0,255) : null;
+    } catch(error) {if(signal.aborted) throw error;return null;}
   }
   let primaryAssociationType:number|undefined;
   async function prepareCreate(signal:AbortSignal) {
@@ -270,6 +285,22 @@ export function createHubSpotTransport(config:HubSpotConfig, token:string, send:
     async patchProject(id,properties,signal) {
       await checkIdentity(signal);
       await request(projectRoot+"/"+decimal(id),signal,"PATCH",{properties},true);
+    },
+    readCompanyName,
+    async setProjectPrimaryCompany(projectId,companyId,signal) {
+      await checkIdentity(signal);
+      const primary=[{associationCategory:"HUBSPOT_DEFINED",associationTypeId:hubspotAssociationTypes.projectPrimaryCompany}];
+      await request("/crm/v4/objects/0-970/"+decimal(projectId)+"/associations/companies/"+decimal(companyId),signal,"PUT",primary,true);
+      // Review finding 4: HubSpot is not documented to drop the other Primary label on Projects, so any other labelled company
+      // loses the label (its plain association stays), and the result is read back.
+      const labelled=async()=>(await associated("0-970",decimal(projectId),"companies",signal))
+        .filter(row=>row.associationTypes.some(type=>type.category==="HUBSPOT_DEFINED" && type.typeId===hubspotAssociationTypes.projectPrimaryCompany))
+        .map(row=>decimal(String(row.toObjectId)));
+      const others=(await labelled()).filter(id=>id!==decimal(companyId));
+      if(others.length) await request("/crm/v4/associations/0-970/companies/batch/labels/archive",signal,"POST",
+        {inputs:others.map(id=>({types:primary,from:{id:decimal(projectId)},to:{id}}))},true);
+      const after=await labelled();
+      if(after.length!==1 || after[0]!==decimal(companyId)) throw Object.assign(Error("HubSpot Primary company not restored"),{status:502});
     },
     async note(ticketId,receiptId,deepLink,signal) {
       await checkIdentity(signal);

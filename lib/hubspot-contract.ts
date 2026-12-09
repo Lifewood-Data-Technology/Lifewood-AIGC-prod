@@ -161,6 +161,30 @@ export interface HubSpotProjectLinkSummary {
   readonly reviewChanges?:{field:"hs_name"|"hs_description"|"hs_target_due_date"|"language";before:string|null;after:string|null}[];
   /** Single-slot Project write (S4 completion, S5 Deseret creation); null when none was queued. */
   readonly outbound:{op:"project_create"|"project_complete";state:string;resultCode:string|null}|null;
+  /** HubSpot Primary company of the last sync, its name when unmapped, and what a person confirmed in AIGC (plan v2 §4). */
+  readonly companyId?:string|null;readonly companyName?:string|null;
+  readonly plannedDueDate?:string|null;readonly clientSource?:"mapping"|"project"|null;
+  /** Staged Projects only: why it waits and what this account may do about it (plan v2 §6). */
+  readonly intake?:HubSpotIntakeState;
+  /** Plan v3 §2.3: a reviewed change of the Project's Primary company and the actions this account may take. */
+  readonly companyReview?:{fromCompanyId:string|null;toCompanyId:string|null;fromCompanyName:string|null;toCompanyName:string|null;toKind:"customer"|"shared"|"deseret"|"none";toClientId:string|null;
+    sameCustomer:boolean;accepted:boolean;actions:("accept_new_company"|"restore_hubspot"|"reassign_request")[]};
+}
+/** Plan v2 §6: "due" = customer known, only the due date is missing; "client" = company not matched to a customer; "both";
+ * "sales" = customer known without a live sales owner (a customer manager fixes it); "other" = nothing to complete here;
+ * "deseret" = made by hand under the Deseret company: a PM confirms it as Deseret Book (never another customer). */
+export type HubSpotIntakeSituation="due"|"client"|"both"|"sales"|"other"|"deseret";
+export interface HubSpotIntakeState {
+  readonly situation:HubSpotIntakeSituation;
+  /** Customer already matched through a mapping, with its sales owner (shown read-only). */
+  readonly knownClientId:string|null;readonly salesEmail:string|null;
+  /** Sales owner suggested from the HubSpot Project owner; a hint only, never the owner of record. */
+  readonly suggestedSalesEmail:string|null;
+  readonly canComplete:boolean;
+  /** The due date is still to be planned (also for "deseret", which may or may not have one). */
+  readonly needsDue:boolean;
+  /** The company may be remembered for future Projects (not in the environment, not shared, not stored) by this account. */
+  readonly canRemember:boolean;readonly shared:boolean;
 }
 export interface HubSpotPlatformSummary {
   readonly projectLinks?:HubSpotProjectLinkSummary[];

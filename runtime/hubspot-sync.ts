@@ -2,13 +2,16 @@ import { randomUUID } from "node:crypto";
 import { hubspotProjectSql } from "../db/hubspot-project-sql.ts";
 import type { PoolConnection,RowDataPacket } from "mysql2/promise";
 import { hubspotSql as sql } from "../db/hubspot-sql.ts";
-import { hsConnection,hsNow,hsRows,hsWrite,hsAudit,ingestHubSpotTicket,one,ownedConnection,requestSnapshot,updateHubSpotLink,dateInstant,ticketIds,validHubSpotId,type HubSpotConfig,type HubSpotTicket } from "../db/hubspot-integration.ts";
+import { hsConnection,hsNow,hsRows,hsWrite,hsAudit,ingestHubSpotTicket,mergeStoredCompanyClients,one,ownedConnection,requestSnapshot,updateHubSpotLink,dateInstant,ticketIds,validHubSpotId,type HubSpotConfig,type HubSpotTicket } from "../db/hubspot-integration.ts";
 import { dispatchHubSpotHead,reconcileLink,retryAt,type HubSpotWorkerOptions } from "./hubspot-jobs.ts";
 export {HubSpotRejectedWrite,type HubSpotTransport,type HubSpotWorkerOptions} from "./hubspot-jobs.ts";
 export type {HubSpotConfig,HubSpotTicket} from "../db/hubspot-integration.ts";
 import type { HubSpotDatabase } from "../db/hubspot-integration.ts";
 import { advanceProjectCursor,ingestHubSpotProject,type HubSpotProject } from "../db/hubspot-project.ts";
 import { dispatchHubSpotProjectOps,enqueueHubSpotProjectWork } from "./hubspot-project-jobs.ts";
+import { storedCompanyClients } from "../db/hubspot-api-intake.ts";
+import { importEnvCompanies } from "../db/hubspot-companies.ts";
+import { PublicError } from "../lib/security-controls.ts";
 type Cursor={watermark:number;windowStart:number;upper:number;after:string|null;boundAfter:string;phase:"search"|"bound"|"idle"};
 const leaseMs=60000;
 function isNotFoundError(error:unknown) {
@@ -46,6 +49,12 @@ export function parseHubSpotCursor(raw:string,now:number):Cursor {
   if(v.phase!==undefined && v.phase!=="idle") throw Error("Unknown HubSpot cursor phase");
   return {watermark,windowStart:Math.max(0,watermark-60000),upper:Math.max(watermark,now),after:null,boundAfter:"",phase:"search"};
 }
+/** Plan v3 §3.4: a company's display name is read only for companies the settings do not know (staged, project-only). */
+async function withCompanyName(transport:HubSpotWorkerOptions["transport"],config:HubSpotConfig,project:HubSpotProject):Promise<HubSpotProject> {
+  const id=project.primaryCompanyId;
+  if(!id || Object.hasOwn(config.companyClients,id) || !transport.readCompanyName) return project;
+  return {...project,primaryCompanyName:await transport.readCompanyName(id,AbortSignal.timeout(10000))};
+}
 /** D-SYNC-1 §9.3 item 2: the Project search window, with the same overlap, page-commit and saturation rules as Tickets. */
 export async function pollProjects(state:{opts:HubSpotWorkerOptions},owner:string,check:()=>void) {
   const {db,config,transport}=state.opts;
@@ -70,7 +79,7 @@ export async function pollProjects(state:{opts:HubSpotWorkerOptions},owner:strin
     let project:HubSpotProject;
     try {project=await transport.readProject(id,AbortSignal.timeout(10000))} catch(err) {if(isNotFoundError(err)) continue; throw err}
     if(project.id!==id) throw Error("HubSpot read returned another Project");
-    await ingestHubSpotProject(db,config,owner,project);
+    await ingestHubSpotProject(db,config,owner,await withCompanyName(transport,config,project));
   }
   const offsets=new Set<string>();
   while(cursor.phase==="search") {
@@ -91,7 +100,7 @@ export async function pollProjects(state:{opts:HubSpotWorkerOptions},owner:strin
       catch(err) {if(isNotFoundError(err)) continue; throw err}
       if(project.id!==id) throw Error("HubSpot read returned another Project");
       check();
-      await ingestHubSpotProject(db,config,owner,project);
+      await ingestHubSpotProject(db,config,owner,await withCompanyName(transport,config,project));
       times.add(dateInstant(project.properties.hs_lastmodifieddate));readable++;
     }
     if(page.after!==null && readable>=50 && times.size===1) throw Error("HubSpot Project timestamp page requires ID slicing");
@@ -107,7 +116,7 @@ export async function pollProjects(state:{opts:HubSpotWorkerOptions},owner:strin
       try {
         const project=await transport.readProject(String(link.external_project_id),AbortSignal.timeout(10000));
         if(project.id!==String(link.external_project_id)) throw Error("HubSpot read returned another Project");
-        await ingestHubSpotProject(db,config,owner,project);
+        await ingestHubSpotProject(db,config,owner,await withCompanyName(transport,config,project));
       } catch(err) {
         if(!isNotFoundError(err)) throw err;
         await markMissingProject(db,config,owner,String(link.id));
@@ -130,7 +139,7 @@ async function markMissingProject(db:HubSpotDatabase,config:HubSpotConfig,owner:
     await hsAudit(c,"hubspot.project_missing",link.id,JSON.stringify({externalProjectId:link.external_project_id}),new Date(now).toISOString());
   });
 }
-type State={opts:HubSpotWorkerOptions;stopping:boolean;timer?:ReturnType<typeof setTimeout>;launch?:Promise<string>;running?:Promise<void>;id?:string;failures:number};
+type State={opts:HubSpotWorkerOptions;base:HubSpotConfig;imported?:boolean;refresher?:ReturnType<typeof setInterval>;stopping:boolean;timer?:ReturnType<typeof setTimeout>;launch?:Promise<string>;running?:Promise<void>;id?:string;failures:number};
 const symbol=Symbol.for("lifewood.hubspot.sync");
 const shared=globalThis as typeof globalThis & {[symbol]?:State};
 function service() {
@@ -139,6 +148,40 @@ function service() {
   return s;
 }
 export function getHubSpotConfig():HubSpotConfig {return service().opts.config}
+/** Plan v3 §3.2: the company settings (hubspot_company_clients) are read before every run and right after a person changes
+ * them; environment mappings are imported into them once per start. Ticket intake mode reads none. */
+export async function refreshStoredCompanyClients(s:State=service()) {
+  if(s.base.intakeUnit!=="project") return;
+  // The one-time import is idempotent; a failure (another instance importing at the same moment) is retried next time.
+  if(!s.imported) {
+    try {await importEnvCompanies(s.opts.db,s.base);s.imported=true;}
+    catch(error) {console.warn("HubSpot company import deferred",{error:String(error)});}
+  }
+  s.opts={...s.opts,config:mergeStoredCompanyClients(s.base,await storedCompanyClients(s.opts.db))};
+}
+/** Plan v3 §2.3: put a reviewed Project's Primary company back in HubSpot (outside any transaction). */
+export async function setHubSpotProjectPrimaryCompany(externalId:string,companyId:string) {
+  if(!validHubSpotId(externalId) || !validHubSpotId(companyId)) throw Object.assign(Error("Invalid HubSpot ID"),{status:422});
+  const {transport}=service().opts;
+  if(!transport.setProjectPrimaryCompany) throw Object.assign(Error("HubSpot Project transport unavailable"),{status:503});
+  try {await transport.setProjectPrimaryCompany(externalId,companyId,AbortSignal.timeout(15000));}
+  catch(error) {
+    // Review finding 4: say why HubSpot did not take the change, instead of a generic server error.
+    const status=Number((error as {status?:unknown})?.status);
+    if(status>=400 && status<500) throw new PublicError("HubSpot refused the change ("+status+"). Check the integration's HubSpot permissions, or correct the company in HubSpot.",409,"HUBSPOT_WRITE_REFUSED");
+    if(status===502) throw new PublicError("HubSpot did not confirm the restored company. Check the project's companies in HubSpot.",502,"HUBSPOT_RESTORE_UNVERIFIED");
+    throw error;
+  }
+}
+/** Plan v2 §7: the live HubSpot Project behind a staged link, read outside any transaction. */
+export async function readHubSpotProjectLive(externalId:string):Promise<HubSpotProject> {
+  if(!validHubSpotId(externalId)) throw Object.assign(Error("Invalid HubSpot Project ID"),{status:422});
+  const {config,transport}=service().opts;
+  if(!transport.readProject) throw Object.assign(Error("HubSpot Project transport unavailable"),{status:503});
+  const project=await transport.readProject(externalId,AbortSignal.timeout(10000));
+  if(project.portalId!==config.portalId || project.id!==externalId) throw Object.assign(Error("HubSpot Project changed"),{status:409});
+  return withCompanyName(transport,config,project);
+}
 export async function readHubSpotTicket(id:string):Promise<HubSpotTicket> {
   if(!validHubSpotId(id)) throw Object.assign(Error("Invalid ticket ID"),{status:422});
   const {config,db,transport}=service().opts;
@@ -280,7 +323,7 @@ async function launch(s:State):Promise<string> {
     });
     if(elected!==owner) {schedule(s,60000);return elected}
     s.id=owner;
-    s.running=pollRun(s,owner).then(()=>{s.failures=0},()=>{s.failures++;console.warn("HubSpot synchronization incomplete",{runId:owner,attempt:s.failures})}).finally(()=>{
+    s.running=refreshStoredCompanyClients(s).then(()=>pollRun(s,owner)).then(()=>{s.failures=0},()=>{s.failures++;console.warn("HubSpot synchronization incomplete",{runId:owner,attempt:s.failures})}).finally(()=>{
       s.id=undefined;s.running=undefined;schedule(s,s.failures?retryAt(Date.now(),s.failures)-Date.now():60000);
     });
     return owner;
@@ -293,10 +336,13 @@ export async function requestHubSpotSync() {
 }
 export function startHubSpotSync(opts:HubSpotWorkerOptions) {
   if(shared[symbol] && !shared[symbol]!.stopping) throw Error("HubSpot worker already started");
-  const state:State={opts,stopping:false,failures:0};
+  const state:State={opts,base:opts.config,stopping:false,failures:0};
   shared[symbol]=state;schedule(state,0);
+  // Review finding 7: every instance (not only the poll leader) serves requests with the current company settings.
+  const refresh=()=>void refreshStoredCompanyClients(state).catch(error=>console.warn("HubSpot company settings refresh failed",{error:String(error)}));
+  if(opts.config.intakeUnit==="project") {refresh();state.refresher=setInterval(refresh,60000);state.refresher.unref();}
   return async()=>{
-    state.stopping=true;if(state.timer) clearTimeout(state.timer);
+    state.stopping=true;if(state.timer) clearTimeout(state.timer);if(state.refresher) clearInterval(state.refresher);
     try {await state.launch}finally{await state.running;if(shared[symbol]===state) delete shared[symbol]}
   };
 }

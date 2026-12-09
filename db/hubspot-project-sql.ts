@@ -34,7 +34,7 @@ export const hubspotProjectSql = {
   P30: "SELECT status FROM language_projects WHERE project_id=? AND status<>'已终止'",
   P31: "SELECT l.id FROM hubspot_object_aliases a JOIN hubspot_object_links l ON l.id=a.link_id WHERE a.__uq_alias=UNHEX(SHA2(CAST(JSON_ARRAY(?,'ticket',?) AS CHAR CHARACTER SET utf8mb4),256)) AND (l.request_id IS NOT NULL OR l.project_id IS NOT NULL) LIMIT 1",
   P32: "SELECT external_object_id FROM hubspot_object_links WHERE project_id=? AND external_object_id IS NOT NULL",
-  P33: "UPDATE hubspot_project_links SET client_id=NULL,request_id=NULL,project_id=NULL,sync_state='paused_recycled',raw_snapshot_json=JSON_OBJECT('id',external_project_id,'deletedAt',?),conflict_snapshot_json=NULL,intake_flags_json='[]',released_ticket_ids='[]',inbound_sync_hash=NULL,last_outbound_hash=NULL,remote_modified_ms=NULL,base_request_revision=NULL,base_plan_version=NULL,op=NULL,op_state=NULL,op_payload_json=NULL,op_attempts=0,op_next_ms=NULL,op_lease_owner=NULL,op_lease_until_ms=NULL,op_dispatched_ms=NULL,op_result_code=NULL,revision=revision+1 WHERE id=? AND revision=?",
+  P33: "UPDATE hubspot_project_links SET client_id=NULL,request_id=NULL,project_id=NULL,sync_state='paused_recycled',raw_snapshot_json=JSON_OBJECT('id',external_project_id,'deletedAt',?),conflict_snapshot_json=NULL,client_source=NULL,confirmed_company_id=NULL,planned_due_date=NULL,intake_flags_json='[]',released_ticket_ids='[]',inbound_sync_hash=NULL,last_outbound_hash=NULL,remote_modified_ms=NULL,base_request_revision=NULL,base_plan_version=NULL,op=NULL,op_state=NULL,op_payload_json=NULL,op_attempts=0,op_next_ms=NULL,op_lease_owner=NULL,op_lease_until_ms=NULL,op_dispatched_ms=NULL,op_result_code=NULL,revision=revision+1 WHERE id=? AND revision=?",
   P34: "UPDATE hubspot_project_links SET released_ticket_ids=?,revision=revision+1 WHERE id=? AND revision=?",
   P35: "SELECT DISTINCT pl.* FROM hubspot_project_links pl JOIN language_projects lp ON lp.project_id=pl.project_id WHERE pl.connection_id=? AND pl.id>? AND pl.external_project_id IS NOT NULL AND pl.sync_state='synced' AND lp.status NOT IN ('已终止','已暂停','已交付','已归档') AND NOT EXISTS (SELECT 1 FROM hubspot_object_links l WHERE l.project_id=lp.project_id AND (l.language_project_id=lp.id OR l.language_project_id IS NULL)) ORDER BY pl.id LIMIT 50",
   P36: "SELECT * FROM hubspot_project_links WHERE connection_id=? AND project_id IS NOT NULL AND external_project_id IS NOT NULL AND id>? ORDER BY id LIMIT 100",
@@ -59,5 +59,31 @@ export const hubspotProjectSql = {
   P47: "UPDATE hubspot_project_links SET op_next_ms=?,op_result_code='WRITE_SCOPE_EXCLUDED' WHERE id=? AND op_state IN ('pending','retry') AND op_dispatched_ms IS NULL",
   /** UAT guard: the Deseret candidate query for one allowlisted project (P26 without the shared window). */
   P46: "SELECT d.id FROM deseret_project_links d JOIN projects p ON p.id=d.id JOIN clients cl ON cl.id=p.client_id AND cl.deleted_at IS NULL AND cl.status<>'Disabled' WHERE JSON_UNQUOTE(JSON_EXTRACT(d.state_json,'$.intake'))='accepted' AND p.deleted_at IS NULL AND p.status NOT IN ('已暂停','已终止') AND NOT EXISTS (SELECT 1 FROM hubspot_project_links h WHERE h.project_id=p.id) AND p.id=?",
+  /** Plan v2 §7: a staged Project completed in AIGC (customer, planned due date) becomes a synced request link. */
+  P50: "UPDATE hubspot_project_links SET client_id=?,request_id=?,raw_snapshot_json=?,intake_flags_json=?,inbound_sync_hash=?,remote_modified_ms=?,client_source=?,confirmed_company_id=?,planned_due_date=?,base_request_revision=?,base_plan_version=?,sync_state='synced',conflict_snapshot_json=NULL,revision=revision+1 WHERE id=? AND revision=? AND sync_state='staging' AND request_id IS NULL AND project_id IS NULL",
+  /** Plan v3 §3.2: the company settings of the current connection (customer mappings and shared companies). */
+  P51: "SELECT m.company_id,m.kind,m.client_id,m.outbound_primary,m.company_name,m.source,m.revision FROM hubspot_company_clients m JOIN hubspot_connections k ON k.id=m.connection_id AND k.singleton=1 ORDER BY m.company_id",
+  P52: "SELECT * FROM hubspot_company_clients WHERE company_id=? FOR UPDATE",
+  P53: "INSERT INTO hubspot_company_clients(company_id,connection_id,kind,client_id,outbound_primary,company_name,source,created_by,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+  /** One outbound primary per customer: the chosen company becomes it, any previous one is cleared. */
+  P54: "UPDATE hubspot_company_clients SET outbound_primary=IF(company_id=?,1,0),revision=revision+1 WHERE client_id=? AND (outbound_primary=1 OR company_id=?)",
+  /** Permanent customer deletion removes the customer's stored company mappings. */
+  P55: "DELETE FROM hubspot_company_clients WHERE client_id=?",
+  P57: "UPDATE hubspot_company_clients SET kind=?,client_id=?,outbound_primary=?,updated_by=?,updated_at=?,company_name=COALESCE(?,company_name),revision=revision+1 WHERE company_id=? AND revision=?",
+  P58: "SELECT * FROM hubspot_company_clients WHERE client_id=? AND kind='customer' ORDER BY company_id FOR UPDATE",
+  P59: "DELETE FROM hubspot_company_clients WHERE company_id=? AND revision=?",
+  /** Plan v3 §3.3: the company a Project was taken in for through the mapping (a person's confirmation is kept as written). */
+  P56: "UPDATE hubspot_project_links SET client_source=COALESCE(client_source,'mapping'),confirmed_company_id=? WHERE id=? AND confirmed_company_id IS NULL",
+  /** Plan v3 §2.3: a reviewed company change accepted for the same customer becomes the link's confirmed company. */
+  P60: "UPDATE hubspot_project_links SET confirmed_company_id=?,client_source='mapping',intake_flags_json=?,sync_state=?,conflict_snapshot_json=?,revision=revision+1 WHERE id=? AND revision=? AND sync_state='pending_review'",
+  /** Plan v3 §2.3: a request not yet accepted moves to the customer of its new company. */
+  P61: "UPDATE hubspot_project_links SET client_id=?,confirmed_company_id=?,client_source=?,intake_flags_json=?,sync_state=?,conflict_snapshot_json=?,base_request_revision=?,revision=revision+1 WHERE id=? AND revision=? AND sync_state='pending_review' AND project_id IS NULL",
+  /** Plan v3 review blocker 1: links taken in before 0018 record the company they belong to, once, so a later settings change
+   * never silently moves or stops them (they go to review instead). */
+  P63: "SELECT id,client_id,raw_snapshot_json FROM hubspot_project_links WHERE connection_id=? AND origin='hubspot' AND confirmed_company_id IS NULL AND client_id IS NOT NULL AND (request_id IS NOT NULL OR project_id IS NOT NULL) ORDER BY id FOR UPDATE",
+  P64: "UPDATE hubspot_project_links SET confirmed_company_id=?,client_source=COALESCE(client_source,'mapping') WHERE id=? AND confirmed_company_id IS NULL",
+  /** Linked Tickets of a project with the company they carry, for an accepted company change (plan v3 review finding 2). */
+  P65: "SELECT external_object_id,raw_snapshot_json FROM hubspot_object_links WHERE project_id=? AND external_object_id IS NOT NULL ORDER BY external_object_id",
+  P62: "UPDATE project_requests SET client_id=?,sales_email=?,revision=revision+1,updated_at=? WHERE id=? AND revision=? AND status='submitted' AND NULLIF(project_id,'') IS NULL AND deleted_at IS NULL",
   B10: "INSERT INTO project_request_revisions(id,request_id,revision_number,title,title_zh,title_en,language_codes,videos_json,requirements,due_date,submitted_by,change_notes,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,'hubspot:project',?,?)",
 } as const;

@@ -3326,7 +3326,7 @@ async function readPlatformData(email: string, view: "full" | "core", db: Databa
         ...(canReadIntake ? [await mutationAuthority(db,account,hubspotRole === "client" ? "requests.create" : "projects.manage")] : []),
         ...(canReadDelivery ? [await mutationAuthority(db,account,"delivery.manage")] : [])]},
       canReadIntake ? clients.map(c=>String(c.id)) : [],capabilities["integrations.hubspot.bind"],readHubSpotConfig(),
-      {intake:canReadIntake,delivery:canReadDelivery})
+      {intake:canReadIntake,delivery:canReadDelivery,manageCustomers:Boolean(capabilities["customers.manage"])})
     : undefined;
   return {
     account,
@@ -12053,4 +12053,36 @@ export async function getPublicShowcase() {
     )
     .all<Record<string, unknown>>();
   return result.results;
+}
+
+/** 2026-12-09 plan v3 §2.2: create a customer inside a HubSpot intake transaction, with the checks and records of
+ * client.create (folder-safe name, legal name, supported region and industry, live sales owner, no duplicate name; code,
+ * profile, root folder, audit). Contact details stay empty for the customer manager to fill in later. */
+export async function createCustomerInTransaction(c: import("mysql2/promise").PoolConnection, actorEmail: string,
+  input: { name: unknown; legalName: unknown; salesEmail: unknown; region: unknown; industry: unknown }, now: string) {
+  const name = validFolderName(String(input.name ?? ""));
+  const legalName = String(input.legalName ?? "").trim();
+  if (!legalName || legalName.length > 255) throw new PublicError("Customer name and legal name are required.");
+  const region = normalizedCustomerOption(input.region, customerRegions, "Region");
+  const industry = normalizedCustomerOption(input.industry, customerIndustries, "Industry");
+  const salesEmail = String(input.salesEmail ?? "").trim().toLowerCase();
+  const [[sales]] = await c.execute<import("mysql2/promise").RowDataPacket[]>(
+    "SELECT email FROM accounts WHERE email = ? AND access_group = 'client' AND status = 'active' FOR UPDATE", [salesEmail]);
+  if (!sales) throw new PublicError("Select an active sales owner.", 409, "HUBSPOT_SALES_INACTIVE");
+  const [[duplicate]] = await c.execute<import("mysql2/promise").RowDataPacket[]>(
+    "SELECT c.id FROM clients c WHERE lower(c.name) = lower(?) LIMIT 1 FOR UPDATE", [name]);
+  if (duplicate) throw new PublicError("A customer with this name or contact email already exists.", 409, "CUSTOMER_DUPLICATE");
+  const clientId = crypto.randomUUID();
+  const clientCode = businessCode("CLI");
+  const rootFolderId = `folder-client-${clientId}`;
+  const rootName = `${clientCode}_${safePart(name)}`;
+  await c.execute(`INSERT INTO clients (id, client_code, name, owner_email, root_folder_id, contact_count, status, last_contact_at, updated_at, created_by, creator_maintenance_active) VALUES (?, ?, ?, ?, ?, ?, 'Active', ?, ?, (SELECT id FROM accounts WHERE email = ?), 1)`,
+    [clientId, clientCode, name, salesEmail, rootFolderId, 0, now, now, actorEmail]);
+  await c.execute(`INSERT INTO client_profiles (client_id, legal_name, region, industry, contact_name, contact_email, contact_phone, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [clientId, legalName, region, industry, "", "", "", ""]);
+  await c.execute(`INSERT INTO aigc_folders (id, language_project_id, client_id, project_id, node_type, parent_folder_id, folder_code, name, path_cache, depth, is_system, sort_order, created_by, created_at, updated_at) VALUES (?, '', ?, NULL, 'client', NULL, NULL, ?, ?, 0, 1, 0, ?, ?, ?)`,
+    [rootFolderId, clientId, rootName, `/${rootName}`, actorEmail, now, now]);
+  await c.execute(`INSERT INTO audit_logs (action, actor_email, subject, details, created_at) VALUES ('client.created', ?, ?, ?, ?)`,
+    [actorEmail, clientId, `${clientCode} · ${name}`, now]);
+  return { clientId, clientCode, name };
 }

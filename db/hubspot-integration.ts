@@ -18,6 +18,12 @@ export interface HubSpotConfig {
   intakeProjectAllowlist?:readonly string[];projectIntakeSince?:number;
   /** UAT guard (HUBSPOT_WRITE_PROJECT_ALLOWLIST): when set, outbound writes only for links of these local AIGC projects. */
   writeProjectAllowlist?:readonly string[];
+  /** HubSpot companies shared by unrelated customers (HUBSPOT_SHARED_COMPANIES, e.g. "Individual"): never remembered. */
+  sharedCompanies?:readonly string[];
+  /** Companies whose mapping comes from the environment; mergeStoredCompanyClients adds stored ones to companyClients. */
+  envCompanyIds?:readonly string[];
+  /** Per customer, the stored company explicitly chosen as the target of AIGC-originated Tickets. */
+  outboundPrimary?:Readonly<Record<string,string>>;
 }
 export interface HubSpotHistoryEntry {value:string|null;timestamp:string;sourceType:string;sourceId:string}
 export interface HubSpotTicket {
@@ -111,9 +117,10 @@ export function safeTicket(ticket:HubSpotTicket) {
 /** D-SYNC-1 round 4: a Ticket snapshot still belongs to this link's customer and, when its project is bound to a HubSpot
  * Project, to that Project. Unknown association (not read) never counts as a match. */
 export async function ticketInLinkScope(c:PoolConnection,config:HubSpotConfig,link:RowDataPacket,ticket:{primaryCompanyId?:string|null;projectIds?:string[]}) {
-  if(!companyForClient(config,ticket.primaryCompanyId,link.client_id)) return false;
+  const [projectLink]=link.project_id ? await hsRows(c,psql.P14,link.project_id) : [];
+  // Plan v2 §4.1: a Project completed in AIGC authorizes its confirmed company for its own Tickets.
+  if(!companyForLink(config,projectLink,ticket.primaryCompanyId,link.client_id)) return false;
   if(!link.project_id) return true;
-  const [projectLink]=await hsRows(c,psql.P14,link.project_id);
   return !projectLink?.external_project_id || (Array.isArray(ticket.projectIds) && ticket.projectIds.includes(String(projectLink.external_project_id)));
 }
 const currentState=(state:string,head:unknown)=>(state==="synced" || state==="outbox_pending") ? (head==null ? "synced":"outbox_pending"):state;
@@ -185,7 +192,7 @@ export async function applyHubSpotLifecycle(c:PoolConnection,scope:{clientId?:st
   // Historical schemas also run this hook. Use the text protocol so the schema
   // probe does not allocate a prepared statement on every pooled connection.
   const [tables] = await c.query<RowDataPacket[]>(`SELECT TABLE_NAME AS name,TABLE_TYPE AS kind FROM information_schema.TABLES
-    WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('hubspot_connections','hubspot_object_links','hubspot_project_links')`);
+    WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('hubspot_connections','hubspot_object_links','hubspot_project_links','hubspot_company_clients')`);
   if (tables.length === 0) return;
   const base = (name:string) => tables.some(table => table.name === name && table.kind === "BASE TABLE");
   if (!base("hubspot_connections") || !base("hubspot_object_links") || tables.some(table => table.kind !== "BASE TABLE"))
@@ -193,6 +200,8 @@ export async function applyHubSpotLifecycle(c:PoolConnection,scope:{clientId?:st
   await hsRows(c,sql.C01);
   // 0015 (D-SYNC-1): Project links follow the same pause/delete scope; their Ticket links are handled below.
   if (base("hubspot_project_links") && !scope.taskIds) await applyHubSpotProjectLifecycle(c,scope,action,time);
+  // 0018: a permanently deleted customer takes its remembered HubSpot companies with it (plan v2 §5).
+  if (base("hubspot_company_clients") && action==="delete" && scope.clientId && !scope.requestId && !scope.projectId) await hsWrite(c,psql.P55,scope.clientId);
   for(const ref of await hsRows(c,sql.L07,scope.clientId??null,scope.requestId??null,scope.projectId??null)) {
     const [link]=await hsRows(c,sql.L02,ref.id);
     if(scope.taskIds && link.language_project_id && !scope.taskIds.has(link.language_project_id))continue;
@@ -303,7 +312,11 @@ export async function ingestHubSpotTicket(db:HubSpotDatabase,config:HubSpotConfi
     const [request]=link?.request_id ? await hsRows(c,sql.B01,link.request_id):[];
     const locked=await hsRows(c,scopeLock,"customer:"+(link?.client_id||f.client||""),"project:"+(link?.project_id||""));
     const [project]=link?.project_id ? await hsRows(c,sql.B07,link.project_id):[];
-    if(locked.length || (link?.request_id && !request) || (link?.project_id && !project) || (link?.sync_state==="paused_recycled" && !f.client)) {
+    // The HubSpot Project link of a project-scoped Ticket, read once: its confirmed company decides ownership (plan v3 §3.3).
+    const [scopeLink]=config.intakeUnit==="project" && link?.project_id ? await hsRows(c,psql.P14,link.project_id) : [];
+    // A recycled link resumes only while its company still belongs to its customer (review finding 3: confirmed links too).
+    const resumable=scopeLink ? companyForLink(config,scopeLink,ticket.primaryCompanyId,link?.client_id) : Boolean(f.client);
+    if(locked.length || (link?.request_id && !request) || (link?.project_id && !project) || (link?.sync_state==="paused_recycled" && !resumable)) {
       if(link && link.sync_state!=="paused_recycled") await freezeHubSpotJobs(c,link,"paused_recycled");
       return "ignored_scope";
     }
@@ -316,9 +329,9 @@ export async function ingestHubSpotTicket(db:HubSpotDatabase,config:HubSpotConfi
     if(projectScoped) f.flags=f.flags.filter(flag=>!["missing_owner","missing_company","missing_language","missing_due_date","missing_quantity","invalid_quantity","past_due_date"].includes(flag));
     const admissible=projectScoped ? Boolean(stage && !mismatch) : Boolean(f.due && f.language && f.owner && f.client && stage && !mismatch);
     // In Project scope a Ticket moved to another company is an ownership change too (round-2 review #1/#2).
-    let ownershipChanged=projectScoped ? !companyForClient(config,ticket.primaryCompanyId,link?.client_id) : Boolean(link?.client_id && f.client!==link.client_id || request && request.sales_email!==f.owner);
+    let ownershipChanged=projectScoped ? !companyForLink(config,scopeLink,ticket.primaryCompanyId,link?.client_id) : Boolean(link?.client_id && f.client!==link.client_id || request && request.sales_email!==f.owner);
     if(projectScoped && !ownershipChanged && Array.isArray(ticket.projectIds)) {
-      const [projectLink]=await hsRows(c,psql.P14,link!.project_id);
+      const projectLink=scopeLink;
       if(projectLink?.external_project_id && !ticket.projectIds.includes(String(projectLink.external_project_id))) ownershipChanged=true;
     }
     // Association unknown on this read: an earlier ownership change stays, so moved content is never shown again by default.
@@ -460,6 +473,47 @@ export function companyForClient(config:HubSpotConfig,companyId:string|null|unde
   if(!companyId) return false;
   if(Object.hasOwn(config.companyClients,companyId)) return config.companyClients[companyId]===clientId;
   return Boolean(config.deseretCompanyId && config.deseretClientId && companyId===config.deseretCompanyId && clientId===config.deseretClientId);
+}
+/** 2026-12-09 plan v3 §3.3 (user decision 4): a Project link that records the company it was confirmed for (completed in
+ * AIGC, or taken in automatically) holds to exactly that company and customer, for itself and its Tickets. Any other company,
+ * even one mapped to the same customer, is an ownership change for a person to review. Links without a recorded company
+ * (before 0018) keep the mapping rule. */
+export function companyForLink(config:HubSpotConfig,projectLink:Readonly<Record<string,unknown>>|null|undefined,companyId:string|null|undefined,clientId:unknown) {
+  const confirmed=projectLink?.confirmed_company_id;
+  if(typeof confirmed==="string" && confirmed) return Boolean(companyId && companyId===confirmed && clientId!=null && projectLink!.client_id===clientId);
+  return companyForClient(config,companyId,clientId);
+}
+/** Plan v3 §3.2: the settings table (hubspot_company_clients) is the source of company → customer mappings and shared
+ * companies. Environment mappings only fill companies the table does not list (they are imported at start). The configured
+ * Deseret company is neither stored nor mapped for intake: it is fixed to the Deseret customer by companyForClient. */
+export function mergeStoredCompanyClients(config:HubSpotConfig,rows:readonly Readonly<Record<string,unknown>>[]):HubSpotConfig {
+  const envIds=config.envCompanyIds ?? Object.keys(config.companyClients);
+  const env=Object.fromEntries(envIds.filter(id=>Object.hasOwn(config.companyClients,id)).map(id=>[id,config.companyClients[id]]));
+  const deseret=config.deseretCompanyId && config.deseretClientId ? config.deseretCompanyId : null;
+  const companyClients:Record<string,string>={},outboundPrimary:Record<string,string>={},shared:string[]=[],listed=new Set<string>();
+  for(const row of rows) {
+    const company=String(row.company_id);
+    if(!validHubSpotId(company) || company===deseret) continue;
+    listed.add(company);
+    if(row.kind==="shared") {shared.push(company);continue;}
+    const client=String(row.client_id);
+    companyClients[company]=client;
+    if(Number(row.outbound_primary)===1) outboundPrimary[client]=company;
+  }
+  for(const [company,client] of Object.entries(env)) if(!listed.has(company) && company!==deseret) companyClients[company]=client;
+  // 2026-12-09 decision: a Project made by hand under the Deseret company is not taken in automatically (it may duplicate a book
+  // the Deseret system already sent); it waits for a PM to confirm it as Deseret Book. The Deseret pair still holds wherever
+  // companyForClient is asked (its own Deseret rule), so S5 creation, Tickets and completion are unchanged.
+  const sharedCompanies=[...new Set([...shared,...(config.sharedCompanies ?? []).filter(id=>!listed.has(id))])].filter(id=>id!==deseret);
+  return {...config,companyClients,envCompanyIds:envIds,outboundPrimary,sharedCompanies};
+}
+/** Plan v2 §4.3: the company an AIGC-originated Ticket (no HubSpot Project behind it) is created under. One candidate is used
+ * as is; several need the customer's explicit outbound primary; otherwise null (CREATE_MAPPING_AMBIGUOUS). */
+export function outboundCompanyFor(config:HubSpotConfig,clientId:unknown) {
+  const candidates=Object.keys(config.companyClients).filter(id=>config.companyClients[id]===clientId);
+  if(candidates.length===1) return candidates[0];
+  const primary=typeof clientId==="string" ? config.outboundPrimary?.[clientId] : undefined;
+  return primary && candidates.includes(primary) ? primary : null;
 }
 /** Spec §9.17: may a Project not seen before be taken in? The allowlist wins when set; otherwise the cut-off, by create time. */
 export function projectIntakeAllows(config:HubSpotConfig,project:{id:string;properties:Record<string,string|null>}) {

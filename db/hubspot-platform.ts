@@ -1,7 +1,7 @@
 import type { NativeReader } from "./database";
 import type { RowDataPacket } from "mysql2/promise";
 import { calendarDay, type HubSpotConfig, type HubSpotDatabase } from "./hubspot-integration";
-import type { HubSpotAction, HubSpotLinkSummary, HubSpotPlatformSummary, HubSpotProjectLinkSummary } from "../lib/hubspot-contract";
+import type { HubSpotAction, HubSpotIntakeState, HubSpotLinkSummary, HubSpotPlatformSummary, HubSpotProjectLinkSummary } from "../lib/hubspot-contract";
 import { describeHubSpotTicket, hubspotProjectStageName, hubspotStageName } from "../lib/hubspot-contract";
 import { hubspotSql as sql } from "./hubspot-sql";
 import { hubspotProjectSql as psql } from "./hubspot-project-sql";
@@ -16,6 +16,60 @@ function nonnegativeInteger(value:unknown):number|null {
   if (typeof value !== "number" && !(typeof value === "string" && /^\d+$/.test(value))) return null;
   const number = Number(value);
   return Number.isSafeInteger(number) && number >= 0 ? number : null;
+}
+
+/** Plan v2 §6: why a staged Project waits and what this account may do. Reads local state only (no network). */
+/** Plan v3 §3.2: what the settings say about a company (Deseret fixed; stored rows first; environment fallback). */
+function companySetting(company:string|null,config:Partial<HubSpotConfig>|null,stored:ReadonlyMap<string,{kind:string;clientId:string|null;name?:string|null}>):{kind:"customer"|"shared"|"deseret"|"none";clientId:string|null} {
+  if(!company) return {kind:"none",clientId:null};
+  if(config?.deseretCompanyId && config.deseretClientId && company===config.deseretCompanyId) return {kind:"deseret",clientId:config.deseretClientId};
+  const row=stored.get(company);
+  if(row) return row.kind==="shared" ? {kind:"shared",clientId:null} : {kind:"customer",clientId:row.clientId};
+  const env=config?.companyClients ?? {};
+  if(Object.hasOwn(env,company)) return {kind:"customer",clientId:env[company]};
+  return config?.sharedCompanies?.includes(company) ? {kind:"shared",clientId:null} : {kind:"none",clientId:null};
+}
+/** Plan v3 §2.3: the actions a person may take on a reviewed change of the Project's Primary company. */
+function companyReview(row:RowDataPacket,raw:{primaryCompanyId?:unknown},config:Partial<HubSpotConfig>|null,stored:ReadonlyMap<string,{kind:string;clientId:string|null;name?:string|null}>,
+  actor:Actor,canBind:boolean,writable:boolean):HubSpotProjectLinkSummary["companyReview"] {
+  const flags:string[]=JSON.parse(row.intake_flags_json);
+  if(row.sync_state!=="pending_review" || !flags.includes("ownership_changed")) return undefined;
+  const current=textValue(raw.primaryCompanyId),confirmed=textValue(row.confirmed_company_id);
+  // Display names: the stored settings first, then the names HubSpot gave with the snapshots (base = before the change).
+  const base=(()=>{try {return JSON.parse(String(row.conflict_snapshot_json ?? "null"))?.base ?? null} catch {return null}})();
+  const nameOf=(id:string|null,fallback:unknown)=>id ? stored.get(id)?.name ?? textValue(fallback) : null;
+  const setting=companySetting(current,config,stored),sameCustomer=Boolean(setting.clientId && setting.clientId===row.client_id);
+  const accepted=Boolean(row.project_id),allowed=actor.role==="project" && canBind;
+  const actions:("accept_new_company"|"restore_hubspot"|"reassign_request")[]=[];
+  if(allowed && current && sameCustomer) actions.push("accept_new_company");
+  if(allowed && writable && current && confirmed && current!==confirmed && (!config?.writeProjectAllowlist?.length || (row.project_id && config.writeProjectAllowlist.includes(String(row.project_id))))) actions.push("restore_hubspot");
+  if(allowed && current && !sameCustomer && !accepted && row.request_id) actions.push("reassign_request");
+  return {fromCompanyId:confirmed,toCompanyId:current,fromCompanyName:nameOf(confirmed,base?.primaryCompanyId===confirmed?base?.primaryCompanyName:null),
+    toCompanyName:nameOf(current,(raw as {primaryCompanyName?:unknown}).primaryCompanyName),toKind:setting.kind,toClientId:setting.clientId,sameCustomer,accepted,actions};
+}
+async function intakeState(c:NativeReader,row:RowDataPacket,raw:{primaryCompanyId?:unknown;properties?:Record<string,unknown>},
+  config:Partial<HubSpotConfig>|null,stored:ReadonlyMap<string,{kind:string;clientId:string|null;name?:string|null}>,actor:Actor,canBind:boolean,manageCustomers:boolean):Promise<HubSpotIntakeState> {
+  const flags:string[]=JSON.parse(row.intake_flags_json),props=raw.properties ?? {};
+  const stage=hubspotProjectStageName(props.hs_pipeline_stage),company=textValue(raw.primaryCompanyId);
+  const setting=companySetting(company,config,stored);
+  const mapped=setting.clientId,shared=setting.kind==="shared";
+  const owner=textValue(props.hubspot_owner_id),ownerEmails=config?.ownerEmails ?? {};
+  const suggestedSalesEmail=owner && Object.hasOwn(ownerEmails,owner) ? ownerEmails[owner] : null;
+  let situation:HubSpotIntakeState["situation"]="other",knownClientId:string|null=null,salesEmail:string|null=null;
+  const elsewhere=!company || row.sync_state!=="staging" || !(stage==="Planning" || stage==="Execution") ||
+    flags.some(flag=>["legacy_ticket_intake","remote_project_missing","customer_locked"].includes(flag));
+  if(!elsewhere && mapped) {
+    const [[client]]=await c.execute<RowDataPacket[]>("SELECT id,owner_email FROM clients WHERE id=? AND deleted_at IS NULL AND status<>'Disabled'",[mapped]);
+    if(client) {
+      knownClientId=String(client.id);salesEmail=textValue(client.owner_email);
+      const [[sales]]=salesEmail ? await c.execute<RowDataPacket[]>("SELECT email FROM accounts WHERE email=? AND access_group='client' AND status='active' AND must_change_password=0 AND NOT EXISTS (SELECT 1 FROM account_permissions d WHERE d.account_email=accounts.email AND d.permission_key='requests.create' AND d.allowed=0)",[salesEmail]) : [[]];
+      // 2026-12-09: a Project made by hand under the Deseret company always waits for a PM to confirm it (due date or not).
+      situation=!sales ? "sales" : setting.kind==="deseret" ? "deseret" : flags.includes("missing_due_date") ? "due" : "other";
+    }
+  } else if(!elsewhere) situation=flags.includes("missing_due_date") ? "both" : "client";
+  const canComplete=actor.role==="project" && canBind && (situation==="due" || situation==="client" || situation==="both" || situation==="deseret");
+  return {situation,knownClientId,salesEmail,suggestedSalesEmail,canComplete,shared,needsDue:flags.includes("missing_due_date"),
+    canRemember:canComplete && manageCustomers && Boolean(company) && !mapped && !shared};
 }
 
 /** Read-only projection for the sign-off (delivery) scope: only what the delivery close card and
@@ -55,7 +109,7 @@ async function visibleProjectLink(c:NativeReader,actor:Actor,row:RowDataPacket,c
  * customer. A delivery-only view gets no actions, no Ticket creation and no requests access. */
 export async function hubSpotPlatformSummary(db:HubSpotDatabase|NativeReader,actor:Actor,clientIds:string[],canBind:boolean,
   config:Pick<HubSpotConfig,"createEnabled"|"uniqueRequestPropertyVerified">|{createEnabled?:boolean;uniqueRequestPropertyVerified?:boolean;timeZone?:string;intakeUnit?:"ticket"|"project";writeProjectAllowlist?:readonly string[]}|null=null,
-  access:{intake?:boolean;delivery?:boolean}={}):Promise<HubSpotPlatformSummary>{
+  access:{intake?:boolean;delivery?:boolean;manageCustomers?:boolean}={}):Promise<HubSpotPlatformSummary>{
   const intake=access.intake!==false,delivery=access.delivery===true && actor.role==="client";
   const timeZone=(config && "timeZone" in config && config.timeZone) ? config.timeZone : "Asia/Singapore";
   const serverBusinessDate=calendarDay(new Date().toISOString(),timeZone) || new Date().toISOString().slice(0,10);
@@ -108,6 +162,9 @@ export async function hubSpotPlatformSummary(db:HubSpotDatabase|NativeReader,act
     const projectLinks:HubSpotProjectLinkSummary[]=[];
     if(intake && projectMode){
       const rows:RowDataPacket[]=[];
+      const hubspotConfig=config as Partial<HubSpotConfig>|null;
+      const [storedRows]=await c.execute<RowDataPacket[]>(psql.P51);
+      const stored=new Map(storedRows.map(row=>[String(row.company_id),{kind:String(row.kind),clientId:row.client_id==null?null:String(row.client_id),name:textValue(row.company_name)}]));
       for(const id of clientIds) rows.push(...(await c.execute<RowDataPacket[]>(psql.P10,[conn.id,id]))[0]);
       if(actor.role==="project" && canBind) rows.push(...(await c.execute<RowDataPacket[]>(psql.P11,[conn.id]))[0]);
       for(const row of rows){
@@ -124,7 +181,12 @@ export async function hubSpotPlatformSummary(db:HubSpotDatabase|NativeReader,act
           ticketIds:!hideRemote && Array.isArray(raw.ticketIds)?raw.ticketIds.map(String):[],
           pendingTicketIds:!hideRemote && row.project_id?await pendingProjectTickets(c,row):[],
           ...(!hideRemote && row.sync_state==="pending_review" ? {reviewChanges:projectReviewChanges(row.conflict_snapshot_json)} : {}),
-          outbound:row.op?{op:row.op,state:String(row.op_state),resultCode:row.op_result_code??null}:null});
+          outbound:row.op?{op:row.op,state:String(row.op_state),resultCode:row.op_result_code??null}:null,
+          companyId:hideRemote ? null : textValue(raw.primaryCompanyId),companyName:hideRemote ? null : textValue(raw.primaryCompanyName),
+          plannedDueDate:textValue(row.planned_due_date),clientSource:row.client_source==="mapping" || row.client_source==="project" ? row.client_source : null,
+          ...(row.sync_state==="staging" && !row.client_id ? {intake:await intakeState(c,row,raw,hubspotConfig,stored,actor,canBind,access.manageCustomers===true)} : {}),
+          // The remote stays hidden after an ownership change; only a binding PM sees which company it moved to, to resolve it.
+          ...(row.sync_state==="pending_review" && actor.role==="project" && canBind ? {companyReview:companyReview(row,JSON.parse(row.raw_snapshot_json),hubspotConfig,stored,actor,canBind,conn.mode==="controlled_bidirectional")} : {})});
       }
     }
     if(delivery){

@@ -4,11 +4,13 @@ import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { hubspotSql as sql } from "./hubspot-sql.ts";
 import { hubspotProjectSql } from "./hubspot-project-sql.ts";
 import { hubspotProjectBusinessLines, hubspotProjectPropertyNames, hubspotProjectStageName, mapHubSpotProjectLanguage } from "../lib/hubspot-contract.ts";
-import { calendarDay, carryHubSpotDocuments, companyForClient, dateInstant, projectIntakeAllows, hsAudit, hsRows, hsWrite, one, ownedConnection, validHubSpotId, type HubSpotConfig, type HubSpotDatabase, type HubSpotHistoryEntry } from "./hubspot-integration.ts";
+import { calendarDay, carryHubSpotDocuments, companyForLink, dateInstant, projectIntakeAllows, hsAudit, hsRows, hsWrite, one, ownedConnection, validHubSpotId, type HubSpotConfig, type HubSpotDatabase, type HubSpotHistoryEntry } from "./hubspot-integration.ts";
 
 /** D-SYNC-1 (spec §9.3): a HubSpot Project read with its Primary company and associated Ticket IDs. */
 export interface HubSpotProject {
   id:string;portalId:string;archived:boolean;properties:Record<string,string|null>;primaryCompanyId:string|null;ticketIds:string[];
+  /** Display name of an unmapped Primary company (plan v2 §6); never hashed and never used to authorize. */
+  primaryCompanyName?:string|null;
   /** Deals associated with type 1238; undefined when not read. */
   dealIds?:string[];
   propertiesWithHistory?:Record<string,HubSpotHistoryEntry[]>;
@@ -40,7 +42,7 @@ export function safeProject(project:HubSpotProject) {
   const keys=[...hubspotProjectPropertyNames,"hs_lastmodifieddate","aigc_project_id"];
   const properties=Object.fromEntries(keys.filter(k=>Object.hasOwn(project.properties,k)).map(k=>[k,project.properties[k]]));
   return {id:project.id,portalId:project.portalId,archived:project.archived,primaryCompanyId:project.primaryCompanyId,ticketIds:[...project.ticketIds],
-    ...(project.dealIds?{dealIds:[...project.dealIds]}:{}),properties};
+    ...(project.dealIds?{dealIds:[...project.dealIds]}:{}),...(project.primaryCompanyName!==undefined?{primaryCompanyName:project.primaryCompanyName}:{}),properties};
 }
 export async function hashHubSpotProject(project:HubSpotProject) {
   const p=project.properties;
@@ -86,11 +88,24 @@ export function projectIntakeFields(project:HubSpotProject,config:HubSpotConfig,
   return {flags,stage,due,languages:languages.codes,title,requirements:describeProject(p,languages.codes,due),client,scope,
     active:stage==="Planning" || stage==="Execution"};
 }
-async function verifiedProjectIntake(c:PoolConnection,project:HubSpotProject,config:HubSpotConfig,now:number) {
+/** What a person confirmed for one Project link (plan v2 §4.1–4.2): its customer for the company it then had, and a planned
+ * due date used only while HubSpot has none. */
+export type ProjectConfirmation=Readonly<Record<string,unknown>>;
+export async function verifiedProjectIntake(c:PoolConnection,project:HubSpotProject,config:HubSpotConfig,now:number,confirmed?:ProjectConfirmation|null) {
   const f=projectIntakeFields(project,config,now);
+  // The confirmed customer holds for its own company only; a different Primary company falls back to the mappings.
+  if(confirmed?.client_id && project.primaryCompanyId && confirmed.confirmed_company_id===project.primaryCompanyId) f.client=String(confirmed.client_id);
+  if(!f.due && typeof confirmed?.planned_due_date==="string" && confirmed.planned_due_date) {
+    f.due=confirmed.planned_due_date;
+    f.flags.splice(0,f.flags.length,...f.flags.filter(flag=>flag!=="missing_due_date"));
+    f.requirements=describeProject(project.properties,f.languages,f.due);
+  }
   const [client]=f.client ? await hsRows(c,sql.B06,f.client) : [];
   let sales:string|null=null;
-  if(!client) {f.flags.push("missing_company");f.client=null}
+  // A Project made by hand under the Deseret company waits for a PM to confirm it (2026-12-09), so it carries its own reason
+  // instead of "missing_company" (its customer is known: Deseret Book).
+  const deseret=Boolean(config.deseretCompanyId && config.deseretClientId && project.primaryCompanyId===config.deseretCompanyId);
+  if(!client) {f.flags.push(deseret && !f.client ? "deseret_confirm_required" : "missing_company");f.client=null}
   else {
     const [owner]=client.owner_email ? await hsRows(c,liveSales,client.owner_email) : [];
     if(owner) sales=String(owner.email); else f.flags.push("missing_owner");
@@ -98,7 +113,7 @@ async function verifiedProjectIntake(c:PoolConnection,project:HubSpotProject,con
   }
   return {...f,sales,admissible:Boolean(f.active && f.client && sales && f.due)};
 }
-async function createProjectRequest(c:PoolConnection,f:Awaited<ReturnType<typeof verifiedProjectIntake>>,time:string) {
+export async function createProjectRequest(c:PoolConnection,f:Awaited<ReturnType<typeof verifiedProjectIntake>>,time:string) {
   const id=randomUUID(),values=[f.title,null,null,JSON.stringify(f.languages),"[]",f.requirements,f.due];
   // 2026-12-09 go-live rule: the request goes to the PM pool (pm_email NULL), so every PM sees it and whoever accepts it
   // owns it (the claim keeps COALESCE(pm_email, actor)). Every eligible PM is notified.
@@ -153,7 +168,7 @@ export async function ingestHubSpotProject(db:HubSpotDatabase,config:HubSpotConf
       const live=(link.request_id && (await hsRows(c,sql.B01,link.request_id)).length) || (link.project_id && (await hsRows(c,"SELECT id FROM projects WHERE id=? AND deleted_at IS NULL AND status NOT IN ('已暂停','已终止')",link.project_id)).length);
       if(!live || !link.client_id || !(await hsRows(c,sql.B06,link.client_id)).length) return "ignored_scope";
     }
-    const f=await verifiedProjectIntake(c,project,config,now);
+    const f=await verifiedProjectIntake(c,project,config,now,link);
     if(!link && f.scope==="excluded") return "ignored_scope";
     // Spec §9.17: outside the intake scope a new Project leaves no row at all; a stored link keeps syncing whatever the scope.
     if(!link && !projectIntakeAllows(config,project)) return "ignored_scope";
@@ -162,7 +177,10 @@ export async function ingestHubSpotProject(db:HubSpotDatabase,config:HubSpotConf
       if(legacy) f.flags.push("legacy_ticket_intake");
       const requestId=f.scope==="intake" && f.admissible && !legacy ? await createProjectRequest(c,f,time) : null;
       const state=requestId ? "synced" : legacy ? "pending_review" : "staging";
-      one(await hsWrite(c,psql.P02,randomUUID(),conn.id,project.id,requestId?f.client:null,requestId,state,json,JSON.stringify(f.flags),hash,mtime,requestId?1:null,requestId?0:null));
+      const linkId=randomUUID();
+      one(await hsWrite(c,psql.P02,linkId,conn.id,project.id,requestId?f.client:null,requestId,state,json,JSON.stringify(f.flags),hash,mtime,requestId?1:null,requestId?0:null));
+      // Plan v3 §3.3: a Project taken in through the mapping records its company too, so any later change is reviewed.
+      if(requestId && project.primaryCompanyId) one(await hsWrite(c,psql.P56,project.primaryCompanyId,linkId));
       return requestId ? "applied" : state==="staging" ? "staged" : "conflict";
     }
     // Staging and review re-evaluate local state (restored sales account, new mapping, a cleared reason) even when the remote is unchanged.
@@ -173,7 +191,7 @@ export async function ingestHubSpotProject(db:HubSpotDatabase,config:HubSpotConf
     let conflict=link.conflict_snapshot_json ? JSON.parse(link.conflict_snapshot_json) : null;
     let client=link.client_id ?? null,baseRevision=link.base_request_revision ?? null,basePlan=link.base_plan_version ?? null;
     // A company corrected back to the linked customer releases the ownership review (round-3 #11).
-    const companyRestored=Boolean(link.client_id) && companyForClient(config,project.primaryCompanyId,link.client_id);
+    const companyRestored=Boolean(link.client_id) && companyForLink(config,link,project.primaryCompanyId,link.client_id);
     // Likewise a request that is live again (restored, or repaired) releases the missing-request review (2026-12-09 audit).
     f.flags.push(...(JSON.parse(link.intake_flags_json) as string[]).filter(flag=>stickyFlags.has(flag) &&
       !(flag==="ownership_changed" && companyRestored) && !(flag==="local_request_missing" && request)));
@@ -183,7 +201,7 @@ export async function ingestHubSpotProject(db:HubSpotDatabase,config:HubSpotConf
       conflict={...conflict,base:conflict?.base??prior,remote:raw};
     };
     // Round-3 #1: a new Primary company is an ownership change first, whatever else changed with it.
-    if(link.client_id && project.primaryCompanyId!==prior.primaryCompanyId && !companyForClient(config,project.primaryCompanyId,link.client_id)) review("ownership_changed");
+    if(link.client_id && project.primaryCompanyId!==prior.primaryCompanyId && !companyForLink(config,link,project.primaryCompanyId,link.client_id)) review("ownership_changed");
     if(link.project_id) {
       // Accepted (S2): remote changes never overwrite the AIGC project. A state this application wrote itself (Deseret
       // creation, completion) is an echo; a new Primary company, a content change or an inactive stage needs review.
@@ -222,6 +240,7 @@ export async function ingestHubSpotProject(db:HubSpotDatabase,config:HubSpotConf
       Number(link.remote_modified_ms)===mtime && link.inbound_sync_hash && Buffer.from(link.inbound_sync_hash).equals(hash) &&
       baseRevision===(link.base_request_revision??null) && basePlan===(link.base_plan_version??null)) return "ignored_echo";
     one(await hsWrite(c,psql.P03,client,requestId,state,json,conflict?JSON.stringify(conflict):null,flagsJson,hash,mtime,baseRevision,basePlan,link.id,link.revision));
+    if(requestId && !link.request_id && !link.confirmed_company_id && project.primaryCompanyId) one(await hsWrite(c,psql.P56,project.primaryCompanyId,link.id));
     return state==="pending_review" ? "conflict" : state==="staging" ? "staged" : "applied";
   });
 }

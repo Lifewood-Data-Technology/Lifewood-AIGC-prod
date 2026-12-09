@@ -58,6 +58,10 @@ function fakeDb(opts:{client?:Row|null;salesActive?:boolean;locked?:boolean;pm?:
         const l=links.find(x=>x.id===args[1] && x.revision===args[2]);
         if(!l) return [{affectedRows:0}];
         Object.assign(l,{client_id:null,request_id:null,project_id:null,sync_state:"paused_recycled",raw_snapshot_json:JSON.stringify({id:l.external_project_id}),intake_flags_json:"[]",revision:Number(l.revision)+1});
+      } else if(statement===psql.P56) {
+        const l=links.find(x=>x.id===args[1] && x.confirmed_company_id==null);
+        if(!l) return [{affectedRows:0}];
+        Object.assign(l,{client_source:l.client_source ?? "mapping",confirmed_company_id:args[0]});
       } else if(statement===psql.P04) cursor=String(args[0]);
       else if(statement===sql.B02) requests.push({id:args[0],client_id:args[1],sales_email:args[2],title:args[3],title_zh:args[4],title_en:args[5],language_codes:args[6],
         videos_json:args[7],requirements:args[8],due_date:args[9],pm_email:args[10],status:"submitted",project_id:null,revision:1,plan_version:0,recycle_revision:0,planning_json:"{}"});

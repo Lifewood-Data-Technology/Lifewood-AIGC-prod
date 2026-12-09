@@ -125,6 +125,10 @@ export async function verifyHubSpotRelationships(c, version = '0015') {
       OR (l.client_id IS NOT NULL AND (r.client_id<>l.client_id OR p.client_id<>l.client_id))
       OR (l.project_id IS NOT NULL AND NULLIF(r.project_id,'') IS NOT NULL AND r.project_id<>l.project_id)
       OR (l.project_id IS NOT NULL AND l.request_id IS NOT NULL AND NULLIF(r.project_id,'') IS NULL)`]);
+  if (version >= '0018') checks.push(
+    ['company mapping references', `SELECT m.company_id id FROM hubspot_company_clients m LEFT JOIN hubspot_connections c ON c.id=m.connection_id
+      LEFT JOIN clients k ON k.id=m.client_id WHERE c.id IS NULL OR k.id IS NULL`],
+    ['outbound primary', `SELECT client_id id FROM hubspot_company_clients WHERE outbound_primary=1 GROUP BY client_id HAVING COUNT(*)>1`]);
   for (const [name,sql] of checks) {
     const [rows] = await c.query(sql+' LIMIT 10');
     if (rows.length) throw Error('HubSpot invariant '+name+': '+rows.map(row=>row.id).join(', '));

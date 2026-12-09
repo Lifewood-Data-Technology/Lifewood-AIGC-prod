@@ -470,3 +470,25 @@ test("a bound Ticket's merged alias is neither pending nor releasable",async()=>
   const f=fakeDb({projectLinks:[acceptedLink({raw_snapshot_json:snapshot})],ticketLinks:[{...closedTicket("1"),external_object_id:"9001",aliases:["9001","99"]}]});
   assert.deepEqual(await pendingProjectTickets(f.c,f.state.projectLinks[0] as never),[]);
 });
+
+test("plan v2 §4.1: a Project completed in AIGC without a company mapping gets its task Tickets under the confirmed company and Project",async()=>{
+  const unmapped:HubSpotConfig={...config,companyClients:{}};
+  const confirmed={client_source:"project",confirmed_company_id:"22",client_id:"client"};
+  const task={id:"t-1",project_id:"p1",status:"制作中",language:"英语（美国）",language_code:"en-US",due_date:"2026-12-20",video_name:"Clinic intro",duration_seconds:45};
+  const f=fakeDb({projectLinks:[acceptedLink({released_ticket_ids:JSON.stringify(["9001"]),...confirmed})],tasks:[task]});
+  const link={id:"tl",project_id:"p1",language_project_id:"t-1",client_id:"client"};
+  const ticket=await taskTicket(f.c,unmapped,link as never);
+  assert.ok("properties" in ticket,JSON.stringify(ticket));
+  assert.deepEqual({company:ticket.companyId,project:ticket.externalProjectId},{company:"22",project:"5001"});
+  // The confirmation is for company 22 only: a Project now under another company gets no Ticket.
+  f.state.projectLinks[0].confirmed_company_id="23";
+  assert.deepEqual(await taskTicket(f.c,unmapped,link as never),{blocked:"CREATE_COMPANY_UNKNOWN"});
+  // Nor does a task of another customer.
+  f.state.projectLinks[0].confirmed_company_id="22";
+  assert.deepEqual(await taskTicket(f.c,unmapped,{...link,client_id:"other"} as never),{blocked:"CREATE_COMPANY_UNKNOWN"});
+  // The cycle queues the Ticket for the confirmed Project as it does for a mapped one.
+  const g=fakeDb({projectLinks:[acceptedLink(confirmed)],tasks:[{id:"t-1",project_id:"p1",status:"制作中"}],ticketLinks:[{...closedTicket("3"),external_object_id:"9001"}]});
+  assert.equal((await enqueueHubSpotProjectWork({db:g.db,config:unmapped,transport:transport()},"lease")).tickets,1);
+  const h=fakeDb({projectLinks:[acceptedLink()],tasks:[{id:"t-1",project_id:"p1",status:"制作中"}],ticketLinks:[{...closedTicket("3"),external_object_id:"9001"}]});
+  assert.equal((await enqueueHubSpotProjectWork({db:h.db,config:unmapped,transport:transport()},"lease")).tickets,0,"no mapping and no confirmation");
+});

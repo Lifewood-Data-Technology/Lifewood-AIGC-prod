@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { env } from "../runtime/node-environment";
 import { getHubSpotConfig, readHubSpotProjectMembers, readHubSpotTicket } from "../runtime/hubspot-sync";
-import { intakeScoped, dateInstant, lockTicketAliases, one, persistTicketAliases, safeTicket, ticketIds, verifiedIntake, type HubSpotConfig, type HubSpotDatabase, type HubSpotTicket } from "./hubspot-integration";
+import { companyForLink, intakeScoped, dateInstant, lockTicketAliases, one, persistTicketAliases, safeTicket, ticketIds, verifiedIntake, type HubSpotConfig, type HubSpotDatabase, type HubSpotTicket } from "./hubspot-integration";
 import { hubspotSql as sql } from "./hubspot-sql";
 import { hubspotProjectSql as psql } from "./hubspot-project-sql";
 import { hashHubSpotProperties, hubspotStageName, mapHubSpotLanguage, sameHubSpotLanguage } from "../lib/hubspot-contract";
@@ -25,19 +25,21 @@ export function parseBindScope(input:Record<string,unknown>):BindScope {
 function remoteInfo(ticket:HubSpotTicket,scope:BindScope,config:HubSpotConfig) {
   const p=ticket.properties, stage=hubspotStageName(p.hs_pipeline_stage);
   if(ticket.id!==scope.ticketId || ticket.archived || ticket.portalId!==config.portalId || p.hs_pipeline!==config.pipelineId || p.service_type!=="video_generation" ||
-     !stage || stage==="Draft" || !ticket.primaryCompanyId || !Object.hasOwn(config.companyClients,ticket.primaryCompanyId)) throw hidden();
+     !stage || stage==="Draft" || !ticket.primaryCompanyId) throw hidden();
   const modifiedAt=dateInstant(p.hs_lastmodifieddate);
   if(!Number.isSafeInteger(modifiedAt)) throw conflict();
-  return {config,stage,modifiedAt,clientId:config.companyClients[ticket.primaryCompanyId],aliases:ticketIds(ticket)};
+  return {config,stage,modifiedAt,companyId:ticket.primaryCompanyId,clientId:"",aliases:ticketIds(ticket)};
 }
 async function bindState(c:PoolConnection,actor:Actor,scope:BindScope,ticket:HubSpotTicket,config:HubSpotConfig,overrideReason?:string,liveMembers?:string[]|null) {
   const remote=remoteInfo(ticket,scope,config);
   const connection=await connectionFor(c,remote.config.portalId,remote.config.pipelineId);
   await recheck(c,actor);
   const {project,client,language}=await activeProject(c,actor,scope.projectId,scope.languageProjectId);
-  if(remote.clientId!==client.id) throw hidden();
   // D-SYNC-1 §9.11 (S2): a project bound to a HubSpot Project only accepts that Project's own Tickets, as last synced.
   const [projectLink]=(await c.execute<RowDataPacket[]>(psql.P14,[project.id]))[0];
+  // Plan v3 §3.3: the Ticket's company must be the one this project was confirmed for (or, without one, mapped to its customer).
+  if(!companyForLink(remote.config,projectLink,remote.companyId,client.id)) throw hidden();
+  remote.clientId=String(client.id);
   // Spec §9.17: with an intake scope, a Ticket is bound by hand only to a project already linked to its HubSpot Project
   // (checked below against that Project's members), so a manual bind never takes in a Ticket outside the scope.
   if(remote.config.intakeUnit==="project" && intakeScoped(remote.config) && (!projectLink || ["paused_recycled","history_only"].includes(String(projectLink.sync_state))))
