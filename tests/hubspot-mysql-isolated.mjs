@@ -130,6 +130,15 @@ async function rehearsal({c,assertOwned,loopback,nativeDump,nativeImport}) {
       await raw.execute(sql.R01,['rcpt-committed','hubspot.diff.resolve','project@example.test','r','{}','2026-12-05T00:00:00Z']);
     });
   } finally {await app.close();}
+  // 2026-12-10 deploy blocker: a shared company has no customer by design and must pass the mapping-reference invariant,
+  // while a customer row pointing to a missing customer is still caught.
+  await c.query("INSERT INTO hubspot_company_clients(company_id,connection_id,kind,client_id,outbound_primary,source,created_by,created_at) VALUES('341576835801','conn','shared',NULL,0,'settings','project@example.test','2026-12-09T00:00:00Z')");
+  await verifyHubSpotRelationships(c,latest);
+  await c.beginTransaction();
+  try {
+    await c.query("INSERT INTO hubspot_company_clients(company_id,connection_id,kind,client_id,outbound_primary,source,created_by,created_at) VALUES('999','conn','customer','gone-client',0,'settings','project@example.test','2026-12-09T00:00:00Z')");
+    await assert.rejects(verifyHubSpotRelationships(c,latest),/company mapping references: 999/);
+  } finally {await c.rollback();}
   await verifySchema(c,latest);await assertOwned(c);
   const source=await tableSnapshot(c), dump=await nativeDump(db);
   assert.ok(Buffer.isBuffer(dump)&&dump.length>1024);
