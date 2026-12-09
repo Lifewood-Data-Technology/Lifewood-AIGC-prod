@@ -7,6 +7,7 @@ import {verifySchema,schemaForVersion} from '../scripts/mysql/verify-schema.mjs'
 import {verifyHubSpotRelationships} from '../scripts/mysql/verify-hubspot-schema.mjs';
 import {verifyTriggers} from '../scripts/mysql/verify-triggers.mjs';
 import {hubspotSql as sql} from '../db/hubspot-sql.ts';
+import {hubspotProjectSql as projectSql} from '../db/hubspot-project-sql.ts';
 import {acknowledgeWebhookReceipts} from '../db/hubspot-webhook.ts';
 import {MySqlDatabase} from '../db/mysql/driver.ts';
 import {withOwnedMysql,tableSnapshot,triggers,seed,seedReview} from './share-review-restore-isolated.mjs';
@@ -82,6 +83,10 @@ async function rehearsal({c,assertOwned,loopback,nativeDump,nativeImport}) {
       await raw.execute(sql.A01,['alias-'+id,'conn',id,id,'primary']);
     };
     await app.transaction(raw=>bind(raw,'ticket','project','task'));
+    // 2026-12-09 production incident: the S5 candidate queries compared a utf8mb4_bin JSON value with a literal in the app
+    // connection's utf8mb4_0900_bin collation, failing every sync run while S5 was on (even with no rows). Run them through
+    // the real driver.
+    await app.transaction(async raw=>{await raw.query(projectSql.P26);await raw.query(projectSql.P46,['project']);});
     // Keep deliberate invariant violations in a transaction that always rolls back.
     await c.beginTransaction();
     try{
