@@ -1006,6 +1006,8 @@ describe("Gate 4 UI review fixes", () => {
     assert.equal(P.hubspotFlagLabel("historical_completion", "en"), "Historical completed ticket");
     assert.equal(eventLabel("hubspot.request.revise_submitted", "zh"), "修订 HubSpot 立项需求");
     assert.equal(eventLabel("hubspot.bind.confirm", "en"), "HubSpot link confirmed");
+    assert.equal(eventLabel("hubspot.company.add", "zh"), "添加 HubSpot 公司对应");
+    assert.equal(eventLabel("hubspot.project_create_queued", "zh"), "排队创建 HubSpot 项目");
   });
 });
 
@@ -1031,7 +1033,7 @@ describe("HubSpot Project intake", () => {
       sameCustomer:false,accepted:false,actions:["restore_hubspot","reassign_request"]} as NonNullable<ProjectLink["companyReview"]>;
     const review=projectLink({syncState:"pending_review",stage:null,companyReview});
     const paused=P.hubspotAcceptance(summary(review),request,[["en-US"]],[],"zh")!;
-    assert.equal(paused.blocked.length,1);assert.match(paused.blocked[0],/公司有变动/);assert.doesNotMatch(paused.blocked.join(),/阶段/);
+    assert.equal(paused.blocked.length,1);assert.match(paused.blocked[0],/公司核对后才能受理/);assert.doesNotMatch(paused.blocked.join(),/阶段/);
     assert.equal(P.hubspotCompanyReviewPending(review),true);
     assert.equal(P.hubspotCompanyReviewPending(projectLink({companyReview})),false);
     assert.equal(P.hubspotCompanyReviewPending(projectLink()),false);
@@ -1225,7 +1227,7 @@ describe("plan v3 · completing staged Projects, company review and company sett
       companyReview: review({ accepted: true, actions: ["restore_hubspot"] }) });
     await render(React.createElement(P.HubSpotProjectLinks, { summary: panelSummary([link]), project: { id: "p1", project_owner_email: "pm@example.test" }, languages: [], clients,
       locale: "zh", refresh: () => {}, accountEmail: "pm@example.test" }));
-    assert.match(text(), /它属于另一个客户「MDLand」/);
+    assert.match(text(), /属于另一个客户「MDLand」/);
     assert.match(text(), /项目已受理，暂不支持转到其他客户，请联系管理员/);
     assert.equal(button(/已核对/), undefined, "no generic acknowledge for a company change");
     assert.equal(button(/改归/), undefined);
@@ -1246,6 +1248,10 @@ describe("plan v3 · completing staged Projects, company review and company sett
       acknowledge: { refresh: () => {}, clients, salesOwners, canCreateCustomer: false } });
     await render(accept(link));
     assert.match(text(), /两家公司都属于 FITMI/);
+    // 2026-12-09 UI pass: under review the card shows the review only — no withheld "unknown" facts and no duplicate gate banner.
+    assert.match(text(), /公司待核对/);
+    assert.doesNotMatch(text(), /阶段未知|未填写，受理时核定|公司核对后才能受理/);
+    assert.equal(document.querySelectorAll(".hs-review").length, 1);
     await click("已核对，继续同步");
     assert.deepEqual(calls[0].body, { revision: 3, action: "accept_new_company" });
 
@@ -1285,7 +1291,9 @@ describe("plan v3 · completing staged Projects, company review and company sett
     routes["GET /api/integrations/hubspot/companies"] = () => ({ status: 200, body: { connectionMode: "controlled_bidirectional", companies } });
     routes["POST /api/integrations/hubspot/companies"] = () => ({ status: 200, body: { companyId: "x", revision: 2 } });
     await render(React.createElement(P.HubSpotCompanySettingsDialog, { clients, locale: "zh", onClose: () => {} }));
-    for (const expected of [/FITMI Pte Ltd/, /不固定，每个项目单独选/, /共用公司/, /系统对接（锁定）/, /服务器配置（启动时自动导入）/, /MDLand/, /默认/]) assert.match(text(), expected);
+    for (const expected of [/FITMI Pte Ltd/, /不固定，每个项目单独选/, /共用公司/, /系统对接/, /服务器配置（启动时自动导入）/, /MDLand/, /默认/, /共 5 家 · 普通 3 · 共用 1/]) assert.match(text(), expected);
+    // Status chips stay compact: the stretched-to-column look came from a block display rule.
+    assert.ok([...document.querySelectorAll(".hs-company-settings .hs-pill")].length >= 5);
     const rows = [...document.querySelectorAll(".hs-company-settings tbody tr")];
     const row = (id: string) => rows.find(item => (item.textContent ?? "").includes(`#${id}`))!;
     assert.match(row("338487480054").textContent ?? "", /不可修改/);
@@ -1307,6 +1315,27 @@ describe("plan v3 · completing staged Projects, company review and company sett
     await click("保存", card);
     assert.deepEqual(calls.find(call => call.method === "POST")!.body, { op: "add", companyId: "555001", kind: "customer", clientId: "c-md" });
     assert.match(text(), /已添加对应/);
+
+    // 2026-12-09: closing with a filled-in form asks first instead of silently dropping it.
+    let closed = 0;
+    await render(React.createElement(P.HubSpotCompanySettingsDialog, { clients, locale: "zh", onClose: () => { closed++; } }));
+    await click("完成");
+    assert.equal(closed, 1, "an untouched dialog closes at once");
+    await render(React.createElement(P.HubSpotCompanySettingsDialog, { clients, locale: "zh", onClose: () => { closed++; } }));
+    await click("添加对应");
+    await click("完成");
+    assert.equal(closed, 2, "an empty Add form is not unsaved");
+    await render(React.createElement(P.HubSpotCompanySettingsDialog, { clients, locale: "zh", onClose: () => { closed++; } }));
+    await click("添加对应");
+    await setValue(document.querySelector<HTMLInputElement>(".hs-company-settings input[inputmode=numeric]")!, "341576835801");
+    await click("完成");
+    assert.equal(closed, 2, "a filled-in form asks first");
+    assert.match(text(), /表单里还有没保存的内容/);
+    await click("继续编辑");
+    assert.doesNotMatch(text(), /表单里还有没保存的内容/);
+    await click("完成");
+    await click("放弃并关闭");
+    assert.equal(closed, 3);
 
     routes["GET /api/integrations/hubspot/companies"] = () => ({ status: 403, body: { error: "Forbidden", code: "HUBSPOT_FORBIDDEN" } });
     await render(React.createElement(P.HubSpotCompanySettings, { clients, locale: "zh" }));

@@ -1,7 +1,7 @@
 "use client";
 /* HubSpot Phase 2 (Policy B) touchpoints embedded in the existing workbench.
  * Every component renders nothing when the summary is missing or the connection is off. */
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {
   hubspotStageName, sameHubSpotLanguage,
   type HubSpotDecision, type HubSpotDiffDTO, type HubSpotLinkSummary, type HubSpotLookupDTO,
@@ -175,6 +175,8 @@ export const hubspotLinkForRequest = (summary: HubSpotPlatformSummary | null | u
 /** D-SYNC-1: the HubSpot Project a request came from (Project intake mode). */
 export const hubspotProjectLinkForRequest = (summary: HubSpotPlatformSummary | null | undefined, requestId: unknown) =>
   hubspotActive(summary) ? (summary.projectLinks ?? []).find(link => link.requestId != null && link.requestId === s(requestId)) ?? null : null;
+/** Blocks acceptance while a company change is under review; the review panel itself explains it, so the card hides this line. */
+const COMPANY_REVIEW_BLOCK: [string, string] = ["完成下方的 HubSpot 公司核对后才能受理。", "Resolve the HubSpot company review below before accepting."];
 /** Plan v3 §2.3: the Project's company changed after confirmation and waits for a PM to review it. */
 export const hubspotCompanyReviewPending = (link: HubSpotProjectLinkSummary | null | undefined) =>
   Boolean(link?.companyReview) && link?.syncState === "pending_review";
@@ -509,12 +511,12 @@ function HubSpotStagedProjects({ links, context, today, clientName, locale, refr
         <td data-label={pick(locale, "HubSpot 公司", "HubSpot company")}>{hubspotCompanyLabel(link, locale)}
           {link.intake?.shared ? <span className="hs-pill shared">{pick(locale, "共用公司（多个个人客户）", "Shared company (several individual customers)")}</span>
             : link.intake?.knownClientId ? <><small>{pick(locale, "客户：", "Customer: ")}{clientName(link.intake.knownClientId)}</small>
-              {link.intake.situation === "deseret" ? <small className="bad">{pick(locale, ...DESERET_MANUAL_NOTE)}</small> : null}</>
+              {link.intake.situation === "deseret" ? <small className="hs-warn-text">{pick(locale, ...DESERET_MANUAL_NOTE)}</small> : null}</>
             : link.intake && link.companyId && (link.intake.situation === "client" || link.intake.situation === "both") ? <small>{pick(locale, "还没有对应的 AIGC 客户", "No AIGC customer yet")}</small> : null}</td>
         <td data-label={pick(locale, "阶段", "Stage")}><HubSpotProjectStageBadge stage={link.stage} locale={locale} /></td>
         <td data-label={pick(locale, "客户要求交付日", "Customer due date")} className="hs-num">{hubspotDate(link.externalDueDate) || pick(locale, "HubSpot 未提供", "Not in HubSpot")}
           {link.plannedDueDate ? <small>{pick(locale, "PM 计划交付日：", "PM planned: ")}{hubspotDate(link.plannedDueDate)}</small> : null}</td>
-        <td data-label={pick(locale, "待补事项", "Missing")}><HubSpotFlags flags={link.flags} locale={locale} /></td>
+        <td data-label={pick(locale, "待补事项", "Missing")}><HubSpotFlags flags={link.flags.filter(flag => flag !== "default_region_assumed")} locale={locale} /></td>
         <td data-label={pick(locale, "处理", "Action")}>{link.syncState === "pending_review"
           ? <HubSpotAcknowledge link={link} context={context} locale={locale} refresh={refresh} localize={localize} />
           : <HubSpotIntakeAction link={link} locale={locale} onOpen={() => { setDone(""); setOpen(link.id); }} />}</td>
@@ -525,7 +527,8 @@ function HubSpotStagedProjects({ links, context, today, clientName, locale, refr
 }
 function hubspotCompanyLabel(link: HubSpotProjectLinkSummary, locale: HubSpotLocale) {
   if (!link.companyId) return pick(locale, "HubSpot 未设置主公司", "No primary company in HubSpot");
-  return <><span>{link.companyName ? hubspotSanitizeText(link.companyName, locale) : pick(locale, "HubSpot 公司", "HubSpot company")}</span><small className="hs-num">#{link.companyId}</small></>;
+  return link.companyName ? <><span>{hubspotSanitizeText(link.companyName, locale)}</span><small className="hs-num">#{link.companyId}</small></>
+    : <><span className="hs-num">#{link.companyId}</span><small>{pick(locale, "HubSpot 公司（未记录名称）", "HubSpot company (name not recorded)")}</small></>;
 }
 const INTAKE_BUTTONS: Record<"due" | "client" | "both" | "deseret", [string, string]> = { due: ["填写计划交付日", "Enter planned due date"], client: ["确认客户归属", "Confirm customer"], both: ["补齐项目资料", "Complete project details"],
   deseret: ["确认归入 Deseret Book", "Confirm as Deseret Book"] };
@@ -546,7 +549,7 @@ export function hubspotStagedReason(link: HubSpotProjectLinkSummary, locale: Hub
 /** Plan v3 §2.1: the button names what the person does now; a situation AIGC cannot complete says who can. */
 function HubSpotIntakeAction({ link, locale, onOpen }: { link: HubSpotProjectLinkSummary; locale: HubSpotLocale; onOpen: () => void }) {
   const button = link.intake ? intakeButton(link.intake.situation) : null;
-  if (link.intake?.canComplete && button) return <button type="button" className="row-action" onClick={onOpen}>{pick(locale, ...INTAKE_BUTTONS[button])}</button>;
+  if (link.intake?.canComplete && button) return <button type="button" className="secondary-button hs-compact-button" onClick={onOpen}>{pick(locale, ...INTAKE_BUTTONS[button])}</button>;
   const reason = hubspotStagedReason(link, locale);
   if (reason) return <small>{reason}</small>;
   if (button) return <small>{pick(locale, "由有 HubSpot 关联权限的 PM 补齐", "A PM with HubSpot link permission completes it")}</small>;
@@ -745,10 +748,13 @@ function HubSpotCompanyReview({ link, review, context, locale, refresh, localize
   const toLine = review.sameCustomer ? pick(locale, `AIGC 客户 ${fromCustomer}（同一客户）`, `AIGC customer ${fromCustomer} (same customer)`)
     : otherCustomer ? pick(locale, `AIGC 客户 ${toCustomer}（不同客户）`, `AIGC customer ${toCustomer} (different customer)`)
     : review.toKind === "shared" ? pick(locale, "共用公司，不固定客户", "Shared company, no fixed customer") : pick(locale, "还没有对应的 AIGC 客户", "No AIGC customer yet");
-  const title = !review.toCompanyId ? pick(locale, "HubSpot 项目的主公司被移除了，已暂停同步。请在 HubSpot 为项目设置主公司。", "The HubSpot project lost its primary company, so sync is paused. Set one in HubSpot.")
-    : review.sameCustomer ? pick(locale, `HubSpot 把这个项目的公司从「${from}」改成了「${to}」，两家公司都属于 ${fromCustomer}。已暂停同步，请核对。`, `HubSpot moved this project's company: "${from}" → "${to}"; both belong to ${fromCustomer}. Sync is paused for review.`)
-    : otherCustomer ? pick(locale, `HubSpot 把这个项目的公司从「${from}」改成了「${to}」，它属于另一个客户「${toCustomer}」。为避免把工单和交付写到别的客户名下，已暂停同步。`, `HubSpot moved this project's company: "${from}" → "${to}", which belongs to another customer, ${toCustomer}. Sync is paused so tickets and deliveries are not written to the wrong customer.`)
-    : pick(locale, `HubSpot 把这个项目的公司从「${from}」改成了「${to}」，这家公司没有固定的 AIGC 客户。已暂停同步。`, `HubSpot moved this project's company: "${from}" → "${to}", which has no fixed AIGC customer. Sync is paused.`);
+  // 2026-12-09 UI pass: a short heading; the reason goes in the body under it.
+  const title = !review.toCompanyId ? pick(locale, "HubSpot 项目没有主公司，已暂停同步", "The HubSpot project has no primary company; sync is paused")
+    : pick(locale, "HubSpot 项目的公司有变动，已暂停同步", "The HubSpot project's company changed; sync is paused");
+  const detail = !review.toCompanyId ? pick(locale, "HubSpot 项目的主公司被移除了。请在 HubSpot 为项目设置主公司。", "The HubSpot project lost its primary company. Set one in HubSpot.")
+    : review.sameCustomer ? pick(locale, `两家公司都属于 ${fromCustomer}。确认无误就继续同步，或者把 HubSpot 改回去。`, `Both companies belong to ${fromCustomer}. Continue if that is right, or change HubSpot back.`)
+    : otherCustomer ? pick(locale, `新公司属于另一个客户「${toCustomer}」。为避免把工单和交付写到别的客户名下，先暂停同步。`, `The new company belongs to another customer, ${toCustomer}. Sync is paused so tickets and deliveries are not written to the wrong customer.`)
+    : pick(locale, "这家公司没有固定的 AIGC 客户。", "This company has no fixed AIGC customer.");
   const can = (action: ReviewAction) => review.actions.includes(action);
   const clients = liveClients(ctx.clients);
   const chosenPayload = customerPayload(draft, clients, Boolean(ctx.canCreateCustomer));
@@ -770,14 +776,16 @@ function HubSpotCompanyReview({ link, review, context, locale, refresh, localize
     <p>{text}</p>{extra}
     <div className="hs-review-buttons"><button type="button" className="primary-button" aria-busy={busy || undefined} disabled={busy || !ready} onClick={onConfirm}>{busy ? pick(locale, "正在提交…", "Submitting…") : label}</button>
       <button type="button" className="secondary-button" disabled={busy} onClick={() => { setStep(""); setError(""); }}>{pick(locale, "取消", "Cancel")}</button></div></div>;
-  return <Notice tone="warn" title={title}>
+  return <section className="hs-review" aria-label={title}>
+    <header className="hs-review-head"><strong>{title}</strong><p className="hs-review-detail">{detail}</p></header>
     <div className="hs-company-change">
-      <span><small>{pick(locale, "原来", "Before")}</small><strong className="hs-num">{from}</strong><small>{pick(locale, `→ AIGC 客户 ${fromCustomer}`, `→ AIGC customer ${fromCustomer}`)}</small></span>
+      <span><small>{pick(locale, "原来", "Before")}</small><strong className="hs-num">{from}</strong><small>{pick(locale, `AIGC 客户 ${fromCustomer}`, `AIGC customer ${fromCustomer}`)}</small></span>
       <span aria-hidden="true">→</span>
-      <span><small>{pick(locale, "现在", "Now")}</small><strong className="hs-num">{to}</strong><small>→ {toLine}</small></span>
+      <span className="now"><small>{pick(locale, "现在", "Now")}</small><strong className="hs-num">{to}</strong><small>{toLine}</small></span>
     </div>
     {done ? <p className="hs-status" role="status">{done}</p> : <>
-      {review.actions.length > 0 && <p>{pick(locale, "请选择哪一边是对的：", "Choose which side is right:")}</p>}
+      {review.actions.length > 0 && <p className="hs-review-ask">{pick(locale, "请选择哪一边是对的：", "Choose which side is right:")}</p>}
+      <div className="hs-review-options">
       {can("accept_new_company") && option(pick(locale, "公司换了，但还是同一个客户", "The company changed but the customer is the same"),
         pick(locale, "确认新公司，记为这个项目的确认公司，恢复同步。", "Confirm the new company for this project and resume sync."),
         pick(locale, "已核对，继续同步", "Reviewed; continue sync"), () => void run("accept_new_company"))}
@@ -797,19 +805,20 @@ function HubSpotCompanyReview({ link, review, context, locale, refresh, localize
         : option(otherCustomer ? pick(locale, `项目确实换了客户：改归 AIGC 客户「${toCustomer}」`, `The project really changed customer: move it to ${toCustomer}`) : pick(locale, "项目确实换了客户：改归其他客户", "The project really changed customer: move it"),
           pick(locale, "还没受理（待受理）：可以直接改。", "Not accepted yet, so it can be moved here."),
           otherCustomer ? pick(locale, `改归 ${toCustomer}`, `Move to ${toCustomer}`) : pick(locale, "改归客户…", "Move to customer…"), () => { setError(""); setStep("reassign"); }))}
+      </div>
       {review.accepted && !review.sameCustomer && <Notice tone="info" title={pick(locale, "项目已受理，暂不支持转到其他客户，请联系管理员。", "The project is already accepted. Moving it to another customer is not supported yet; contact an administrator.")} />}
       {!review.actions.length && !(review.accepted && !review.sameCustomer) && <p>{pick(locale, "请在 HubSpot 更正后等待同步。", "Correct it in HubSpot and wait for sync.")}</p>}
     </>}
     {error && <p className="hs-status bad" role="alert">{error}</p>}
-  </Notice>;
+  </section>;
 }
 
 /** Plan v3 §2.4: "HubSpot 公司与客户" — which AIGC customer each HubSpot company belongs to, shared companies and the company
  * AIGC-created tickets use. Customer managers only; a change affects Projects arriving afterwards. */
-export function HubSpotCompanySettings({ clients, locale, localize }: { clients: Row[]; locale: HubSpotLocale; localize?: Localize }) {
+export function HubSpotCompanySettings({ clients, locale, localize, onDirtyChange }: { clients: Row[]; locale: HubSpotLocale; localize?: Localize; onDirtyChange?: (dirty: boolean) => void }) {
   const id = useId();
   type Load = { status: "loading" } | { status: "error"; failure: { status: number; message: string; code?: string } } | { status: "ready"; companies: HubSpotCompanySetting[] };
-  type Form = { mode: "add" | "edit"; companyId: string; companyName: string; kind: "customer" | "shared"; clientId: string; revision: number | null };
+  type Form = { mode: "add" | "edit"; companyId: string; companyName: string; kind: "customer" | "shared"; clientId: string; revision: number | null; start?: string };
   const [load, setLoad] = useState<Load>({ status: "loading" });
   const [version, setVersion] = useState(0);
   const [query, setQuery] = useState("");
@@ -825,6 +834,11 @@ export function HubSpotCompanySettings({ clients, locale, localize }: { clients:
     });
     return () => { live = false; };
   }, [version]);
+  // Unsaved = the open form differs from how it started (an untouched Add form is not unsaved).
+  const formKey = (value: Form) => JSON.stringify([value.companyId.trim(), value.companyName.trim(), value.kind, value.clientId]);
+  const open = (value: Form) => setForm({ ...value, start: formKey(value) });
+  const dirty = Boolean(form && formKey(form) !== form.start);
+  useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);
   const customers = liveClients(clients).slice().sort((a, b) => s(a.name).localeCompare(s(b.name)));
   const customerName = (clientId: string | null) => s(clients.find(client => s(client.id) === s(clientId))?.name);
   const errorText = (failure: { status: number; message: string; code?: string }) => failure.status === 403 ? pick(locale, "需要客户资料管理权限（customers.manage）的项目经理才能查看和修改。", "Only project managers who manage customers can view and change this.")
@@ -858,73 +872,95 @@ export function HubSpotCompanySettings({ clients, locale, localize }: { clients:
   const sourceNote = (item: HubSpotCompanySetting) => item.source === "intake" ? pick(locale, "补齐资料时添加", "Added while completing a project")
     : item.source === "env_import" ? pick(locale, "从服务器配置导入", "Imported from server configuration")
     : item.source === "env" ? pick(locale, "服务器配置（启动时自动导入）", "Server configuration (imported at start)") : "";
-  const kindBadge = (item: HubSpotCompanySetting) => item.kind === "deseret" ? <span className="hs-pill muted">{pick(locale, "系统对接（锁定）", "System integration (locked)")}</span>
-    : item.kind === "shared" ? <span className="hs-pill shared">{pick(locale, "共用公司", "Shared company")}</span> : <span className="hs-pill">{pick(locale, "普通公司", "Regular company")}</span>;
-  const formView = form && <div className="hs-card" role="group" aria-label={form.mode === "add" ? pick(locale, "添加对应", "Add a company") : pick(locale, "修改对应", "Edit company")}>
-    <h4 className="hs-card-title">{form.mode === "add" ? pick(locale, "添加对应", "Add a company") : pick(locale, `修改 #${form.companyId}`, `Edit #${form.companyId}`)}</h4>
+  const kindBadge = (item: HubSpotCompanySetting) => item.kind === "deseret" ? <span className="hs-pill muted">{pick(locale, "系统对接", "System integration")}</span>
+    : item.kind === "shared" ? <span className="hs-pill shared">{pick(locale, "共用公司", "Shared company")}</span> : <span className="hs-pill neutral">{pick(locale, "普通公司", "Regular company")}</span>;
+  const errorView = error ? <Notice tone="bad" alert title={error} /> : null;
+  const formFields = (value: Form) => <>
     <div className="hs-form">
-      {form.mode === "add" && <label className="hs-field"><span>{pick(locale, "HubSpot 公司 ID *", "HubSpot company ID *")}</span>
-        <input inputMode="numeric" value={form.companyId} disabled={busy} onChange={event => setForm({ ...form, companyId: event.target.value.trim() })} /></label>}
-      {form.mode === "add" && <label className="hs-field"><span>{pick(locale, "公司名称（选填）", "Company name (optional)")}</span>
-        <input value={form.companyName} maxLength={255} disabled={busy} onChange={event => setForm({ ...form, companyName: event.target.value })} /></label>}
-      <fieldset className="hs-choices hs-wide"><legend>{pick(locale, "类型", "Type")}</legend>
-        <label className="hs-choice"><input type="radio" name={`${id}-kind`} checked={form.kind === "customer"} disabled={busy} onChange={() => setForm({ ...form, kind: "customer" })} />
+      {value.mode === "add" && <label className="hs-field"><span>{pick(locale, "HubSpot 公司 ID *", "HubSpot company ID *")}</span>
+        <input inputMode="numeric" value={value.companyId} disabled={busy} placeholder={pick(locale, "例如 341576835801", "e.g. 341576835801")} onChange={event => setForm({ ...value, companyId: event.target.value.trim() })} /></label>}
+      {value.mode === "add" && <label className="hs-field"><span>{pick(locale, "公司名称（选填）", "Company name (optional)")}</span>
+        <input value={value.companyName} maxLength={255} disabled={busy} onChange={event => setForm({ ...value, companyName: event.target.value })} /></label>}
+      <fieldset className="hs-choices hs-choices-row hs-wide"><legend>{pick(locale, "类型", "Type")}</legend>
+        <label className="hs-choice"><input type="radio" name={`${id}-kind`} checked={value.kind === "customer"} disabled={busy} onChange={() => setForm({ ...value, kind: "customer" })} />
           <span>{pick(locale, "普通公司", "Regular company")}<small>{pick(locale, "这家公司的项目都归到下面选的客户。", "All projects of this company go to the customer below.")}</small></span></label>
-        <label className="hs-choice"><input type="radio" name={`${id}-kind`} checked={form.kind === "shared"} disabled={busy} onChange={() => setForm({ ...form, kind: "shared", clientId: "" })} />
+        <label className="hs-choice"><input type="radio" name={`${id}-kind`} checked={value.kind === "shared"} disabled={busy} onChange={() => setForm({ ...value, kind: "shared", clientId: "" })} />
           <span>{pick(locale, "共用公司", "Shared company")}<small>{pick(locale, "多个互不相干的个人客户共用，每个项目在补齐资料时单独选客户。", "Several unrelated individual customers share it; each project chooses its customer when completed.")}</small></span></label>
       </fieldset>
-      {form.kind === "customer" && <label className="hs-field hs-wide"><span>{pick(locale, "属于 AIGC 客户 *", "AIGC customer *")}</span>
-        <select value={form.clientId} disabled={busy} onChange={event => setForm({ ...form, clientId: event.target.value })}><option value="">{pick(locale, "请选择客户", "Select customer")}</option>
+      {value.kind === "customer" && <label className="hs-field hs-wide"><span>{pick(locale, "属于 AIGC 客户 *", "AIGC customer *")}</span>
+        <select value={value.clientId} disabled={busy} onChange={event => setForm({ ...value, clientId: event.target.value })}><option value="">{pick(locale, "请选择客户", "Select customer")}</option>
           {customers.map(client => <option key={s(client.id)} value={s(client.id)}>{s(client.name)}</option>)}</select></label>}
     </div>
+    {errorView}
     <div className="hs-review-buttons"><button type="button" className="primary-button" aria-busy={busy || undefined} disabled={busy} onClick={() => void save()}>{busy ? pick(locale, "正在保存…", "Saving…") : pick(locale, "保存", "Save")}</button>
       <button type="button" className="secondary-button" disabled={busy} onClick={() => { setForm(null); setError(""); }}>{pick(locale, "取消", "Cancel")}</button></div>
-  </div>;
+  </>;
+  const counts = load.status === "ready" ? { all: load.companies.length, customer: load.companies.filter(item => item.kind === "customer").length, shared: load.companies.filter(item => item.kind === "shared").length } : null;
+  const editing = (item: HubSpotCompanySetting) => form?.mode === "edit" && form.companyId === item.companyId;
   return <section className="hs-company-settings" aria-label={pick(locale, "HubSpot 公司与客户", "HubSpot companies and customers")}>
-    <div className="hs-section-head">
+    <div className="hs-settings-bar">
       <label className="hs-field hs-settings-search"><span className="hs-sr">{pick(locale, "搜索公司或客户", "Search companies or customers")}</span>
-        <input type="search" value={query} placeholder={pick(locale, "搜索公司或客户…", "Search companies or customers…")} onChange={event => setQuery(event.target.value)} /></label>
-      {load.status === "ready" && !form && <button type="button" className="primary-button" disabled={busy} onClick={() => { setError(""); setStatus(""); setRemoving(""); setForm({ mode: "add", companyId: "", companyName: "", kind: "customer", clientId: "", revision: null }); }}>{pick(locale, "添加对应", "Add a company")}</button>}
+        <input type="search" value={query} placeholder={pick(locale, "搜索公司名称、ID 或客户…", "Search company name, ID or customer…")} onChange={event => setQuery(event.target.value)} /></label>
+      {counts && <span className="hs-settings-count">{pick(locale, `共 ${counts.all} 家 · 普通 ${counts.customer} · 共用 ${counts.shared}`, `${counts.all} companies · ${counts.customer} regular · ${counts.shared} shared`)}</span>}
+      {load.status === "ready" && <button type="button" className="primary-button" disabled={busy || Boolean(form)} onClick={() => { setError(""); setStatus(""); setRemoving(""); open({ mode: "add", companyId: "", companyName: "", kind: "customer", clientId: "", revision: null }); }}>{pick(locale, "添加对应", "Add a company")}</button>}
     </div>
-    {formView}
+    <details className="hs-help"><summary>{pick(locale, "这些设置如何生效？", "How these settings work")}</summary>
+      <ul className="hs-notes">
+        <li><strong>{pick(locale, "修改的影响：", "Effect of a change: ")}</strong>{pick(locale, "只影响以后进来的项目。已受理的项目以确认时的公司和客户为准；公司在 HubSpot 被改了会进入复核。", "Only projects arriving afterwards. Accepted projects keep the company and customer they were confirmed for; a company change in HubSpot goes to review.")}</li>
+        <li><strong>{pick(locale, "建单默认公司：", "Default company for tickets: ")}</strong>{pick(locale, "在 AIGC 直接建需求时，HubSpot 里没有对应的项目，系统要知道把工单挂到哪家公司。客户有多家公司时，标「默认」的那家就是它。", "When a request starts in AIGC there is no HubSpot project, so the system needs to know which company the ticket belongs to. With several companies, the one marked Default is used.")}</li>
+        <li><strong>{pick(locale, "共用公司：", "Shared company: ")}</strong>{pick(locale, "例如 Individual 下面挂着很多互不相干的个人客户。标成共用后，系统不会把它整个归给某个客户，每个项目在补齐资料时单独选客户。", "For example, Individual holds many unrelated individual customers. Marked shared, it never belongs to one customer; each project chooses its customer when completed.")}</li>
+      </ul></details>
+    {form?.mode === "add" && <div className="hs-card hs-settings-form" role="group" aria-label={pick(locale, "添加对应", "Add a company")}>
+      <h4 className="hs-card-title">{pick(locale, "添加对应", "Add a company")}</h4>{formFields(form)}</div>}
     {status && <p className="hs-status" role="status">{status}</p>}
-    {error && <Notice tone="bad" alert title={error} />}
+    {!form && errorView}
     {load.status === "loading" && <Loading label={pick(locale, "正在载入…", "Loading…")} />}
     {load.status === "error" && <Notice tone="bad" alert title={errorText(load.failure)}>
       <button type="button" className="secondary-button" onClick={() => setVersion(value => value + 1)}>{pick(locale, "重试", "Retry")}</button></Notice>}
-    {load.status === "ready" && (rows.length ? <div className="hs-table-wrap"><table className="hs-table">
+    {load.status === "ready" && (rows.length ? <div className="hs-table-wrap"><table className="hs-table hs-settings-table">
       <thead><tr><th scope="col">{pick(locale, "HubSpot 公司", "HubSpot company")}</th><th scope="col">{pick(locale, "属于 AIGC 客户", "AIGC customer")}</th><th scope="col">{pick(locale, "类型", "Type")}</th>
-        <th scope="col">{pick(locale, "AIGC 建单时用的公司", "Company for AIGC-created tickets")}</th><th scope="col">{pick(locale, "操作", "Actions")}</th></tr></thead>
-      <tbody>{rows.map(item => <tr key={item.companyId}>
-        <td data-label={pick(locale, "HubSpot 公司", "HubSpot company")}><strong>{item.companyName ? hubspotSanitizeText(item.companyName, locale) : pick(locale, "（未记录名称）", "(name not recorded)")}</strong>
-          <small className="hs-num">#{item.companyId}{sourceNote(item) ? ` · ${sourceNote(item)}` : ""}</small></td>
-        <td data-label={pick(locale, "属于 AIGC 客户", "AIGC customer")}>{item.kind === "shared" ? <small>{pick(locale, "不固定，每个项目单独选", "Not fixed; chosen per project")}</small>
-          : customerName(item.clientId) || (item.kind === "deseret" ? "Deseret Book" : pick(locale, "不在你的客户列表中", "Not in your customer list"))}</td>
-        <td data-label={pick(locale, "类型", "Type")}>{kindBadge(item)}</td>
-        <td data-label={pick(locale, "AIGC 建单时用的公司", "Company for AIGC-created tickets")}>{item.kind === "shared" ? "—"
-          : item.outboundPrimary ? <span className="hs-pill ok">{pick(locale, "默认", "Default")}</span>
-          : item.editable && item.revision ? <button type="button" className="row-action" disabled={busy || Boolean(form)} onClick={() => void change({ op: "default", companyId: item.companyId, revision: item.revision }, pick(locale, "已设为默认建单公司。", "Set as the default company."))}>{pick(locale, "设为默认", "Set as default")}</button> : "—"}</td>
-        <td data-label={pick(locale, "操作", "Actions")}>{!item.editable || !item.revision ? <small>{pick(locale, "不可修改", "Read only")}</small>
-          : removing === item.companyId ? <div className="hs-review-confirm" role="group" aria-label={pick(locale, "确认删除", "Confirm delete")}>
-            <small>{pick(locale, "删除后，这家公司以后进来的项目会进入「资料待补齐」；已受理的项目不受影响。", "Later projects of this company will wait for a customer again; accepted projects are not affected.")}</small>
-            <span className="hs-link-actions"><button type="button" className="row-action danger" disabled={busy} onClick={() => void change({ op: "delete", companyId: item.companyId, revision: item.revision }, pick(locale, "已删除对应。", "Deleted.")).then(ok => { if (ok) setRemoving(""); })}>{pick(locale, "确认删除", "Delete")}</button>
-              <button type="button" className="row-action" disabled={busy} onClick={() => setRemoving("")}>{pick(locale, "取消", "Cancel")}</button></span></div>
-          : <span className="hs-link-actions"><button type="button" className="row-action" disabled={busy || Boolean(form)} onClick={() => { setError(""); setStatus(""); setForm({ mode: "edit", companyId: item.companyId, companyName: s(item.companyName), kind: item.kind === "shared" ? "shared" : "customer", clientId: s(item.clientId), revision: item.revision }); }}>{pick(locale, "修改", "Edit")}</button>
-            <button type="button" className="row-action" disabled={busy || Boolean(form)} onClick={() => { setError(""); setStatus(""); setRemoving(item.companyId); }}>{pick(locale, "删除", "Delete")}</button></span>}</td>
-      </tr>)}</tbody></table></div>
+        <th scope="col">{pick(locale, "建单默认", "Default for tickets")}</th><th scope="col" className="hs-col-actions">{pick(locale, "操作", "Actions")}</th></tr></thead>
+      <tbody>{rows.map(item => <Fragment key={item.companyId}>
+        <tr className={item.kind === "deseret" ? "hs-row-locked" : editing(item) || removing === item.companyId ? "hs-row-active" : undefined}>
+          <td data-label={pick(locale, "HubSpot 公司", "HubSpot company")}>{item.companyName ? <strong>{hubspotSanitizeText(item.companyName, locale)}</strong> : <strong className="hs-num">#{item.companyId}</strong>}
+            <small>{item.companyName ? `#${item.companyId}` : pick(locale, "未记录名称", "Name not recorded")}{sourceNote(item) ? ` · ${sourceNote(item)}` : ""}</small></td>
+          <td data-label={pick(locale, "属于 AIGC 客户", "AIGC customer")}>{item.kind === "shared" ? <small className="hs-inline-muted">{pick(locale, "不固定，每个项目单独选", "Not fixed; chosen per project")}</small>
+            : customerName(item.clientId) || (item.kind === "deseret" ? "Deseret Book" : pick(locale, "不在你的客户列表中", "Not in your customer list"))}</td>
+          <td data-label={pick(locale, "类型", "Type")}>{kindBadge(item)}</td>
+          <td data-label={pick(locale, "建单默认", "Default for tickets")}>{item.kind === "shared" ? <span className="hs-inline-muted">—</span>
+            : item.outboundPrimary ? <span className="hs-pill ok">{pick(locale, "默认", "Default")}</span>
+            : item.editable && item.revision ? <button type="button" className="row-action" disabled={busy || Boolean(form)} onClick={() => void change({ op: "default", companyId: item.companyId, revision: item.revision }, pick(locale, "已设为默认建单公司。", "Set as the default company."))}>{pick(locale, "设为默认", "Set as default")}</button> : <span className="hs-inline-muted">—</span>}</td>
+          <td data-label={pick(locale, "操作", "Actions")} className="hs-col-actions">{!item.editable || !item.revision ? <span className="hs-inline-muted">{pick(locale, "不可修改", "Read only")}</span>
+            : <span className="hs-link-actions"><button type="button" className="row-action" disabled={busy || Boolean(form) || Boolean(removing)} onClick={() => { setError(""); setStatus(""); open({ mode: "edit", companyId: item.companyId, companyName: s(item.companyName), kind: item.kind === "shared" ? "shared" : "customer", clientId: s(item.clientId), revision: item.revision }); }}>{pick(locale, "修改", "Edit")}</button>
+              <button type="button" className="row-action danger" disabled={busy || Boolean(form) || Boolean(removing)} onClick={() => { setError(""); setStatus(""); setRemoving(item.companyId); }}>{pick(locale, "删除", "Delete")}</button></span>}</td>
+        </tr>
+        {editing(item) && form && <tr className="hs-inline-row"><td colSpan={5} className="hs-inline-cell">
+          <div className="hs-card hs-settings-form" role="group" aria-label={pick(locale, "修改对应", "Edit company")}>
+            <h4 className="hs-card-title">{pick(locale, `修改 ${item.companyName ? hubspotSanitizeText(item.companyName, locale) : ""} #${item.companyId}`, `Edit ${item.companyName ? hubspotSanitizeText(item.companyName, locale) : ""} #${item.companyId}`)}</h4>{formFields(form)}</div></td></tr>}
+        {removing === item.companyId && item.revision && <tr className="hs-inline-row"><td colSpan={5} className="hs-inline-cell">
+          <div className="hs-inline-confirm" role="group" aria-label={pick(locale, "确认删除", "Confirm delete")}>
+            <span>{pick(locale, `删除 #${item.companyId} 的对应后，这家公司以后进来的项目会进入「资料待补齐」；已受理的项目不受影响。`, `After deleting #${item.companyId}, its later projects wait for a customer again; accepted projects are not affected.`)}</span>
+            <span className="hs-link-actions"><button type="button" className="danger-button" disabled={busy} onClick={() => void change({ op: "delete", companyId: item.companyId, revision: item.revision }, pick(locale, "已删除对应。", "Deleted.")).then(ok => { if (ok) setRemoving(""); })}>{busy ? pick(locale, "正在删除…", "Deleting…") : pick(locale, "确认删除", "Delete")}</button>
+              <button type="button" className="secondary-button" disabled={busy} onClick={() => setRemoving("")}>{pick(locale, "取消", "Cancel")}</button></span></div></td></tr>}
+      </Fragment>)}</tbody></table></div>
       : <p className="hs-empty">{query ? pick(locale, "没有匹配的公司。", "No matching company.") : pick(locale, "还没有任何对应。", "No companies yet.")}</p>)}
-    <ul className="hs-notes">
-      <li><strong>{pick(locale, "修改的影响：", "Effect of a change: ")}</strong>{pick(locale, "只影响以后进来的项目。已受理的项目以确认时的公司和客户为准；公司在 HubSpot 被改了会进入复核。", "Only projects arriving afterwards. Accepted projects keep the company and customer they were confirmed for; a company change in HubSpot goes to review.")}</li>
-      <li><strong>{pick(locale, "AIGC 建单时用的公司：", "Company for AIGC-created tickets: ")}</strong>{pick(locale, "在 AIGC 直接建需求时，HubSpot 里没有对应的项目，系统要知道把工单挂到哪家公司。客户有多家公司时，标「默认」的那家就是它。", "When a request starts in AIGC there is no HubSpot project, so the system needs to know which company the ticket belongs to. With several companies, the one marked Default is used.")}</li>
-      <li><strong>{pick(locale, "共用公司：", "Shared company: ")}</strong>{pick(locale, "例如 Individual 下面挂着很多互不相干的个人客户。标成共用后，系统不会把它整个归给某个客户，每个项目在补齐资料时单独选客户。", "For example, Individual holds many unrelated individual customers. Marked shared, it never belongs to one customer; each project chooses its customer when completed.")}</li>
-    </ul>
   </section>;
 }
 export function HubSpotCompanySettingsDialog({ clients, locale, localize, onClose }: { clients: Row[]; locale: HubSpotLocale; localize?: Localize; onClose: () => void }) {
+  // 2026-12-09: a filled-in form closed with Done or × was silently lost; ask first.
+  const [dirty, setDirty] = useState(false);
+  const [leaving, setLeaving] = useState(false);
+  const requestClose = () => { if (dirty) setLeaving(true); else onClose(); };
+  const onDirtyChange = useCallback((value: boolean) => { setDirty(value); if (!value) setLeaving(false); }, []);
   return <Dialog locale={locale} size="wide" title={pick(locale, "HubSpot 公司与客户", "HubSpot companies and customers")}
     sub={pick(locale, "HubSpot 里的公司分别属于 AIGC 的哪个客户。只有客户管理员可以修改，每次修改都会记录。", "Which AIGC customer each HubSpot company belongs to. Only customer managers can change it, and every change is recorded.")}
-    onClose={onClose} footer={<button type="button" className="secondary-button" onClick={onClose}>{pick(locale, "完成", "Done")}</button>}>
-    <HubSpotCompanySettings clients={clients} locale={locale} localize={localize} />
+    onClose={requestClose} footer={leaving
+      ? <div className="hs-leave" role="alertdialog" aria-label={pick(locale, "有未保存的修改", "Unsaved changes")}>
+        <span>{pick(locale, "表单里还有没保存的内容，关闭后会丢失。", "The form has unsaved changes that will be lost.")}</span>
+        <button type="button" className="secondary-button" onClick={() => setLeaving(false)}>{pick(locale, "继续编辑", "Keep editing")}</button>
+        <button type="button" className="danger-button" onClick={onClose}>{pick(locale, "放弃并关闭", "Discard and close")}</button></div>
+      : <button type="button" className="secondary-button" onClick={requestClose}>{pick(locale, "完成", "Done")}</button>}>
+    <HubSpotCompanySettings clients={clients} locale={locale} localize={localize} onDirtyChange={onDirtyChange} />
   </Dialog>;
 }
 
@@ -1180,7 +1216,7 @@ export function hubspotAcceptance(summary: HubSpotPlatformSummary | null | undef
   if (projectLink) {
     // Plan v3 §2.3: while the company change is under review the HubSpot details are withheld, so the stage reads as
     // unknown. Point to the review instead of reporting a stage the PM cannot act on.
-    if (projectLink.companyReview && projectLink.syncState === "pending_review") blocked.push(pick(locale, "HubSpot 项目的公司有变动，已暂停同步。请先在下方完成核对。", "The HubSpot project's company changed and sync is paused. Resolve the review below first."));
+    if (projectLink.companyReview && projectLink.syncState === "pending_review") blocked.push(pick(locale, ...COMPANY_REVIEW_BLOCK));
     else if (!["synced", "outbox_pending"].includes(projectLink.syncState)) blocked.push(pick(locale, `HubSpot 项目当前为「${hubspotSyncLabel(projectLink.syncState, locale)}」，请先完成核对。`, `The HubSpot project is "${hubspotSyncLabel(projectLink.syncState, locale)}". Resolve it first.`));
     if (!projectLink.companyReview && projectLink.stage !== "Planning" && projectLink.stage !== "Execution") blocked.push(pick(locale, `HubSpot 项目阶段为「${hubspotProjectStageLabel(projectLink.stage, locale)}」，不能受理。`, `The HubSpot project stage is "${hubspotProjectStageLabel(projectLink.stage, locale)}" and cannot be accepted.`));
     if (!plannedLanguages.length) blocked.push(pick(locale, "请至少核定 1 片视频。", "Confirm at least one video."));
@@ -1238,6 +1274,14 @@ export function HubSpotAcceptanceScope({ state, value, onChange, locale, acknowl
 }) {
   if (!state) return null;
   const link = state.link, project = state.project;
+  // 2026-12-09 UI pass: under a company review HubSpot details are withheld; show the review only, not "unknown" facts.
+  if (project && hubspotCompanyReviewPending(project) && acknowledge) return <section className="full-field hs-accept" aria-label={pick(locale, "HubSpot 项目信息", "HubSpot project")}>
+    <div className="hs-section-head"><h3>{pick(locale, "HubSpot 项目", "HubSpot project")} <span className="hs-num hs-inline-muted">#{s(project.externalProjectId)}</span></h3>
+      <span className="hs-chips"><span className="hs-pill warn">{pick(locale, "公司待核对", "Company to review")}</span></span>
+      <small>{pick(locale, "核对完成后，会重新读取 HubSpot 的阶段、语种和交期，再继续受理。", "After the review, the HubSpot stage, languages and due date are read again before acceptance.")}</small></div>
+    {state.blocked.filter(text => text !== pick(locale, ...COMPANY_REVIEW_BLOCK)).map(text => <Notice key={text} tone="bad" alert title={text} />)}
+    <HubSpotAcknowledge link={project} context={{ clients: acknowledge.clients ?? [], salesOwners: acknowledge.salesOwners, canCreateCustomer: acknowledge.canCreateCustomer }} locale={locale} refresh={acknowledge.refresh} localize={acknowledge.localize} />
+  </section>;
   if (project) return <section className="full-field hs-accept" aria-label={pick(locale, "HubSpot 项目信息", "HubSpot project")}>
     <div className="hs-section-head"><h3>{pick(locale, "HubSpot 项目（只读）", "HubSpot project (read only)")}</h3><span className="hs-chips"><HubSpotProjectStageBadge stage={project.stage} locale={locale} /><HubSpotSyncBadge state={project.syncState} locale={locale} /></span></div>
     <dl className="hs-facts">

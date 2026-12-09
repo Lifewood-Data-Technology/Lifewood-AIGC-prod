@@ -127,6 +127,28 @@ const eventNames: Record<string, [string, string]> = {
   "hubspot.receipt_verified": ["HubSpot 结单回执已核对", "HubSpot completion receipt verified"],
   "hubspot.reconciled": ["HubSpot 在途写入已对账", "HubSpot write reconciled"],
   "hubspot.remote_missing": ["HubSpot 工单缺失已标记", "HubSpot remote ticket missing"],
+  // 2026-12-09: HubSpot company settings and Project intake (D-SYNC-1, plan v3) no longer read as "Other event".
+  "hubspot.company.add": ["添加 HubSpot 公司对应", "HubSpot company added"],
+  "hubspot.company.update": ["修改 HubSpot 公司对应", "HubSpot company updated"],
+  "hubspot.company.default": ["设置建单默认公司", "Default ticket company set"],
+  "hubspot.company.delete": ["删除 HubSpot 公司对应", "HubSpot company removed"],
+  "hubspot.company.import": ["导入 HubSpot 公司对应", "HubSpot companies imported"],
+  "hubspot.project.complete_intake": ["补齐 HubSpot 项目资料", "HubSpot project details completed"],
+  "hubspot.project.accept_company": ["确认 HubSpot 项目新公司", "HubSpot project company confirmed"],
+  "hubspot.project.restore_company": ["改回 HubSpot 项目公司", "HubSpot project company restored"],
+  "hubspot.project.reassign_request": ["HubSpot 项目改归客户", "HubSpot project moved to customer"],
+  "hubspot.project.acknowledge_review": ["HubSpot 项目复核已确认", "HubSpot project review acknowledged"],
+  "hubspot.project.clear_blocked_write": ["解除 HubSpot 项目写入阻塞", "HubSpot project write unblocked"],
+  "hubspot.project.release_tickets": ["释放 HubSpot 项目旧工单", "HubSpot project tickets released"],
+  "hubspot.project_request_submitted": ["HubSpot 项目同步立项", "HubSpot project intake request"],
+  "hubspot.project_request_revised": ["HubSpot 项目更新立项内容", "HubSpot project intake updated"],
+  "hubspot.project_accepted": ["HubSpot 项目已受理", "HubSpot project accepted"],
+  "hubspot.project_create_queued": ["排队创建 HubSpot 项目", "HubSpot project creation queued"],
+  "hubspot.project_complete_queued": ["排队回写 HubSpot 项目完成", "HubSpot project completion queued"],
+  "hubspot.project_written": ["HubSpot 项目已写入", "HubSpot project written"],
+  "hubspot.project_reconciled": ["HubSpot 项目写入已对账", "HubSpot project write reconciled"],
+  "hubspot.project_write_rejected": ["HubSpot 项目写入被拒绝", "HubSpot project write rejected"],
+  "hubspot.project_missing": ["HubSpot 项目缺失已标记", "HubSpot project missing"],
 };
 export function eventLabel(value: unknown, locale: BusinessLocale) {
   const key = str(value);
