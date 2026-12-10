@@ -103,7 +103,7 @@ for (const locale of ["zh","en"] as const) {
             assert.equal(area.querySelector("[role=combobox]")?.getAttribute("aria-describedby"), note?.id);
             assert.equal(area.querySelector(".video-aspect-value"), null);
           }
-          if (video.id==="B") assert.deepEqual([...select!.options].map(o=>o.value),["16:9","9:16","1:1"]);
+          if (video.id==="B") assert.deepEqual([...select!.options].map(o=>o.value),["16:9","9:16","1:1","4:3","4:5","21:9"]);
         }
         const duration = dialog.querySelector<HTMLInputElement>("input[type=number]")!;
         assert.equal(duration.required,video.duration_seconds!==null);
@@ -119,8 +119,13 @@ for (const locale of ["zh","en"] as const) {
       }
       await click(buttonIn(host,zh?"添加视频":"Add video"));
       const create = host.querySelector("dialog")!;
-      assert.equal(create.querySelector<HTMLSelectElement>("[data-video-aspect] select")?.value,"16:9");
-      assert.equal(create.querySelector<HTMLInputElement>("input[type=number]")?.required,true);
+      // Iteration A (2026-12-10): a new video starts with one spec row (aspect ratio + duration → languages).
+      assert.equal(create.querySelectorAll(".video-spec-row").length,1);
+      assert.equal(create.querySelector<HTMLSelectElement>(".video-spec-row select")?.value,"16:9");
+      assert.deepEqual([...create.querySelectorAll<HTMLOptionElement>(".video-spec-row select option")].map(o=>o.value),["16:9","9:16","1:1","4:3","4:5","21:9"]);
+      assert.equal(create.querySelector<HTMLInputElement>(".video-spec-row input[type=number]")?.value,"60");
+      await click(buttonIn(create,zh?"＋ 添加规格":"＋ Add spec"));
+      assert.deepEqual([...create.querySelectorAll<HTMLSelectElement>(".video-spec-row select")].map(select=>select.value),["16:9","9:16"]);
     } finally { await close(); }
   });
 

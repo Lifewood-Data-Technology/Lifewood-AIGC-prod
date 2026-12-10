@@ -4,7 +4,7 @@ import { uploadWithFeedback } from "../lib/upload-activity";
 import ProjectFormDialog from "./ProjectFormDialog";
 import RequestDocumentPicker from "./RequestDocumentPicker";
 import SelectControl from "./SelectControl";
-import { VideoPlanEditor, newVideoPlan, serializeVideoPlans } from "./VideoPlanEditor";
+import { VideoPlanEditor, flattenVideoPlans, newVideoPlan, serializeVideoPlans, videoPlanIssue, videoPlanIssueText } from "./VideoPlanEditor";
 
 type Row = Record<string, unknown>;
 type Props = {
@@ -32,8 +32,9 @@ export default function UnifiedProjectCreateDialog({ locale, clients, ownerName,
     if (lock.current) return;
     const form = new FormData(event.currentTarget);
     const planned = deferred ? [] : videos;
-    if (!receipt && !deferred && (!planned.length || planned.some(video => !video.name.trim() || !video.languages.length))) {
-      setError(t("请填写每个视频名称，并为每个视频选择至少一种语言。", "Name every video and select at least one language for each."));
+    const issue = receipt || deferred ? "" : planned.length ? videoPlanIssue(planned) : "incomplete";
+    if (issue) {
+      setError(videoPlanIssueText(issue, locale));
       return;
     }
     lock.current = true;
@@ -46,7 +47,7 @@ export default function UnifiedProjectCreateDialog({ locale, clients, ownerName,
           clientId, name: String(form.get("name")).trim(), dueDate: String(form.get("dueDate")),
           requirements: String(form.get("requirements")).trim(), priority: String(form.get("priority")),
           planningOnly: String(deferred), videos: JSON.stringify(serializeVideoPlans(planned)),
-          languages: JSON.stringify([...new Set(planned.flatMap(video => video.languages))]),
+          languages: JSON.stringify([...new Set(flattenVideoPlans(planned).flatMap(video => video.languages))]),
         });
         if (!active.current) return;
         if (!result) { setError(t("请核对项目列表和提交提示后再重试。", "Check the project list and submission message before retrying.")); return; }

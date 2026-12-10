@@ -1,4 +1,5 @@
 import { PublicError } from "../lib/security-controls";
+import { isVideoAspectRatio } from "../lib/video-specs";
 
 export type AspectSource = "deseret" | "deseret_pending" | "manual" | "pending";
 export type AspectLink = { imported_video_ids: string | null; pending_aspect_video_ids: string | null };
@@ -36,6 +37,6 @@ export function editedVideoAspect(payload: Record<string, string>, stored: strin
     return stored;
   }
   if (source === "pending" && !changed) return stored;
-  if (!["16:9", "9:16", "1:1"].includes(payload.aspectRatio)) throw new PublicError("Choose a valid duration and aspect ratio.");
+  if (!isVideoAspectRatio(payload.aspectRatio)) throw new PublicError("Choose a valid duration and aspect ratio.");
   return payload.aspectRatio;
 }

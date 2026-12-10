@@ -566,6 +566,33 @@ test("S3 waits for production: unassigned tasks get no Ticket, and a started one
   assert.deepEqual(await props({status:"待分配"}),{blocked:"CREATE_TASK_UNAVAILABLE"});
 });
 
+// Iteration A (2026-12-10): a Project accepted before its videos are split has no task: nothing to create, nothing to complete.
+test("an empty accepted project gets no Ticket and is never completed; tasks added later follow the usual rule",async()=>{
+  const released=acceptedLink({released_ticket_ids:JSON.stringify(["9001","902","903"]),raw_snapshot_json:memberSnapshot});
+  const empty=fakeDb({projectLinks:[acceptedLink()],tasks:[]});
+  const work=await enqueueHubSpotProjectWork({db:empty.db,config,transport:transport()},"lease");
+  assert.deepEqual([work.tickets,work.completions],[0,0]);
+  assert.deepEqual(await projectCompletion(empty.c,released as never,"Asia/Shanghai"),{ready:false,reason:"no_tasks"});
+  // Videos added inside the project: still nothing while unassigned, one Ticket per task once production starts.
+  const ticket={...closedTicket("3"),external_object_id:"9001"};
+  const planned=fakeDb({projectLinks:[acceptedLink()],tasks:[{id:"t-1",project_id:"p1",status:"待分配"},{id:"t-2",project_id:"p1",status:"待分配"}],ticketLinks:[ticket]});
+  assert.equal((await enqueueHubSpotProjectWork({db:planned.db,config,transport:transport()},"lease")).tickets,0);
+  const started=fakeDb({projectLinks:[acceptedLink()],tasks:[{id:"t-1",project_id:"p1",status:"制作中"},{id:"t-2",project_id:"p1",status:"制作中"}],ticketLinks:[ticket]});
+  assert.equal((await enqueueHubSpotProjectWork({db:started.db,config,transport:transport()},"lease")).tickets,2);
+  assert.deepEqual(started.state.enqueued.map(args=>args[1]),["create:task:t-1","create:task:t-2"]);
+  // Two specs of one video: two Tickets under the same HubSpot Project, each with its own subject and no repeated ratio.
+  const link={id:"tl",project_id:"p1",language_project_id:"t-1",client_id:"client"};
+  const base={project_id:"p1",status:"制作中",language:"English (US)",language_code:"en-US",due_date:"2026-12-20",duration_seconds:60,production_start_date:"2026-12-10"};
+  const specs=fakeDb({projectLinks:[acceptedLink({released_ticket_ids:JSON.stringify(["9001"])})],
+    tasks:[{...base,id:"t-1",video_name:"主片 16:9",aspect_ratio:"16:9"},{...base,id:"t-2",video_name:"主片 4:3",aspect_ratio:"4:3"}]});
+  const created=[] as {properties:Row;externalProjectId:string}[];
+  for(const id of ["t-1","t-2"]) created.push(await taskTicket(specs.c,config,{...link,language_project_id:id} as never) as never);
+  assert.deepEqual(created.map(item=>item.properties.subject),["Dental · 主片 16:9 · 60s · English (US)","Dental · 主片 4:3 · 60s · English (US)"]);
+  assert.deepEqual(created.map(item=>item.properties.aigc_start_date),["2026-12-10T00:00:00.000Z","2026-12-10T00:00:00.000Z"]);
+  assert.deepEqual(created.map(item=>item.externalProjectId),["5001","5001"],"both Tickets belong to the same HubSpot Project");
+  assert.deepEqual(created.map(item=>item.properties.aigc_origin_key),["task:t-1","task:t-2"]);
+});
+
 test("S4 never completes a Project while a task is still waiting for assignment",async()=>{
   const released=acceptedLink({released_ticket_ids:JSON.stringify(["9001","902","903"]),raw_snapshot_json:memberSnapshot});
   const f=fakeDb({tasks:[{id:"t-1",project_id:"p1",status:"已交付"},{id:"t-2",project_id:"p1",status:"待分配"}],ticketLinks:[closedTicket("1","2026-12-05")]});

@@ -11,6 +11,7 @@ import { qualityReviewTransition } from "./deseret-quality-review";
 import { deseretSceneSubmission } from "./deseret-scene-submission";
 import { batchHandoverCheckpoint, deseretHandoverStatements, plannedHandoverArchive } from "./deseret-production-archive";
 import { nextVideoCode } from "../lib/video-code";
+import { isVideoAspectRatio } from "../lib/video-specs";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { prepareProjectDateSync } from "./project-date-sync";
@@ -2188,7 +2189,7 @@ function parseProjectVideoInputs(
         : null;
     const rawRatio = typeof video.aspectRatio === "string" ? video.aspectRatio : "";
     const aspectRatio = fromDeseretHandoff ? rawRatio.trim()
-      : ["16:9", "9:16", "1:1", "4:5", "21:9"].includes(rawRatio) ? rawRatio : "16:9";
+      : isVideoAspectRatio(rawRatio) ? rawRatio : "16:9";
     const requestedPriority = String(video.priority || fallback.priority || "standard");
     const priority = (["standard", "high", "urgent"].includes(
       requestedPriority,
@@ -8597,7 +8598,13 @@ export async function runWorkflowAction(
       JSON.parse(String(request.language_codes || "[]")) as string[]
     ).filter((code) => supportedLanguages.some((item) => item.code === code));
     const acceptedDueDate = payload.projectDueDate?.trim() || String(request.due_date);
-    if (request.creation_mode === "hubspot_intake") {
+    // Iteration A (2026-12-10): "plan videos later" accepts the request as an empty project (like project.create's
+    // planningOnly); videos are added inside the project. Not for a request bound to one HubSpot Ticket, which must be
+    // matched to a language task at acceptance, nor for a request that updates an existing project.
+    const planningOnly = payload.planningOnly === "true";
+    if (planningOnly && (request.project_id || await db.prepare("SELECT 1 FROM hubspot_object_links WHERE request_id = ? LIMIT 1").bind(request.id).first()))
+      throw new PublicError("Plan at least one video for this request before accepting.", 409, "PLANNING_REQUIRED");
+    if (!planningOnly && request.creation_mode === "hubspot_intake") {
       let confirmed:unknown;
       try { confirmed=JSON.parse(payload.videos || "[]"); } catch { confirmed=null; }
       if (!Array.isArray(confirmed) || !confirmed.length || !confirmed.every(v=>v && Array.isArray(v.languages) && v.languages.length>0 &&
@@ -8606,7 +8613,7 @@ export async function runWorkflowAction(
       // D-SYNC-1 §9.3 item 3: a HubSpot Project may arrive without a language; the PM confirms languages per video.
       if (!codes.length) codes = [...new Set((confirmed as {languages:string[]}[]).flatMap(video => video.languages))];
     }
-    if (!codes.length)
+    if (!planningOnly && !codes.length)
       throw new PublicError("The request has no supported language.");
     if (!validCalendarDate(acceptedDueDate)) throw new PublicError("Choose a valid calendar date for the project.");
     if (acceptedDueDate < now.slice(0, 10))
@@ -8614,7 +8621,7 @@ export async function runWorkflowAction(
     const priority = ["standard", "high", "urgent"].includes(payload.priority)
       ? payload.priority
       : "standard";
-    const acceptedVideos = parseProjectVideoInputs(
+    const acceptedVideos = planningOnly ? [] : parseProjectVideoInputs(
       payload.videos || request.videos_json,
       {
         projectName: String(request.title),
@@ -8624,8 +8631,9 @@ export async function runWorkflowAction(
         languages: codes,
       },
     );
-    const acceptedVideoSnapshot = JSON.stringify(acceptedVideos);
-    const acceptedLanguageCodes = JSON.stringify([...new Set(acceptedVideos.flatMap(video => video.languages))]);
+    // With no videos planned yet, the request keeps what was asked for.
+    const acceptedVideoSnapshot = planningOnly ? String(request.videos_json || "[]") : JSON.stringify(acceptedVideos);
+    const acceptedLanguageCodes = planningOnly ? String(request.language_codes || "[]") : JSON.stringify([...new Set(acceptedVideos.flatMap(video => video.languages))]);
     if (request.project_id) {
       const existingProject = await db
         .prepare(
@@ -9351,80 +9359,52 @@ export async function runWorkflowAction(
       priority: payload.priority || String(project.priority),
       languages: JSON.parse(payload.languages || "[]") as string[],
     });
-    if (videos.length !== 1) throw new PublicError("Add one video at a time.");
-    if (Number(project.video_count) >= 30) throw new PublicError("A project can contain up to 30 videos.", 400, "PROJECT_CREATE_TOO_LARGE");
-    const video = videos[0];
-    const duplicate = await db
-      .prepare(
-        `SELECT id FROM project_videos WHERE project_id = ? AND (lower(name) = lower(?) OR lower(COALESCE(name_zh, name)) = lower(?) OR lower(COALESCE(name_en, name)) = lower(?)) LIMIT 1`,
-      )
-      .bind(project.id, video.name, video.nameZh, video.nameEn)
-      .first();
-    if (duplicate)
-      throw new PublicError("A video with this name already exists in the project.");
-    const videoId = crypto.randomUUID();
-    const sequence = Number(project.video_count || 0) + 1; // Display order only; not unique.
-    // Never reuse a code after a video was deleted (unique per project); continues past VID-999.
-    const videoCode = nextVideoCode((await db.prepare("SELECT video_code FROM project_videos WHERE project_id=?").bind(project.id).all<{ video_code: string }>()).results.map(row => String(row.video_code)));
-    const videoHierarchy = videoHierarchyStatements(db, {
-      clientId: String(project.client_id),
-      projectId: String(project.id),
-      videosRootId: String(project.videos_root_id),
-      videosPath: String(project.videos_path),
-      videoId,
-      videoCode,
-      videoName: video.name,
-      videoNameZh: video.nameZh,
-      videoNameEn: video.nameEn,
-      actorEmail: actor.email,
-      now,
-      sortOrder: sequence * 10,
-    });
-    const statements: DatabaseStatement[] = [
-      db
+    // Iteration A (2026-12-10): several specs of one video (aspect ratio / duration) arrive as one video each. They are
+    // created in one guarded batch: all of them, or none.
+    if (Number(project.video_count) + videos.length > 30) throw new PublicError("A project can contain up to 30 videos.", 400, "PROJECT_CREATE_TOO_LARGE");
+    for (const video of videos) {
+      const duplicate = await db
         .prepare(
-          `INSERT INTO project_videos (id, project_id, video_code, root_folder_id, name, name_zh, name_en, brief, duration_seconds, aspect_ratio, priority, due_date, sort_order, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `SELECT id FROM project_videos WHERE project_id = ? AND (lower(name) = lower(?) OR lower(COALESCE(name_zh, name)) = lower(?) OR lower(COALESCE(name_en, name)) = lower(?)) LIMIT 1`,
         )
-        .bind(
-          videoId,
-          project.id,
-          videoCode,
-          videoHierarchy.videoRootId,
-          video.name,
-          video.nameZh,
-          video.nameEn,
-          video.brief,
-          video.durationSeconds,
-          video.aspectRatio,
-          video.priority,
-          video.dueDate,
-          sequence * 10,
-          now,
-        ),
-      ...videoHierarchy.statements,
-    ];
-    const languageIds: string[] = [];
-    for (const code of video.languages) {
-      const language = supportedLanguages.find((item) => item.code === code)!;
-      const languageId = crypto.randomUUID();
-      languageIds.push(languageId);
-      statements.push(
-        db
-          .prepare(
-            `INSERT INTO language_projects (id, project_id, video_id, project_type_id, language, language_code, status, requirements, material_standard_version, due_date, updated_at) VALUES (?, ?, ?, '', ?, ?, ?, ?, 1, ?, ?)`,
-          )
-          .bind(
-            languageId,
-            project.id,
-            videoId,
-            language.name,
-            language.code,
-            "待分配",
-            video.brief || project.specification,
-            video.dueDate,
-            now,
-          ),
-        ...languageHierarchyStatements(db, {
+        .bind(project.id, video.name, video.nameZh, video.nameEn)
+        .first();
+      if (duplicate)
+        throw new PublicError("A video with this name already exists in the project.");
+    }
+    // Never reuse a code after a video was deleted (unique per project); continues past VID-999.
+    const videoCodes = (await db.prepare("SELECT video_code FROM project_videos WHERE project_id=?").bind(project.id).all<{ video_code: string }>()).results.map(row => String(row.video_code));
+    const videoIds: string[] = [], languageIds: string[] = [];
+    const videoRows: InsertRow[] = [], taskRows: InsertRow[] = [], folderRows: InsertRow[] = [];
+    const statements: DatabaseStatement[] = [];
+    for (const [index, video] of videos.entries()) {
+      const videoId = crypto.randomUUID();
+      videoIds.push(videoId);
+      const sortOrder = (Number(project.video_count || 0) + index + 1) * 10; // Display order only; not unique.
+      const videoCode = nextVideoCode(videoCodes);
+      videoCodes.push(videoCode);
+      const videoHierarchy = videoHierarchyStatements(db, {
+        clientId: String(project.client_id),
+        projectId: String(project.id),
+        videosRootId: String(project.videos_root_id),
+        videosPath: String(project.videos_path),
+        videoId,
+        videoCode,
+        videoName: video.name,
+        videoNameZh: video.nameZh,
+        videoNameEn: video.nameEn,
+        actorEmail: actor.email,
+        now,
+        sortOrder,
+      });
+      videoRows.push([videoId, String(project.id), videoCode, videoHierarchy.videoRootId, video.name, video.nameZh, video.nameEn, video.brief, video.durationSeconds, video.aspectRatio, video.priority, video.dueDate, sortOrder, now]);
+      folderRows.push(...videoHierarchy.rows);
+      for (const code of video.languages) {
+        const language = supportedLanguages.find((item) => item.code === code)!;
+        const languageId = crypto.randomUUID();
+        languageIds.push(languageId);
+        taskRows.push([languageId, String(project.id), videoId, "", language.name, language.code, "待分配", video.brief || String(project.specification || ""), 1, video.dueDate, now]);
+        folderRows.push(...languageHierarchyStatements(db, {
           clientId: String(project.client_id),
           projectId: String(project.id),
           videoId,
@@ -9435,13 +9415,14 @@ export async function runWorkflowAction(
           languageCode: language.code,
           actorEmail: actor.email,
           now,
-        }).statements,
+        }).rows);
+      }
+      statements.push(
+        prepareAuditStatement(db, `INSERT INTO audit_logs (action, actor_email, subject, details, created_at) VALUES ('project.video_added', ?, ?, ?, ?)`)
+          .bind(actor.email, videoId, `${project.name} · ${video.name}`, now),
       );
     }
-    statements.push(
-      prepareAuditStatement(db, `INSERT INTO audit_logs (action, actor_email, subject, details, created_at) VALUES ('project.video_added', ?, ?, ?, ?)`)
-        .bind(actor.email, videoId, `${project.name} · ${video.name}`, now),
-    );
+    statements.unshift(...hierarchyInsertStatements(db, "videos", videoRows), ...hierarchyInsertStatements(db, "tasks", taskRows), ...hierarchyInsertStatements(db, "folders", folderRows));
     statements.push(projectSummaryUpdateStatement(db, String(project.id)));
     if (statements.length > 78)
       throw new PublicError(
@@ -9449,27 +9430,26 @@ export async function runWorkflowAction(
         400,
         "VIDEO_CREATE_TOO_LARGE",
       );
+    const nameFree = "NOT EXISTS (SELECT 1 FROM project_videos WHERE project_id = ? AND (lower(name) = lower(?) OR lower(COALESCE(name_zh, name)) = lower(?) OR lower(COALESCE(name_en, name)) = lower(?)))";
     const videoAuthority = await authorityGuard("projects.manage");
     await guardedMutation(
       db,
-      `${videoAuthority.sql} AND EXISTS (SELECT 1 FROM projects current_project JOIN clients current_client ON current_client.id = current_project.client_id JOIN accounts sales_owner ON sales_owner.email = current_project.sales_email WHERE current_project.id = ? AND current_project.revision = ? AND current_project.client_id = ? AND (SELECT COUNT(*) FROM project_videos WHERE project_id = current_project.id) < 30 AND current_project.status NOT IN ('已交付', '已归档', '已终止') AND current_client.owner_email = current_project.sales_email AND sales_owner.access_group = 'client' AND sales_owner.status = 'active') AND EXISTS (SELECT 1 FROM clients WHERE id = ? AND revision = ? AND deleted_at IS NULL AND status <> 'Disabled') AND EXISTS (SELECT 1 FROM aigc_folders WHERE id = ? AND project_id = ? AND node_type = 'videos' AND deleted_at IS NULL) AND NOT EXISTS (SELECT 1 FROM project_videos WHERE project_id = ? AND (lower(name) = lower(?) OR lower(COALESCE(name_zh, name)) = lower(?) OR lower(COALESCE(name_en, name)) = lower(?)))`,
+      `${videoAuthority.sql} AND EXISTS (SELECT 1 FROM projects current_project JOIN clients current_client ON current_client.id = current_project.client_id JOIN accounts sales_owner ON sales_owner.email = current_project.sales_email WHERE current_project.id = ? AND current_project.revision = ? AND current_project.client_id = ? AND (SELECT COUNT(*) FROM project_videos WHERE project_id = current_project.id) + ? <= 30 AND current_project.status NOT IN ('已交付', '已归档', '已终止') AND current_client.owner_email = current_project.sales_email AND sales_owner.access_group = 'client' AND sales_owner.status = 'active') AND EXISTS (SELECT 1 FROM clients WHERE id = ? AND revision = ? AND deleted_at IS NULL AND status <> 'Disabled') AND EXISTS (SELECT 1 FROM aigc_folders WHERE id = ? AND project_id = ? AND node_type = 'videos' AND deleted_at IS NULL) AND ${videos.map(() => nameFree).join(" AND ")}`,
       [
         ...videoAuthority.values,
         String(project.id),
         Number(project.revision),
         String(project.client_id),
+        videos.length,
         String(project.client_id),
         Number(project.client_revision),
         String(project.videos_root_id),
         String(project.id),
-        String(project.id),
-        video.name,
-        video.nameZh,
-        video.nameEn,
+        ...videos.flatMap(video => [String(project.id), video.name, video.nameZh, video.nameEn]),
       ],
       statements,
     );
-    return { ok: true, videoId, languageIds };
+    return { ok: true, videoId: videoIds[0], videoIds, languageIds };
   }
   if (action === "project.language.add") {
     if (actor.access !== "project")

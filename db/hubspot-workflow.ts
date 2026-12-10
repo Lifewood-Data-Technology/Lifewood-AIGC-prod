@@ -65,6 +65,8 @@ export async function acceptedHubSpotScope(c:PoolConnection,requestId:string,pro
   // Iteration A (2026-12-10): no Ticket is created at acceptance any more (tasks wait for assignment), so nothing to wake here.
   if(!ref && mode==="hubspot_intake" && await acceptHubSpotProject(c,requestId,projectId))return;
   if(!ref && mode!=="hubspot_intake")return;
+  // Iteration A (2026-12-10): "plan videos later" (no video confirmed) is not available to a Ticket-bound request.
+  if(ref && confirmedQuantity===0)throw new PublicError("Plan at least one video for this request before accepting.",409,"PLANNING_REQUIRED");
   const [link]=ref?await hsRows(c,sql.L02,ref.id):[];
   if(!link || !["synced","outbox_pending"].includes(link.sync_state))throw new PublicError("Resolve Ticket intake before accepting.",409);
   const props=JSON.parse(link.raw_snapshot_json).properties;

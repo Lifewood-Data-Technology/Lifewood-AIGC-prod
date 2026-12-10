@@ -326,6 +326,20 @@ test("accepting a Project-sourced request binds the HubSpot Project to the new A
   await acceptedHubSpotScope(none,"req","project-1","legacy",undefined,undefined,2);
 });
 
+// Iteration A (2026-12-10): "plan videos later" accepts a request with no video yet.
+test("an empty-project acceptance binds a HubSpot Project but is refused for a Ticket-bound request",async()=>{
+  const link=acceptedLink(),{c}=acceptanceDb(link);
+  await acceptedHubSpotScope(c,"req","project-1","hubspot_intake",undefined,undefined,0);
+  assert.deepEqual([link.project_id,link.revision],["project-1",4]);
+  const ticket={async execute(statement:string) {
+    if(statement===sql.L07) return [[{id:"ticket-link"}]];
+    throw Error("Unexpected SQL "+statement);
+  }} as unknown as PoolConnection;
+  await assert.rejects(acceptedHubSpotScope(ticket,"req","project-1","hubspot_intake",undefined,undefined,0),/Plan at least one video/);
+  // A request with no HubSpot source needs nothing.
+  await acceptedHubSpotScope(acceptanceDb(null).c,"req","project-1","pm_direct",undefined,undefined,0);
+});
+
 test("round 3: a later unrelated change never overwrites what the PM kept",async()=>{
   const f=fakeDb();
   await ingestHubSpotProject(f.db,config,"lease",project());

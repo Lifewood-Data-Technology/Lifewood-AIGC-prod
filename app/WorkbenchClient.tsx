@@ -67,7 +67,7 @@ import { editorStageLabel, editorUploadLabel, isDeseretSubmissionOpen, type Edit
 import ProductionWorkspace, { openProductionWorkspace } from "./ProductionWorkspace";
 import OperationDialog from "./OperationDialog";
 import RequestDocumentPicker from "./RequestDocumentPicker";
-import { VideoPlanEditor, newVideoPlan, serializeVideoPlans, projectLanguageOptions, type VideoPlanDraft } from "./VideoPlanEditor";
+import { VideoPlanEditor, flattenVideoPlans, newVideoPlan, readVideoSpecDrafts, serializeVideoPlanDrafts, serializeVideoPlans, videoPlanIssue, videoPlanIssueText, projectLanguageOptions, type VideoPlanDraft } from "./VideoPlanEditor";
 import ProjectFormDialog from "./ProjectFormDialog";
 import type { HubSpotPlatformSummary } from "../lib/hubspot-contract";
 import { isDeseretIntakeRow, pmIntakeQueue, type DeseretIntakeRow } from "../lib/intake-queue";
@@ -4569,6 +4569,8 @@ type PlanningDraft = {
   videos: VideoPlanDraft[]; projectDueDate: string; priority: string; notes: string;
   decisions: Record<string, ReviewDecision>; analysisToken: string; version: number; dirty: boolean;
   savedAt?: number;
+  /** Iteration A (2026-12-10): accept now and split the videos later, inside the project. */
+  planningOnly?: boolean;
 };
 
 function readPlanningDrafts(key: string): Record<string, PlanningDraft> {
@@ -4604,6 +4606,8 @@ function requestVideoPlans(value: unknown): VideoPlanDraft[] {
     languages: Array.isArray(item.languages)
       ? item.languages.map(String)
       : ["en-US"],
+    // Spec rows kept by a planning draft; a submitted request stores one video per spec and has none.
+    extraSpecs: readVideoSpecDrafts(item.extraSpecs),
   }));
 }
 
@@ -5171,7 +5175,13 @@ export function ProjectRequestsPage({
     decisions: validStoredPlanning && storedPlanning.analysisToken === analysisToken ? (storedPlanning.decisions || {}) as Record<string, ReviewDecision> : {},
     analysisToken,
     version: n(selected?.plan_version), dirty: false,
+    planningOnly: validStoredPlanning && storedPlanning.planningOnly === true,
   };
+  // Iteration A (2026-12-10): "plan videos later" is for HubSpot Project requests and ordinary requests that create a
+  // project. A request bound to one HubSpot Ticket still needs its language task, and a linked project keeps its videos.
+  const planningOnlyAllowed = Boolean(selected) && !selected?.project_id && !selectedLink;
+  const planningOnly = planningOnlyAllowed && currentPlanning.planningOnly === true;
+  const planningIssue = planningOnly ? "" : videoPlanIssue(currentPlanning.videos);
   const currentDecisions = currentPlanning.analysisToken === analysisToken ? currentPlanning.decisions : {};
   const pendingPlan = pendingPlanningDrafts[planningKey];
   const dropPendingPlan = () => setPendingPlanningDrafts(current => { const next = { ...current }; delete next[planningKey]; return next; });
@@ -5180,7 +5190,7 @@ export function ProjectRequestsPage({
     setPlanningDrafts(current => ({ ...current, [planningKey]: { ...currentPlanning, decisions: currentDecisions, analysisToken, ...patch, dirty: true, savedAt: Date.now() } }));
   };
   const blockers = intakeReviewBlockers(selectedAnalysisData, currentDecisions, currentPlanning.analysisToken);
-  const planningValid = currentPlanning.videos.length > 0 && currentPlanning.videos.every(video => video.name.trim() && video.languages.length > 0) && Boolean(currentPlanning.projectDueDate);
+  const planningValid = (planningOnly || (currentPlanning.videos.length > 0 && !planningIssue)) && Boolean(currentPlanning.projectDueDate);
   const analysisUnconfirmed = Boolean(selectedAnalysis && ["ready", "processing"].includes(s(selectedAnalysis.status)));
   const savePlanning = async (notify = true) => {
     if (!selected || saving || pendingPlan) return null;
@@ -5188,7 +5198,7 @@ export function ProjectRequestsPage({
     try {
     const result = await actResult("project.request.plan.save", {
       requestId: s(selected.id), expectedRevision: s(selected.revision), expectedPlanVersion: String(currentPlanning.version),
-      planning: JSON.stringify({ ...currentPlanning, videos: serializeVideoPlans(currentPlanning.videos), decisions: currentDecisions, analysisToken }),
+      planning: JSON.stringify({ ...currentPlanning, videos: serializeVideoPlanDrafts(currentPlanning.videos), decisions: currentDecisions, analysisToken }),
     });
     if (!result) return null;
     const version = n(result.planVersion);
@@ -5214,17 +5224,11 @@ export function ProjectRequestsPage({
     if (saving || !selected) return;
     const form = new FormData(event.currentTarget);
     const languages = [
-      ...new Set(requestVideos.flatMap((video) => video.languages)),
+      ...new Set(flattenVideoPlans(requestVideos).flatMap((video) => video.languages)),
     ];
-    if (
-      !requestVideos.length ||
-      requestVideos.some((video) => !video.name.trim() || !video.languages.length)
-    ) {
-      setLanguageError(
-        locale === "zh"
-          ? "请填写每个视频名称，并为每个视频选择至少一种语言。"
-          : "Name every video and select at least one language for each.",
-      );
+    const requestIssue = requestVideos.length ? videoPlanIssue(requestVideos) : "incomplete";
+    if (requestIssue) {
+      setLanguageError(videoPlanIssueText(requestIssue, locale));
       return;
     }
     setLanguageError("");
@@ -5400,7 +5404,7 @@ export function ProjectRequestsPage({
     refresh();
     toast(locale === "zh" ? "需求文档已移除。" : "Requirement document removed.");
   };
-  const hubspotAccept = decision === "accept" ? hubspotAcceptance(platform.hubspot, selected, decisionVideos.map(video => video.languages), platform.languages, locale) : null;
+  const hubspotAccept = decision === "accept" ? hubspotAcceptance(platform.hubspot, selected, decisionVideos.map(video => video.languages), platform.languages, locale, planningOnly) : null;
   const hubspotAcceptBlocked = Boolean(hubspotAccept) && !hubspotAcceptancePayload(hubspotAccept, hubspotScope);
   const submitDecision = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -5419,6 +5423,7 @@ export function ProjectRequestsPage({
         projectDueDate: currentPlanning.projectDueDate,
         expectedPlanVersion: String(currentPlanning.version),
         videos: JSON.stringify(serializeVideoPlans(decisionVideos)),
+        ...(planningOnly ? { planningOnly: "true" } : {}),
       };
     if (decision === "accept") {
       const hubspotPayload = hubspotAcceptancePayload(hubspotAccept, hubspotScope);
@@ -6263,7 +6268,8 @@ export function ProjectRequestsPage({
                   {analysisUnconfirmed ? <p className="request-empty-copy">{locale === "zh" ? "请先核对并确认上方 提炼结果，再调整视频规划。" : "Review and confirm the extraction above before planning videos."}</p> : <div className="request-planning-body" inert={Boolean(pendingPlan) || saving}>
                     {currentPlanning.version !== n(selected.plan_version) && <p className="field-error" role="status">{locale === "zh" ? "规划已在其他页面更新。当前输入仍保留，请核对后载入最新保存版本。" : "Planning changed in another page. Your input is preserved; review and load the latest saved version."} <button type="button" className="link-button" onClick={() => { if (window.confirm(locale === "zh" ? "载入最新保存版本并替换当前页面的规划？" : "Load the latest saved version and replace this page's plan?")) setPlanningDrafts(current => { const next = { ...current }; delete next[planningKey]; return next; }); }}>{locale === "zh" ? "载入最新规划" : "Load latest plan"}</button></p>}
                     {aiVideos.length > 0 && <button type="button" className="link-button" onClick={() => { if (window.confirm(locale === "zh" ? "用 建议替换当前视频规划？" : "Replace the current video plan with suggestions?")) setPlanning({ videos: aiVideos }); }}>{locale === "zh" ? "重新带入 视频建议" : "Reload video suggestions"}</button>}
-                    <VideoPlanEditor locale={locale} videos={currentPlanning.videos} onChange={videos => setPlanning({ videos })} />
+                    {planningOnlyAllowed && <label className="project-planning-toggle"><input type="checkbox" checked={planningOnly} onChange={event => setPlanning({ planningOnly: event.target.checked })} />{locale === "zh" ? "暂不拆分视频" : "Plan videos later"}</label>}
+                    {!planningOnly && <VideoPlanEditor locale={locale} videos={currentPlanning.videos} onChange={videos => setPlanning({ videos })} />}
                     <div className="request-planning-settings">
                       <label><span>{locale === "zh" ? "项目执行截止日期 *" : "Project delivery due date *"}</span><input type="date" value={currentPlanning.projectDueDate} onChange={event => setPlanning({ projectDueDate: event.target.value })} /></label>
                       <label><span>{locale === "zh" ? "内部优先级" : "Internal priority"}</span><SelectControl locale={locale} value={currentPlanning.priority} onChange={event => setPlanning({ priority: event.target.value })}><option value="standard">{locale === "zh" ? "普通" : "Standard"}</option><option value="high">{locale === "zh" ? "高" : "High"}</option><option value="urgent">{locale === "zh" ? "紧急" : "Urgent"}</option></SelectControl></label>
@@ -6271,6 +6277,10 @@ export function ProjectRequestsPage({
                     </div>
                   </div>}
                   {blockers.length > 0 && <p role="status" className="field-error">{locale === "zh" ? `还有 ${blockers.length} 项内容冲突或销售补充待处理，请在上方填写结论，或选择“退回销售补充资料”。` : `${blockers.length} conflict(s) or sales follow-ups remain. Record a resolution above or return to sales for details.`}</p>}
+                  {/* 2026-12-10: say why the accept button is disabled instead of leaving it unexplained. */}
+                  {!analysisUnconfirmed && !planningValid && <p role="status" className="field-error">{planningIssue ? videoPlanIssueText(planningIssue, locale)
+                    : !currentPlanning.projectDueDate ? (locale === "zh" ? "请填写项目执行截止日期。" : "Enter the project delivery due date.")
+                    : (locale === "zh" ? "请至少添加 1 个视频。" : "Add at least one video.")}</p>}
                   {!analysisUnconfirmed && <p className="request-planning-hint">
                     <span><b>{locale === "zh" ? "保存规划草稿" : "Save planning draft"}</b>{locale === "zh" ? "：仅暂存，可稍后继续" : ": saves progress only"}</span>
                     <span><b>{locale === "zh" ? "正式提交" : "Submit"}</b>{locale === "zh" ? `：点击底部「${acceptRequestLabel}」` : `: click “${acceptRequestLabel}” below`}</span>
@@ -6422,7 +6432,7 @@ export function ProjectRequestsPage({
                     disabled={saving || analysisBusy || analysisUnconfirmed || blockers.length > 0 || !planningValid}
                     onClick={async () => {
                       if (await savePlanning(false) === null) return;
-                      setDecisionVideos(currentPlanning.videos);
+                      setDecisionVideos(planningOnly ? [] : flattenVideoPlans(currentPlanning.videos));
                       setHubspotScope({ scope: "", taskId: "" });
                       setDecision("accept");
                     }}
@@ -6614,7 +6624,7 @@ export function ProjectRequestsPage({
             </header>
             {decision === "accept" ? (
               <div className="modal-grid">
-                <div className="full-field"><strong>{<BusinessText value={s(selected.title)} />}</strong><p>{locale === "zh" ? `${decisionVideos.length} 个视频 · ${decisionVideos.reduce((total, video) => total + video.languages.length, 0)} 个语言任务` : `${decisionVideos.length} videos · ${decisionVideos.reduce((total, video) => total + video.languages.length, 0)} language tasks`}</p>
+                <div className="full-field"><strong>{<BusinessText value={s(selected.title)} />}</strong><p>{planningOnly ? (locale === "zh" ? "暂不拆分视频" : "Plan videos later") : locale === "zh" ? `${decisionVideos.length} 个视频 · ${decisionVideos.reduce((total, video) => total + video.languages.length, 0)} 个语言任务` : `${decisionVideos.length} videos · ${decisionVideos.reduce((total, video) => total + video.languages.length, 0)} language tasks`}</p>
                   <ul className="intake-summary-list">{decisionVideos.map((video, index) => <li key={video.id}><strong>{String(index + 1).padStart(2, "0")} · <BusinessText value={localizedVideoTitle({ name: video.name, name_zh: video.nameZh, name_en: video.nameEn }, locale)} /></strong><span>{video.languages.map(code => languageLabel(code, "", locale)).join(" / ")} · {formatDate(video.dueDate || currentPlanning.projectDueDate, locale)}</span><span>{<BusinessText value={video.brief} />}</span></li>)}</ul>
                   <p>{locale === "zh" ? "项目截止：" : "Project due: "}{formatDate(currentPlanning.projectDueDate, locale)} · {priorityLabel(currentPlanning.priority, locale)}</p>
                   {currentPlanning.notes && <p>{currentPlanning.notes}</p>}
@@ -6691,6 +6701,7 @@ export function ProjectRequestsPage({
                     ? "primary-button"
                     : "secondary-button danger-button"
                 }
+                aria-busy={saving || undefined}
                 disabled={saving || (decision === "accept" && hubspotAcceptBlocked)}
               >
                 {saving
@@ -6907,8 +6918,9 @@ function ProjectsPage({
   const submitProjectVideo = async () => {
     const project = addingVideoProject;
     const video = newProjectVideo[0];
-    if (!project || !video?.name.trim() || !video.languages.length) {
-      toast(locale === "zh" ? "请填写视频名称，并至少选择一种语言。" : "Enter a video name and select at least one language.");
+    const issue = video ? videoPlanIssue([video]) : "incomplete";
+    if (!project || !video || issue) {
+      toast(videoPlanIssueText(issue || "incomplete", locale));
       return;
     }
     const ok = await act("project.video.add", {
@@ -11376,12 +11388,9 @@ function ProjectDetailPage({
             onSubmit={async (event) => {
               event.preventDefault();
               const video = newVideoDraft[0];
-              if (!video?.name.trim() || !video.languages.length) {
-                toast(
-                  locale === "zh"
-                    ? "请填写视频名称，并至少选择一种语言。"
-                    : "Enter a video name and select at least one language.",
-                );
+              const issue = video ? videoPlanIssue([video]) : "incomplete";
+              if (!video || issue) {
+                toast(videoPlanIssueText(issue || "incomplete", locale));
                 return;
               }
               const ok = await act("project.video.add", {

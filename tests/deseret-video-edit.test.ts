@@ -70,10 +70,10 @@ test("rename, duration editing and refused changes preserve the video and audit 
   await assert.rejects(update("U",6,{aspectRatio:multiline.replace(" ", "  ")}), readOnly);
   await update("C",5);
   assert.equal(row("C").aspect_ratio,"1080×1350");
-  await assert.rejects(update("C",6,{aspectRatio:"4:5"}),/valid duration and aspect/);
+  await assert.rejects(update("C",6,{aspectRatio:"3:2"}),/valid duration and aspect/);
   await update("C",6,{aspectRatio:"9:16"});
   for (const id of ["B","D"]) {
-    await assert.rejects(update(id,5,{durationSeconds:"60", aspectRatio:"4:5",aspect_source:"deseret"}),/valid duration and aspect/);
+    await assert.rejects(update(id,5,{durationSeconds:"60", aspectRatio:"3:2",aspect_source:"deseret"}),/valid duration and aspect/);
     await update(id,5,{durationSeconds:"60", aspectRatio:"1:1"});
   }
 });
@@ -103,7 +103,7 @@ test("the workflow and platform routes return current revisions, row-level sourc
   assert.equal(rejected.status,409);
   assert.equal((await rejected.json()).code, readOnly.code);
   assert.equal((await post("B",{aspectRatio:"1:1",durationSeconds:"60"})).status,200);
-  assert.equal((await post("B",{aspectRatio:"21:9",durationSeconds:"60"})).status,400);
+  assert.equal((await post("B",{aspectRatio:"3:2",durationSeconds:"60"})).status,400);
 });
 
 test("source changing to Deseret between lookup and commit prevents the former manual edit", async t => {

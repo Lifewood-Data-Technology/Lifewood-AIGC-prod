@@ -1040,6 +1040,11 @@ describe("HubSpot Project intake", () => {
     assert.deepEqual(later.autoTickets,{mode:"later"});
     await scope(later);
     assert.match(text(),/受理后仅关联 HubSpot 项目，暂不建工单；待项目内拆定任务并分配人员开始制作时，再自动同步新建 HubSpot 工单。/);
+    // Iteration A (2026-12-10): "plan videos later" accepts the Project before any video is confirmed.
+    assert.deepEqual(P.hubspotAcceptance(writable(projectLink({ticketCount:0})),request,[],[],"zh")!.blocked,["请至少核定 1 片视频。"]);
+    const deferred=P.hubspotAcceptance(writable(projectLink({ticketCount:0})),request,[],[],"zh",true)!;
+    assert.deepEqual([deferred.blocked,deferred.autoTickets],[[],{mode:"later"}]);
+    assert.deepEqual(P.hubspotAcceptancePayload(deferred,{scope:"",taskId:""}),{});
     for(const patch of [{stage:"On Hold"},{stage:"Review"},{syncState:"pending_review"}] as Partial<ProjectLink>[]) {
       const state=P.hubspotAcceptance(summary(projectLink(patch)),request,[["en-US"]],[],"en")!;
       assert.ok(state.blocked.length);assert.equal(P.hubspotAcceptancePayload(state,{scope:"",taskId:""}),null);

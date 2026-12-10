@@ -283,6 +283,9 @@ fieldset.hs-step { gap: 10px; }
 .hs-picked { margin: 0; font-size: 13px; font-weight: 400; }
 .hs-wide { grid-column: 1 / -1; }
 .hs-summary { margin: 0; padding: 10px 12px; border-radius: 8px; background: var(--surface-2); font-size: 13.5px; line-height: 1.6; overflow-wrap: anywhere; }
+/* 2026-12-10: what is still missing must be seen before the disabled submit button is tried. */
+.hs-summary.pending { border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent); background: var(--warn-soft); color: var(--text); font-weight: 600; }
+.hs-summary.pending > strong, .hs-foot-note.pending { color: var(--warn); font-weight: 700; }
 .hs-status.bad { color: var(--bad); }
 .hs-company-change { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; margin: 4px 0; }
 .hs-company-change > span:not([aria-hidden]) { display: grid; gap: 1px; min-width: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }

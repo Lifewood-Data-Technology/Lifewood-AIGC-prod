@@ -65,3 +65,23 @@ html:has(.project-form-dialog[open]), body:has(.project-form-dialog[open]) { ove
 .app-shell .project-form-dialog form > footer button.primary-button:hover:not(:disabled) { border-color: var(--accent-2); background: var(--accent-2); color: #fff; }
 .app-shell[data-theme="dark"] .project-form-dialog form > footer button.primary-button,
 .app-shell[data-theme="dark"] .project-form-dialog form > footer button.primary-button:hover:not(:disabled) { color: #10281b; }
+/* Iteration A (2026-12-10): spec rows of a video (aspect ratio + duration, then languages), in planning and the project's new video. */
+.video-spec-list { display: grid; gap: 12px; padding: 0 16px 16px; min-width: 0; }
+.video-spec-row { min-width: 0; display: grid; gap: 10px; padding: 12px 14px 14px; border: 1px solid var(--line-soft); border-radius: 11px; background: var(--surface-2); }
+.video-spec-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.video-spec-heading > span { color: var(--accent); font-size: 13px; font-weight: 800; }
+.video-spec-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 220px)); gap: 12px; }
+.video-spec-fields label { min-width: 0; display: grid; align-content: start; gap: 7px; margin: 0; }
+.video-spec-fields label > span { color: var(--muted); font-size: 13px; font-weight: 780; }
+.video-spec-fields input, .video-spec-fields select { width: 100%; min-width: 0; }
+.video-spec-row .video-language-picker { min-width: 0; margin: 0; padding: 0; border: 0; background: transparent; }
+.video-spec-list > .video-spec-add { justify-self: start; }
+/* In the project's new-video dialog the rows span the form and keep their own label layout. */
+.app-shell:not([data-access="system"]) .pm-form-fields > .video-spec-list { grid-column: 1 / -1; padding: 0; }
+.pm-modal form .video-spec-fields label { margin: 0; }
+.pm-modal form .video-spec-row fieldset.video-language-picker { border: 0; border-radius: 0; padding: 0; }
+.pm-modal form .video-language-picker label { display: inline-flex; flex-direction: row; align-items: center; gap: 8px; margin: 0; font-size: .875rem; }
+@media (max-width: 620px) { .video-spec-list { padding: 0 13px 13px; } .video-spec-fields { grid-template-columns: 1fr; } }
+/* Iteration A (2026-12-10): "plan videos later" on the request planning section. */
+.request-planning .project-planning-toggle { display: flex; flex-direction: row; align-items: center; gap: 8px; font-weight: 600; }
+.request-planning .project-planning-toggle input { width: 16px; height: 16px; flex: none; margin: 0; accent-color: var(--accent); }

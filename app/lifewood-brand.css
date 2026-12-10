@@ -429,8 +429,14 @@
 .primary-button:disabled,
 .command-primary:disabled,
 .app-shell button.primary-button:disabled {
-  cursor: wait;
+  cursor: not-allowed;
   opacity: 0.68;
+}
+/* 2026-12-10: the wait cursor is for a button that is working; one waiting for a required field reads "not allowed". */
+.primary-button[aria-busy="true"]:disabled,
+.command-primary[aria-busy="true"]:disabled,
+.app-shell button.primary-button[aria-busy="true"]:disabled {
+  cursor: wait;
 }
 .secondary-button,
 .app-shell button.secondary-button {

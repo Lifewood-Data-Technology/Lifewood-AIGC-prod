@@ -661,6 +661,7 @@ function HubSpotCompleteIntakeDialog({ link, context, today, clientName, locale,
   const salesText = !needsClient ? ownerName(owners, intake.salesEmail) : creating ? ownerName(owners, draft.salesEmail) : s(chosen?.owner_name) || s(chosen?.owner_email);
   const missing = [needsClient && !payload ? (creating ? pick(locale, "填写新客户资料", "complete the new customer") : chosen ? pick(locale, "换一个有负责销售的客户", "choose a customer with a sales owner") : pick(locale, "选择客户", "choose a customer")) : "",
     needsDue && !dueOk ? pick(locale, "填写计划交付日", "enter the planned due date") : ""].filter(Boolean);
+  const missingText = pick(locale, "还需：", "Still needed: ") + missing.join(pick(locale, "、", ", "));
   const summary = [pick(locale, `客户 ${customerText}`, `Customer ${customerText}`), pick(locale, `负责销售 ${salesText || "—"}`, `sales owner ${salesText || "—"}`),
     needsDue ? pick(locale, `计划交付日 ${due}`, `planned due date ${due}`) : pick(locale, `客户要求交付日 ${hubspotDate(link.externalDueDate)}`, `customer due date ${hubspotDate(link.externalDueDate)}`),
     needsClient ? remember ? pick(locale, `以后 HubSpot 公司「${company}」的项目也归到这个客户`, `future projects of HubSpot company "${company}" also go to this customer`) : pick(locale, "只用于这个项目", "this project only") : ""].filter(Boolean);
@@ -681,9 +682,12 @@ function HubSpotCompleteIntakeDialog({ link, context, today, clientName, locale,
   };
   const numbered = needsClient && needsDue;
   return <Dialog locale={locale} title={pick(locale, ...INTAKE_BUTTONS[intakeButton(intake.situation) ?? "both"])} sub={<>{name} · <span className="hs-num">HubSpot #{s(link.externalProjectId)}</span></>} onClose={onClose} busy={busy} size="mid"
-    footer={<><small className="hs-foot-note">{pick(locale, "提交后进入 PM 公共池，由 PM 正式受理并建立项目。", "After submitting, the project goes to the PM queue, where a PM accepts it and creates the project.")}</small>
+    footer={<>{ready
+        ? <small className="hs-foot-note">{pick(locale, "提交后进入 PM 公共池，由 PM 正式受理并建立项目。", "After submitting, the project goes to the PM queue, where a PM accepts it and creates the project.")}</small>
+        // 2026-12-10: the reason sits next to the disabled button, so a click that does nothing is never unexplained.
+        : <small className="hs-foot-note pending" id={`${id}-missing`} role="status">{missingText}</small>}
       <button type="button" className="secondary-button" disabled={busy} onClick={onClose}>{pick(locale, "取消", "Cancel")}</button>
-      <button type="button" className="primary-button" aria-busy={busy || undefined} disabled={busy || !ready} onClick={() => void submit()}>
+      <button type="button" className="primary-button" aria-busy={busy || undefined} aria-describedby={ready ? undefined : `${id}-missing`} title={ready ? undefined : missingText} disabled={busy || !ready} onClick={() => void submit()}>
         {busy ? pick(locale, "正在提交…", "Submitting…") : pick(locale, "提交到 PM 待受理", "Submit to the PM queue")}</button></>}>
     {deseret && <Notice tone="warn" title={pick(locale, ...DESERET_MANUAL_NOTE)}>{pick(locale, "Deseret 系统推送的书由 AIGC 自动在 HubSpot 建项目，不需要在这里确认。这里只处理系统以外的额外制作。", "Books the Deseret system sends get their HubSpot projects from AIGC automatically and never need confirming here. Only extra work outside the system is handled here.")}</Notice>}
     <dl className="hs-facts">
@@ -718,8 +722,8 @@ function HubSpotCompleteIntakeDialog({ link, context, today, clientName, locale,
       {due && !dueOk ? <small className="bad">{pick(locale, `请选择 ${today} 到 ${limit} 之间的日期。`, `Choose a date from ${today} to ${limit}.`)}</small>
         : <small>{pick(locale, "以后 HubSpot 补上客户要求交付日时，两个日期会一起显示，PM 可以决定要不要调整。", "If HubSpot later gets a customer due date, both dates are shown and the PM decides whether to adjust.")}</small>}
     </fieldset>}
-    <p className="hs-summary" role="status">{ready ? <><strong>{pick(locale, "即将提交：", "About to submit: ")}</strong>{summary.join(" · ")}</>
-      : <>{pick(locale, "还需：", "Still needed: ")}{missing.join(pick(locale, "、", ", "))}</>}</p>
+    <p className={ready ? "hs-summary" : "hs-summary pending"}>{ready ? <><strong>{pick(locale, "即将提交：", "About to submit: ")}</strong>{summary.join(" · ")}</>
+      : <><strong>{pick(locale, "还需：", "Still needed: ")}</strong>{missing.join(pick(locale, "、", ", "))}</>}</p>
     {error && <div ref={errorRef}><Notice tone="bad" alert title={pick(locale, "没有提交成功", "Not submitted")}>{error}</Notice></div>}
   </Dialog>;
 }
@@ -1209,7 +1213,7 @@ export type HubSpotAcceptanceState = {
   autoTickets?: { mode: "later" } | { mode: "existing"; count: number } | { mode: "off" };
 };
 /** Mirrors acceptedHubSpotScope: the ticket binds to one language task or an explicit whole-project scope. */
-export function hubspotAcceptance(summary: HubSpotPlatformSummary | null | undefined, request: Row | null, plannedLanguages: string[][], projectTasks: Row[], locale: HubSpotLocale): HubSpotAcceptanceState | null {
+export function hubspotAcceptance(summary: HubSpotPlatformSummary | null | undefined, request: Row | null, plannedLanguages: string[][], projectTasks: Row[], locale: HubSpotLocale, planningOnly = false): HubSpotAcceptanceState | null {
   if (!request || !hubspotActive(summary)) return null;
   const link = hubspotLinkForRequest(summary, request.id);
   if (!link && request.creation_mode !== "hubspot_intake") return null;
@@ -1222,7 +1226,8 @@ export function hubspotAcceptance(summary: HubSpotPlatformSummary | null | undef
     if (projectLink.companyReview && projectLink.syncState === "pending_review") blocked.push(pick(locale, ...COMPANY_REVIEW_BLOCK));
     else if (!["synced", "outbox_pending"].includes(projectLink.syncState)) blocked.push(pick(locale, `HubSpot 项目当前为「${hubspotSyncLabel(projectLink.syncState, locale)}」，请先完成核对。`, `The HubSpot project is "${hubspotSyncLabel(projectLink.syncState, locale)}". Resolve it first.`));
     if (!projectLink.companyReview && projectLink.stage !== "Planning" && projectLink.stage !== "Execution") blocked.push(pick(locale, `HubSpot 项目阶段为「${hubspotProjectStageLabel(projectLink.stage, locale)}」，不能受理。`, `The HubSpot project stage is "${hubspotProjectStageLabel(projectLink.stage, locale)}" and cannot be accepted.`));
-    if (!plannedLanguages.length) blocked.push(pick(locale, "请至少核定 1 片视频。", "Confirm at least one video."));
+    // Iteration A (2026-12-10): a Project may be accepted before its videos are split ("plan videos later").
+    if (!plannedLanguages.length && !planningOnly) blocked.push(pick(locale, "请至少核定 1 片视频。", "Confirm at least one video."));
     // Iteration A: one status line replaces the old "already has N tickets" notice. S3 holds new Tickets while the HubSpot
     // Project has unlinked ones, and creates none when creation is off, read-only or limited to an allowlist.
     const autoTickets: HubSpotAcceptanceState["autoTickets"] = !summary.createEnabled ? { mode: "off" }
