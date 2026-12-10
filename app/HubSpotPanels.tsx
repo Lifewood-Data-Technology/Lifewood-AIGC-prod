@@ -590,52 +590,33 @@ function HubSpotStagedProjects({ links, total, context, today, clientName, local
       onDone={name => { setLeaving(null); onDone(pick(locale, `“${name}”已移出，可在「已忽略」中恢复。`, `"${name}" was set aside. Restore it under Ignored.`)); }} />}
   </section>;
 }
-/** The ignored Projects after the first 200, read page by page from the link ID the previous page ended on. */
-async function dismissedPages(pages: number, from: string) {
-  const rows: HubSpotProjectLinkSummary[] = [];
-  let after = from;
-  for (let page = 0; page < pages && after; page += 1) {
-    const result = await hubspotRequest<{ links?: HubSpotProjectLinkSummary[] }>(`/api/integrations/hubspot/project-links/dismissed?after=${encodeURIComponent(after)}`);
-    if (!result.ok) return { rows, error: result };
-    const batch = result.data.links ?? [];
-    rows.push(...batch);
-    after = batch.length ? batch[batch.length - 1].id : "";
-  }
-  return { rows, error: null };
-}
 /** Projects a PM set aside ("not handled in AIGC"), with the reason, and the way back. */
 function HubSpotDismissedProjects({ links: first, total, version, locale, localize, onDone }: {
   links: HubSpotProjectLinkSummary[]; total: number;
   /** The workspace summary these rows came from; a new one means the list may have changed. */
   version: unknown; locale: HubSpotLocale; localize?: Localize; onDone: (text: string) => void;
 }) {
-  // The workspace carries the first 200; the rest is read page by page (by link ID), so none is out of reach. Pages already
-  // loaded are read again whenever the workspace was read anew (someone restored or set aside a Project), and an answer
-  // that belongs to an earlier read is dropped, so no row stays that is gone and none is missing that was added.
-  const [more, setMore] = useState<{ version: unknown; pages: number; rows: HubSpotProjectLinkSummary[] }>({ version, pages: 0, rows: [] });
+  // The workspace carries the first 200; "Load more" reads the next 200 after the last row shown, one request a click.
+  // Rows loaded that way belong to the workspace read they were loaded under: when the workspace is read anew (someone
+  // restored or set aside a Project) they are dropped, never shown stale, and the button is there to load them again.
+  const [more, setMore] = useState<{ version: unknown; rows: HubSpotProjectLinkSummary[] }>({ version, rows: [] });
   const [loading, setLoading] = useState(false);
-  const [failed, setFailed] = useState("");
-  const latest = useRef(0);
-  const lastOfFirst = first.length ? first[first.length - 1].id : "";
-  useEffect(() => {
-    if (!more.pages || more.version === version) return;
-    const ticket = ++latest.current, pages = more.pages;
-    void dismissedPages(pages, lastOfFirst).then(outcome => {
-      if (ticket !== latest.current) return;
-      setFailed(outcome.error ? hubspotIntakeErrorText(locale, outcome.error, localize) : "");
-      if (!outcome.error) setMore({ version, pages, rows: outcome.rows });
-    });
-  }, [more.pages, more.version, version, lastOfFirst, locale, localize]);
-  const links = [...first, ...more.rows.filter(link => !first.some(item => item.id === link.id))];
+  const [failed, setFailed] = useState<{ version: unknown; text: string } | null>(null);
+  const shownVersion = useRef(version);
+  useEffect(() => { shownVersion.current = version; }, [version]);
+  const extra = more.version === version ? more.rows : [];
+  const links = [...first, ...extra.filter(link => !first.some(item => item.id === link.id))];
+  const error = failed && failed.version === version ? failed.text : "";
   const loadMore = async () => {
-    if (loading || !lastOfFirst) return;
-    setLoading(true); setFailed("");
-    const ticket = ++latest.current, pages = more.pages + 1;
-    const outcome = await dismissedPages(pages, lastOfFirst);
+    if (loading || !links.length) return;
+    const asked = version, known = links;
+    setLoading(true); setFailed(null);
+    const result = await hubspotRequest<{ links?: HubSpotProjectLinkSummary[] }>(`/api/integrations/hubspot/project-links/dismissed?after=${encodeURIComponent(known[known.length - 1].id)}`);
     setLoading(false);
-    if (ticket !== latest.current) return;
-    if (outcome.error) setFailed(hubspotIntakeErrorText(locale, outcome.error, localize));
-    else setMore({ version, pages, rows: outcome.rows });
+    // The workspace was read anew while this page was on its way: it continues a list that is no longer shown.
+    if (shownVersion.current !== asked) return;
+    if (!result.ok) { setFailed({ version: asked, text: hubspotIntakeErrorText(locale, result, localize) }); return; }
+    setMore({ version: asked, rows: [...known.slice(first.length), ...(result.data.links ?? []).filter(link => !known.some(item => item.id === link.id))] });
   };
   if (!links.length) return <p className="hs-empty">{pick(locale, "没有已忽略的项目。", "No project was set aside.")}</p>;
   return <section className="hs-staging"><div className="hs-table-wrap"><table className="hs-table hs-queue-table">
@@ -648,9 +629,9 @@ function HubSpotDismissedProjects({ links: first, total, version, locale, locali
         <small>{[link.dismissed?.by, hubspotDate(link.dismissed?.at)].filter(Boolean).join(" · ")}</small></td>
       <td data-label={pick(locale, "处理", "Action")} className="hs-queue-actions"><HubSpotRestoreDismissed link={link} locale={locale} localize={localize} onDone={onDone} /></td>
     </tr>)}</tbody></table></div>
-    {total > links.length && <p className="hs-muted hs-more">{pick(locale, `已显示 ${links.length} 项，共 ${total} 项。`, `Showing ${links.length} of ${total}.`)}
-      <button type="button" className="secondary-button hs-compact-button" aria-busy={loading || undefined} disabled={loading} onClick={() => void loadMore()}>{loading ? pick(locale, "正在加载…", "Loading…") : pick(locale, "加载更多", "Load more")}</button>
-      {failed && <small className="bad" role="alert">{failed}</small>}</p>}
+    {(total > links.length || error) && <p className="hs-muted hs-more">{pick(locale, `已显示 ${links.length} 项，共 ${total} 项。`, `Showing ${links.length} of ${total}.`)}
+      <button type="button" className="secondary-button hs-compact-button" aria-busy={loading || undefined} disabled={loading} onClick={() => void loadMore()}>{loading ? pick(locale, "正在加载…", "Loading…") : error ? pick(locale, "重试", "Retry") : pick(locale, "加载更多", "Load more")}</button>
+      {error && <small className="bad" role="alert">{error}</small>}</p>}
   </section>;
 }
 /** 2026-12-10: set a staged Project aside. Only the AIGC list changes; a short reason is required and kept. The request
@@ -1728,8 +1709,11 @@ export function HubSpotProjectLinks({ summary, project, languages, locale, refre
   const projectNeedsPerson = Boolean(projectLink && (["pending_review", "error"].includes(projectLink.syncState) || projectLink.pendingTicketIds.length > 0 || ["blocked", "uncertain"].includes(projectLink.outbound?.state ?? "")));
   // What needs a person, as a signature: it changes when a problem is added, replaced or resolved.
   const problems = [...links.filter(needsPerson).map(link => `${link.id}:${link.syncState}:${[...link.flags].sort().join("+")}:${link.actions.join("+")}:${deliveredOpen(link) ? "delivered-open" : ""}`),
-    ...(projectLink && projectNeedsPerson ? [`project:${projectLink.syncState}:${[...projectLink.flags].sort().join("+")}:${projectLink.outbound?.state ?? ""}:${projectLink.outbound?.resultCode ?? ""}:${projectLink.pendingTicketIds.join("+")}:${projectLink.companyReview?.toCompanyId ?? ""}`] : [])].sort().join("|");
+    ...(projectLink && projectNeedsPerson ? [`project:${projectLink.syncState}:${[...projectLink.flags].sort().join("+")}:${(projectLink.reviewChanges ?? []).map(change => change.field).sort().join("+")}:${projectLink.outbound?.state ?? ""}:${projectLink.outbound?.resultCode ?? ""}:${projectLink.pendingTicketIds.join("+")}:${projectLink.companyReview?.toCompanyId ?? ""}`] : [])].sort().join("|");
   const attention = problems !== "";
+  // Once the situation differs (a problem was added, changed or went away) the choice is forgotten, so the same problem
+  // coming back later opens the section again.
+  if (chosen && chosen.seen !== problems) setChosen(null);
   const shown = chosen && chosen.seen === problems ? chosen.open : attention;
   // On an accepted project the language notes of intake say nothing any more (the PM chose the languages at acceptance).
   const withoutIntakeNotes = (link: HubSpotLinkSummary): HubSpotLinkSummary => ({ ...link, flags: link.flags.filter(flag => flag !== "missing_language" && flag !== "default_region_assumed") });

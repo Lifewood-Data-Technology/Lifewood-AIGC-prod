@@ -648,6 +648,21 @@ describe("touchpoint D · historical binding", () => {
     await flush();
     assert.equal(button("收起")?.getAttribute("aria-expanded"), "true", "a new unlinked ticket opens it again");
     assert.match(text(), /尚未关联：#970000999、#970001000/);
+    // The problem goes away and later comes back exactly as it was: the earlier collapse is not remembered.
+    await click("收起");
+    await React.act(async () => root.render(element([source({ revision: 5 })])));
+    await flush();
+    assert.equal(button("展开工单")?.getAttribute("aria-expanded"), "false", "nothing to look at: closed");
+    await React.act(async () => root.render(element([source({ pendingTicketIds: ["970000999", "970001000"], ticketCount: 3, revision: 6 })])));
+    await flush();
+    assert.equal(button("收起")?.getAttribute("aria-expanded"), "true", "the same problem coming back opens it again");
+    // A review whose changed fields grow (name, then also the due date) counts as new as well.
+    await show([source({ syncState: "pending_review", flags: ["remote_changed_after_acceptance"], reviewChanges: [{ field: "hs_name", before: "A", after: "B" }] })]);
+    await click("收起");
+    await React.act(async () => root.render(element([source({ syncState: "pending_review", flags: ["remote_changed_after_acceptance"], revision: 7,
+      reviewChanges: [{ field: "hs_name", before: "A", after: "B" }, { field: "hs_target_due_date", before: "2026-12-20", after: "2026-12-28" }] })])));
+    await flush();
+    assert.equal(button("收起")?.getAttribute("aria-expanded"), "true", "a further changed field opens it again");
     // A further reason on the same Project counts as new as well: a content change, collapsed, then the company changes too.
     await show([source({ syncState: "pending_review", flags: ["remote_changed_after_acceptance"] })]);
     await click("收起");
@@ -1379,18 +1394,38 @@ describe("plan v3 · completing staged Projects, company review and company sett
     assert.equal(button("加载更多"), undefined, "all four are listed, each with its way back");
     assert.equal(document.querySelectorAll(".hs-queue-table tbody tr button").length, 4);
     // Another PM restores "旧片 3" and sets "旧片 5" aside: the total, the first page and its last ID are all unchanged. When
-    // the workspace is read anew, the pages already loaded are read again, so the row that is gone leaves and the new one shows.
+    // the workspace is read anew, rows loaded under the earlier read are dropped (never shown stale) and nothing is fetched
+    // behind the person's back; "Load more" is there again and brings the list as it is now.
     calls = [];
-    routes["GET /api/integrations/hubspot/project-links/dismissed"] = () => ({ status: 200, body: { links: [ignoredRow(4), ignoredRow(5)] } });
+    const again = (value: unknown) => React.createElement(P.HubSpotStagedQueue, { summary: value as never, clients, locale: "zh", refresh: () => {}, view: "ignored", onViewChange: (next: string) => { changes.push(next); } });
     const reread = { ...summary };
-    await React.act(async () => root.render(React.createElement(P.HubSpotStagedQueue, { summary: reread, clients, locale: "zh", refresh: () => {}, view: "ignored", onViewChange: (next: string) => { changes.push(next); } })));
+    await React.act(async () => root.render(again(reread)));
     await flush();
-    assert.equal(calls.length, 1, "one reload of the page that was open");
+    assert.equal(calls.length, 0);
+    assert.deepEqual([...document.querySelectorAll(".hs-queue-table tbody tr strong")].map(item => item.textContent), ["旧片 1", "旧片 2"]);
+    assert.match(text(), /已显示 2 项，共 4 项。/);
+    // A failed page says so and offers a retry; it never hides behind an equal count.
+    routes["GET /api/integrations/hubspot/project-links/dismissed"] = () => ({ status: 503, body: { error: "Ticket integration is unavailable." } });
+    await click("加载更多");
+    assert.ok(document.querySelector(".hs-more [role=alert]"), "the failure is shown");
+    assert.deepEqual([...document.querySelectorAll(".hs-queue-table tbody tr strong")].map(item => item.textContent), ["旧片 1", "旧片 2"]);
+    routes["GET /api/integrations/hubspot/project-links/dismissed"] = () => ({ status: 200, body: { links: [ignoredRow(4), ignoredRow(5)] } });
+    await click("重试");
     assert.deepEqual([...document.querySelectorAll(".hs-queue-table tbody tr strong")].map(item => item.textContent), ["旧片 1", "旧片 2", "旧片 4", "旧片 5"]);
-    // The same workspace rendered again reads nothing.
-    await React.act(async () => root.render(React.createElement(P.HubSpotStagedQueue, { summary: reread, clients, locale: "zh", refresh: () => {}, view: "ignored", onViewChange: (next: string) => { changes.push(next); } })));
+    assert.equal(document.querySelector(".hs-more"), null);
+    assert.equal(calls.length, 2, "one request a click");
+    // A page that arrives after the workspace was read anew continues a list that is no longer shown: it is dropped.
+    let release!: () => void;
+    const larger = { ...summary, stagedCounts: { waiting: 1, dismissed: 6 } };
+    routes["GET /api/integrations/hubspot/project-links/dismissed"] = () => new Promise(resolve => { release = () => resolve({ status: 200, body: { links: [ignoredRow(3)] } }); });
+    await React.act(async () => root.render(again(larger)));
     await flush();
-    assert.equal(calls.length, 1);
+    await React.act(async () => button("加载更多")!.click());
+    await React.act(async () => root.render(again({ ...larger })));
+    await React.act(async () => release());
+    await flush();
+    assert.deepEqual([...document.querySelectorAll(".hs-queue-table tbody tr strong")].map(item => item.textContent), ["旧片 1", "旧片 2"]);
+    assert.ok(button("加载更多"), "and the way to load it again is there");
     // The page moves the view (as the status-bar entry does); the queue follows, and reports a click on its own control.
     await React.act(async () => root.render(queue("waiting")));
     await flush();
