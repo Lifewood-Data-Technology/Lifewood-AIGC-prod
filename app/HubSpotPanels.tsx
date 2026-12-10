@@ -375,8 +375,9 @@ type TicketGroup = "staging" | "review" | "awaiting" | "paused" | "other";
 export function hubspotQueueView(summary: HubSpotPlatformSummary | null | undefined) {
   if (!hubspotIntakeActive(summary)) return null;
   const projects = summary.projectLinks ?? [];
-  const staged = projects.filter(link => link.requestId == null && link.projectId == null && (link.syncState === "staging" || link.syncState === "pending_review"));
-  const dismissed = projects.filter(link => link.dismissed && link.requestId == null && link.projectId == null);
+  const unlinked = (link: HubSpotProjectLinkSummary) => link.clientId == null && link.requestId == null && link.projectId == null;
+  const staged = projects.filter(link => unlinked(link) && (link.syncState === "staging" || link.syncState === "pending_review"));
+  const dismissed = projects.filter(link => link.dismissed && unlinked(link));
   const groups: Record<TicketGroup, HubSpotLinkSummary[]> = { staging: [], review: [], awaiting: [], paused: [], other: [] };
   for (const link of summary.links) {
     if (link.requestId != null || link.projectId != null) continue;
@@ -419,7 +420,7 @@ export function HubSpotStagedQueue({ summary, clients, locale, refresh, localize
         : pick(locale, "只是不在 AIGC 处理，HubSpot 里的项目不受影响。", "Set aside in AIGC only; the projects in HubSpot are untouched.")}</small>
     </div>}
     {notice && <p className="hs-status" role="status">{notice}</p>}
-    {shown === "ignored" ? <HubSpotDismissedProjects key={`${queue.ignored}:${queue.dismissed.length}:${queue.dismissed.at(-1)?.id ?? ""}`} links={queue.dismissed} total={queue.ignored} locale={locale} localize={localize} onDone={text => { setNotice(text); refresh(); }} />
+    {shown === "ignored" ? <HubSpotDismissedProjects links={queue.dismissed} total={queue.ignored} version={summary} locale={locale} localize={localize} onDone={text => { setNotice(text); refresh(); }} />
     : <>
       {queue.staged.length > 0 && <HubSpotStagedProjects links={queue.staged} total={summary.stagedCounts?.waiting ?? queue.staged.length} context={context} today={summary.serverBusinessDate || businessToday()}
         clientName={clientName} locale={locale} localize={localize} onDone={text => { setNotice(text); refresh(); }} onStart={() => setNotice("")} />}
@@ -589,20 +590,52 @@ function HubSpotStagedProjects({ links, total, context, today, clientName, local
       onDone={name => { setLeaving(null); onDone(pick(locale, `“${name}”已移出，可在「已忽略」中恢复。`, `"${name}" was set aside. Restore it under Ignored.`)); }} />}
   </section>;
 }
+/** The ignored Projects after the first 200, read page by page from the link ID the previous page ended on. */
+async function dismissedPages(pages: number, from: string) {
+  const rows: HubSpotProjectLinkSummary[] = [];
+  let after = from;
+  for (let page = 0; page < pages && after; page += 1) {
+    const result = await hubspotRequest<{ links?: HubSpotProjectLinkSummary[] }>(`/api/integrations/hubspot/project-links/dismissed?after=${encodeURIComponent(after)}`);
+    if (!result.ok) return { rows, error: result };
+    const batch = result.data.links ?? [];
+    rows.push(...batch);
+    after = batch.length ? batch[batch.length - 1].id : "";
+  }
+  return { rows, error: null };
+}
 /** Projects a PM set aside ("not handled in AIGC"), with the reason, and the way back. */
-function HubSpotDismissedProjects({ links: first, total, locale, localize, onDone }: { links: HubSpotProjectLinkSummary[]; total: number; locale: HubSpotLocale; localize?: Localize; onDone: (text: string) => void }) {
-  // The workspace carries the first 200; the rest is read page by page (by link ID), so none is out of reach.
-  const [more, setMore] = useState<HubSpotProjectLinkSummary[]>([]);
+function HubSpotDismissedProjects({ links: first, total, version, locale, localize, onDone }: {
+  links: HubSpotProjectLinkSummary[]; total: number;
+  /** The workspace summary these rows came from; a new one means the list may have changed. */
+  version: unknown; locale: HubSpotLocale; localize?: Localize; onDone: (text: string) => void;
+}) {
+  // The workspace carries the first 200; the rest is read page by page (by link ID), so none is out of reach. Pages already
+  // loaded are read again whenever the workspace was read anew (someone restored or set aside a Project), and an answer
+  // that belongs to an earlier read is dropped, so no row stays that is gone and none is missing that was added.
+  const [more, setMore] = useState<{ version: unknown; pages: number; rows: HubSpotProjectLinkSummary[] }>({ version, pages: 0, rows: [] });
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState("");
-  const links = [...first, ...more.filter(link => !first.some(item => item.id === link.id))];
+  const latest = useRef(0);
+  const lastOfFirst = first.length ? first[first.length - 1].id : "";
+  useEffect(() => {
+    if (!more.pages || more.version === version) return;
+    const ticket = ++latest.current, pages = more.pages;
+    void dismissedPages(pages, lastOfFirst).then(outcome => {
+      if (ticket !== latest.current) return;
+      setFailed(outcome.error ? hubspotIntakeErrorText(locale, outcome.error, localize) : "");
+      if (!outcome.error) setMore({ version, pages, rows: outcome.rows });
+    });
+  }, [more.pages, more.version, version, lastOfFirst, locale, localize]);
+  const links = [...first, ...more.rows.filter(link => !first.some(item => item.id === link.id))];
   const loadMore = async () => {
-    if (loading || !links.length) return;
+    if (loading || !lastOfFirst) return;
     setLoading(true); setFailed("");
-    const result = await hubspotRequest<{ links?: HubSpotProjectLinkSummary[] }>(`/api/integrations/hubspot/project-links/dismissed?after=${encodeURIComponent(links[links.length - 1].id)}`);
+    const ticket = ++latest.current, pages = more.pages + 1;
+    const outcome = await dismissedPages(pages, lastOfFirst);
     setLoading(false);
-    if (!result.ok) { setFailed(hubspotIntakeErrorText(locale, result, localize)); return; }
-    setMore(current => [...current, ...(result.data.links ?? []).filter(link => !current.some(item => item.id === link.id))]);
+    if (ticket !== latest.current) return;
+    if (outcome.error) setFailed(hubspotIntakeErrorText(locale, outcome.error, localize));
+    else setMore({ version, pages, rows: outcome.rows });
   };
   if (!links.length) return <p className="hs-empty">{pick(locale, "没有已忽略的项目。", "No project was set aside.")}</p>;
   return <section className="hs-staging"><div className="hs-table-wrap"><table className="hs-table hs-queue-table">
@@ -1694,8 +1727,8 @@ export function HubSpotProjectLinks({ summary, project, languages, locale, refre
   const needsPerson = (link: HubSpotLinkSummary) => ["pending_review", "error"].includes(link.syncState) || link.syncState.startsWith("paused_") || link.actions.length > 0 || link.flags.includes("ownership_changed") || deliveredOpen(link);
   const projectNeedsPerson = Boolean(projectLink && (["pending_review", "error"].includes(projectLink.syncState) || projectLink.pendingTicketIds.length > 0 || ["blocked", "uncertain"].includes(projectLink.outbound?.state ?? "")));
   // What needs a person, as a signature: it changes when a problem is added, replaced or resolved.
-  const problems = [...links.filter(needsPerson).map(link => `${link.id}:${link.syncState}:${link.actions.join("+")}`),
-    ...(projectLink && projectNeedsPerson ? [`project:${projectLink.syncState}:${projectLink.outbound?.state ?? ""}:${projectLink.pendingTicketIds.join("+")}`] : [])].sort().join("|");
+  const problems = [...links.filter(needsPerson).map(link => `${link.id}:${link.syncState}:${[...link.flags].sort().join("+")}:${link.actions.join("+")}:${deliveredOpen(link) ? "delivered-open" : ""}`),
+    ...(projectLink && projectNeedsPerson ? [`project:${projectLink.syncState}:${[...projectLink.flags].sort().join("+")}:${projectLink.outbound?.state ?? ""}:${projectLink.outbound?.resultCode ?? ""}:${projectLink.pendingTicketIds.join("+")}:${projectLink.companyReview?.toCompanyId ?? ""}`] : [])].sort().join("|");
   const attention = problems !== "";
   const shown = chosen && chosen.seen === problems ? chosen.open : attention;
   // On an accepted project the language notes of intake say nothing any more (the PM chose the languages at acceptance).

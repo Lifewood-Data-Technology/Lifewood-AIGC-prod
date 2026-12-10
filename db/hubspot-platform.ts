@@ -97,8 +97,10 @@ function dismissedLinkSummary(row:RowDataPacket):HubSpotProjectLinkSummary {
 }
 /** 2026-12-11: the ignored Projects after a given link ID (200 a page), for a PM with the HubSpot link permission, so every
  * Project that was set aside can be reached and restored however many there are. */
-export async function dismissedProjectPage(db:HubSpotDatabase,actor:Actor,after:string):Promise<{links:HubSpotProjectLinkSummary[]}> {
+export async function dismissedProjectPage(db:HubSpotDatabase,actor:Actor,config:Pick<HubSpotConfig,"intakeUnit">,after:string):Promise<{links:HubSpotProjectLinkSummary[]}> {
   if(actor.role!=="project") throw new PublicError("This action requires business authorization.",403,"HUBSPOT_FORBIDDEN");
+  // The same conditions as the list in the workspace summary: Project intake, and a connection that is on.
+  if(config.intakeUnit!=="project") return {links:[]};
   return db.transaction(async c=>{
     await recheck(c,actor);
     const [conn]=(await c.execute<RowDataPacket[]>(sql.C01))[0];

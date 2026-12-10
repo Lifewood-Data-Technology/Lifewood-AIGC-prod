@@ -78,7 +78,7 @@ export async function hubspotEndpoint(request:Request,op:Operation,linkId?:strin
       // The next page of the ignored list (a read): ?after=<link id>.
       case "dismissed": {
         const after=new URL(request.url).searchParams.get("after") ?? "";
-        result=await dismissedProjectPage(env.DB,actor,after===""?"":localId(after));
+        result=await dismissedProjectPage(env.DB,actor,getHubSpotConfig(),after===""?"":localId(after));
         break;
       }
       case "dismiss": result=await dismissStagedProject(actor,localId(linkId),input,{db:env.DB,config:getHubSpotConfig()});break;

@@ -648,6 +648,20 @@ describe("touchpoint D · historical binding", () => {
     await flush();
     assert.equal(button("收起")?.getAttribute("aria-expanded"), "true", "a new unlinked ticket opens it again");
     assert.match(text(), /尚未关联：#970000999、#970001000/);
+    // A further reason on the same Project counts as new as well: a content change, collapsed, then the company changes too.
+    await show([source({ syncState: "pending_review", flags: ["remote_changed_after_acceptance"] })]);
+    await click("收起");
+    await React.act(async () => root.render(element([source({ syncState: "pending_review", flags: ["remote_changed_after_acceptance", "ownership_changed"], revision: 5 })])));
+    await flush();
+    assert.equal(button("收起")?.getAttribute("aria-expanded"), "true", "a new review reason on the same Project opens it again");
+    // And a Ticket whose task was delivered while the section was closed.
+    const open = [link({ projectId: "p1", languageProjectId: "lp-1", syncState: "pending_review", actions: ["diff"] })];
+    await show([source()], open);
+    await click("收起");
+    await React.act(async () => root.render(React.createElement(P.HubSpotProjectLinks, { summary: { ...summary({ actions: ["sync", "bind"], links: open }), projectLinks: [source()] }, project,
+      languages: tasks.map(task => task.id === "lp-1" ? { ...task, status: "已交付" } : task), locale: "zh", refresh: noop, accountEmail: "pm@example.test" })));
+    await flush();
+    assert.equal(button("收起")?.getAttribute("aria-expanded"), "true", "a delivered task with its ticket still open");
   });
   it("looks up before confirming, resets on change and sends the confirmation ticket", async () => {
     routes["POST /api/integrations/hubspot/bind/lookup"] = () => ({ status: 200, body: lookupBody });
@@ -1364,6 +1378,19 @@ describe("plan v3 · completing staged Projects, company review and company sett
     assert.deepEqual([...document.querySelectorAll(".hs-queue-table tbody tr strong")].map(item => item.textContent), ["旧片 1", "旧片 2", "旧片 3", "旧片 4"]);
     assert.equal(button("加载更多"), undefined, "all four are listed, each with its way back");
     assert.equal(document.querySelectorAll(".hs-queue-table tbody tr button").length, 4);
+    // Another PM restores "旧片 3" and sets "旧片 5" aside: the total, the first page and its last ID are all unchanged. When
+    // the workspace is read anew, the pages already loaded are read again, so the row that is gone leaves and the new one shows.
+    calls = [];
+    routes["GET /api/integrations/hubspot/project-links/dismissed"] = () => ({ status: 200, body: { links: [ignoredRow(4), ignoredRow(5)] } });
+    const reread = { ...summary };
+    await React.act(async () => root.render(React.createElement(P.HubSpotStagedQueue, { summary: reread, clients, locale: "zh", refresh: () => {}, view: "ignored", onViewChange: (next: string) => { changes.push(next); } })));
+    await flush();
+    assert.equal(calls.length, 1, "one reload of the page that was open");
+    assert.deepEqual([...document.querySelectorAll(".hs-queue-table tbody tr strong")].map(item => item.textContent), ["旧片 1", "旧片 2", "旧片 4", "旧片 5"]);
+    // The same workspace rendered again reads nothing.
+    await React.act(async () => root.render(React.createElement(P.HubSpotStagedQueue, { summary: reread, clients, locale: "zh", refresh: () => {}, view: "ignored", onViewChange: (next: string) => { changes.push(next); } })));
+    await flush();
+    assert.equal(calls.length, 1);
     // The page moves the view (as the status-bar entry does); the queue follows, and reports a click on its own control.
     await React.act(async () => root.render(queue("waiting")));
     await flush();
@@ -1421,6 +1448,12 @@ describe("plan v3 · completing staged Projects, company review and company sett
     assert.deepEqual(rows.map(row => row.querySelectorAll(".hs-row-actions > *").length), [2, 2], "main slot + set aside, in every row");
     assert.deepEqual(rows.map(row => row.querySelector(".hs-row-main")!.textContent), ["补齐项目资料", "等待处理"]);
     assert.match(rows[1].querySelector(".hs-queue-reason")!.textContent ?? "", /HubSpot 阶段恢复为规划中或执行中后自动处理/);
+    // A staged row that already has a customer is not part of this queue (the counts do not count it, and it could not be
+    // set aside): it is neither listed nor counted here.
+    const owned = { ...panelSummary([staged({ id: "a" }), staged({ id: "z", clientId: "c-fitmi", name: "Has a customer" })]), stagedCounts: { waiting: 1, dismissed: 0 } };
+    await render(React.createElement(P.HubSpotStagedQueue, { summary: owned, clients, locale: "zh", refresh: () => {} }));
+    assert.deepEqual([P.hubspotQueueView(owned)!.staged.map(item => item.id), document.querySelectorAll(".hs-queue-table tbody tr").length], [["a"], 1]);
+    assert.doesNotMatch(text(), /Has a customer/);
     // No reminder when nothing waits; sales never get one.
     await render(React.createElement(P.HubSpotIntakePanel, { summary, locale: "zh", refresh: () => {}, queue: { waiting: 0, onOpen: () => {} } }));
     assert.equal(button(/去处理/), undefined);

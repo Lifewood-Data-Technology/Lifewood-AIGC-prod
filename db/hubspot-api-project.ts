@@ -50,8 +50,10 @@ const linkRevision=(input:Record<string,unknown>) => {
 const projectNameOf=(link:RowDataPacket) => {
   try {const name=JSON.parse(String(link.raw_snapshot_json))?.properties?.hs_name;return typeof name==="string" && name ? name : null} catch {return null}
 };
-/** As for completing a staged Project: the connection must be on, and the link must belong to it. */
+/** As for completing a staged Project: the connection must be on, and the link must belong to it. The Project queue
+ * exists only while HubSpot Projects are the intake unit, as in the workspace summary. */
 async function liveConnection(c:PoolConnection,config:HubSpotConfig,link:RowDataPacket) {
+  if(config.intakeUnit!=="project") throw new PublicError("HubSpot Project intake is off.",503,"HUBSPOT_UNAVAILABLE");
   const conn=await hsConnection(c,config);
   if(conn.mode==="off") throw new PublicError("HubSpot is disabled.",503,"HUBSPOT_UNAVAILABLE");
   if(link.connection_id!==conn.id) throw conflict();
