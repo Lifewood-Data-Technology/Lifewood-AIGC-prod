@@ -47,7 +47,7 @@ import { AssetPager, AssetReadStatus, useAssetPage, useLibrarySearch, useAssetLi
 import { assetPageSize, assetPageUrl, type AssetRowsPage, type AssetMemberPage, type SharedAssetPage } from "../lib/asset-library-page";
 import { FileDataBoundary, FileReadNotice, PlatformFilesContext, useFileRead } from "./PlatformFileData";
 import { PlatformFilesCache, FileReadError, type FileDetails, type DirectoryPage, type FolderPage } from "../lib/platform-files-cache";
-import { coreSyncReader, WorkbenchPoll, WorkspaceScope } from "../lib/platform-sync";
+import { coreSyncReader, heldScope, scopeOnlyWidened, WorkbenchPoll, WorkspaceScope, type HeldScope } from "../lib/platform-sync";
 import { withoutDeletedProjects } from "../lib/confirmed-project-deletion";
 import ProjectManagementWorkspace, { ProjectModal, ProjectFileActions, type PMListLocation } from "./ProjectManagementWorkspace";
 import { VideoAspect } from "./VideoAspect";
@@ -639,6 +639,9 @@ const sessionIdleTimeoutMs = 30 * 60_000;
 const PLATFORM_HEADERS_TIMEOUT_MS = 15_000;
 const PLATFORM_BODY_TIMEOUT_MS = 120_000;
 const SCOPE_CHANGED_ABORT = "workspace-scope-changed";
+/** 2026-12-10: after this person's own action asks for a refresh, a changed scope is first checked for "only gained records". */
+const OWN_REFRESH_WINDOW_MS = 10_000;
+const SCOPE_DETAIL_TIMEOUT_MS = 3_000;
 const sessionNotice = sessionExitNotice;
 
 const recordSessionActivity = () => {
@@ -4864,6 +4867,14 @@ function salesBriefClients(platform: Pick<Platform, "account" | "permissions" | 
   return platform.clients.filter(client => client.status !== "Disabled" && client.owner_email === platform.account.email);
 }
 
+/** The main button of the PM intake page, also quoted by the hints above it. */
+function requestAcceptLabel(locale: Locale, selected: Row | null | undefined, planningOnly: boolean) {
+  const acceptRequestLabel = locale === "zh"
+    ? (selected?.project_id ? "受理需求并更新项目与任务" : "受理需求并创建项目与视频任务")
+    : (selected?.project_id ? "Accept & update project and tasks" : "Accept & create project and video tasks");
+  // 2026-12-10: with "plan videos later" the acceptance creates the project only, and the button says so.
+  return planningOnly ? (locale === "zh" ? "受理需求并创建项目" : "Accept & create project") : acceptRequestLabel;
+}
 export function ProjectRequestsPage({
   platform,
   locale,
@@ -4958,9 +4969,6 @@ export function ProjectRequestsPage({
   const selectedLink = selected && hubspotLinkForRequest(platform.hubspot, selected.id);
   const linkedProject = selected && platform.projects.find(project => project.id === (selected.project_id || selectedLink?.projectId));
   // One label for the sticky footer submit and the planning guidance that points to it.
-  const acceptRequestLabel = locale === "zh"
-    ? (selected?.project_id ? "受理需求并更新项目与任务" : "受理需求并创建项目与视频任务")
-    : (selected?.project_id ? "Accept & update project and tasks" : "Accept & create project and video tasks");
   const returned = (item: Row) =>
     ["rejected", "needs_supplement"].includes(s(item.status));
   const requestStatus = (value: unknown, mode?: unknown) => {
@@ -5181,6 +5189,7 @@ export function ProjectRequestsPage({
   // project. A request bound to one HubSpot Ticket still needs its language task, and a linked project keeps its videos.
   const planningOnlyAllowed = Boolean(selected) && !selected?.project_id && !selectedLink;
   const planningOnly = planningOnlyAllowed && currentPlanning.planningOnly === true;
+  const acceptRequestLabel = requestAcceptLabel(locale, selected, planningOnly);
   const planningIssue = planningOnly ? "" : videoPlanIssue(currentPlanning.videos);
   const currentDecisions = currentPlanning.analysisToken === analysisToken ? currentPlanning.decisions : {};
   const pendingPlan = pendingPlanningDrafts[planningKey];
@@ -22261,11 +22270,14 @@ function Workspace({
   locale,
   setLocale,
   logout,
+  signedInNow = false,
 }: {
   account: Account;
   locale: Locale;
   setLocale: (locale: Locale) => void;
   logout: (reason?: LogoutReason) => void;
+  /** True when this workspace follows a sign-in on this page (not a page reload of a signed-in session). */
+  signedInNow?: boolean;
 }) {
   const t =
     account.access === "production"
@@ -22315,6 +22327,21 @@ function Workspace({
   const fileSnapshot = useSyncExternalStore(filesCache.details.subscribe, filesCache.details.snapshot, filesCache.details.snapshot);
   const scopeRef = useRef(new WorkspaceScope());
   const pollingRef = useRef<WorkbenchPoll | null>(null);
+  // 2026-12-10: the scope the displayed workspace was loaded under, and when this person's own action last asked for a
+  // refresh. Together they let a scope that only gained records (a request just accepted, a project just created) refresh
+  // in place; every other scope change still clears the workspace at once.
+  const heldScopeRef = useRef<HeldScope | null>(null);
+  const ownRefreshAt = useRef(0);
+  const [workspaceShown, setWorkspaceShown] = useState(false);
+  const readScopeDetail = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const timeout = AbortSignal.timeout(SCOPE_DETAIL_TIMEOUT_MS);
+      const response = await fetch("/api/sync?view=scope-detail", { cache: "no-store", signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+      if (!response.ok) return null;
+      const body = await response.json() as { email?: string; access?: string };
+      return body.email === account.email && body.access === account.access ? heldScope(body) : null;
+    } catch { return null; }
+  }, [account.access, account.email]);
 
   const mergeNameTranslations = useCallback((rows: Row[]) => {
     setPlatform(current => current ? { ...current, nameTranslations: [
@@ -22698,7 +22725,16 @@ function Workspace({
       if (body.filesToken) filesCache.prime(body.scopeToken, body.filesToken);
       syncTokenRef.current = body.coreToken;
       setPlatform(body);
+      setWorkspaceShown(true);
       setWorkspaceError(false);
+      if (heldScopeRef.current?.token !== body.scopeToken) {
+        // The detail belongs to this snapshot only when it carries the same token and no other scope was seen since.
+        const token = body.scopeToken;
+        heldScopeRef.current = null;
+        void readScopeDetail().then(detail => {
+          if (detail?.token === token && scopeRef.current.token === token) heldScopeRef.current = detail;
+        });
+      }
       return body;
     })();
     platformRead.current = read;
@@ -22717,7 +22753,7 @@ function Workspace({
         pollingRef.current?.coreSettled();
       }
     }
-  }, [account.access, account.email, filesCache, logout]);
+  }, [account.access, account.email, filesCache, logout, readScopeDetail]);
   useEffect(() => {
     filesCache.open();
     const forgetCovers = onCoverSessionReset(() => filesCache.thumbnails.clear());
@@ -22732,7 +22768,10 @@ function Workspace({
     };
   }, [filesCache, refreshPlatform]);
   useEffect(() => {
-    if (refreshKey) void refreshPlatform().catch(() => {});
+    if (!refreshKey) return;
+    // Every refresh a person's own action asks for comes through here (the poll reads the workspace by itself).
+    ownRefreshAt.current = Date.now();
+    void refreshPlatform().catch(() => {});
   }, [refreshKey, refreshPlatform]);
   useEffect(() => {
     let current = true;
@@ -22770,11 +22809,19 @@ function Workspace({
           return;
         }
         if (!body.scopeToken || (!scopeOnly && !body.coreToken) || (includeFiles && !body.filesToken)) throw Error("Invalid sync state.");
+        // 2026-12-10: right after this person's own action, a new scope that kept every record and permission of the
+        // displayed one (it only gained records) refreshes in place. Unproven, late or failed checks clear as before.
+        let widened = false;
+        if (heldScopeRef.current && scopeRef.current.token && body.scopeToken !== scopeRef.current.token &&
+            Date.now() - ownRefreshAt.current < OWN_REFRESH_WINDOW_MS) {
+          widened = scopeOnlyWidened(heldScopeRef.current, await readScopeDetail(signal), body.scopeToken);
+          if (!current || signal.aborted) return;
+        }
         const accepted = scopeRef.current.observePoll(body.scopeToken, scopeAtStart, changed => {
           filesCache.observe(body.scopeToken, body.filesToken);
           if (changed) {
             platformController.current?.abort(SCOPE_CHANGED_ABORT);
-            setPlatform(null);
+            if (!widened) setPlatform(null);
             syncTokenRef.current = "";
           }
         });
@@ -22813,7 +22860,7 @@ function Workspace({
       window.removeEventListener('lifewood:automatic-preview',previewReady);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [account.access, account.email, filesCache, logout, refreshPlatform]);
+  }, [account.access, account.email, filesCache, logout, readScopeDetail, refreshPlatform]);
   // Only Sales has a requests menu; the PM intake queue lives inside project management (TECH_SPEC §7.1).
   const requestsNavAvailable = hubspotRequestsNavEnabled(account.access, platform?.hubspot);
   useEffect(() => {
@@ -23118,7 +23165,9 @@ function Workspace({
             else refresh();
           }}>{locale === "zh" ? "重新加载" : "Retry"}</button>
           <button className="secondary-button" onClick={() => logout()}>{locale === "zh" ? "返回登录" : "Back to sign in"}</button>
-        </section> : <span>{locale === "zh" ? "登录已成功，正在加载工作台…" : "Signed in. Loading your workspace…"}</span>}
+        </section> : <span>{workspaceShown ? (locale === "zh" ? "工作台数据已更新，正在刷新…" : "Your workspace changed. Refreshing…")
+          : signedInNow ? (locale === "zh" ? "登录已成功，正在加载工作台…" : "Signed in. Loading your workspace…")
+          : (locale === "zh" ? "正在加载工作台…" : "Loading your workspace…")}</span>}
       </div>
     );
   const openNotification = (item: Row) => {
@@ -23772,6 +23821,7 @@ function WorkbenchSession() {
   const checked = useRef(false);
   const sessionCheckId = useRef(0);
   const [accountEpoch, setAccountEpoch] = useState(0);
+  const [signedInNow, setSignedInNow] = useState(false);
   const loginPending = useRef(false);
   const loginController = useRef<AbortController | null>(null);
   const draftOwner = account?.email || "";
@@ -23825,6 +23875,7 @@ function WorkbenchSession() {
           resumeDirectUploads();
           recordSessionActivity();
           setAccountEpoch(checkId);
+          setSignedInNow(false);
           setAccount(body.account);
           purgePrivateCache();
         } else if (response.status === 401) {
@@ -23865,6 +23916,7 @@ function WorkbenchSession() {
       loginPending.current = false;
       confirmTabSession();
       setAccountEpoch(checkId);
+      setSignedInNow(true);
       setAccount(nextAccount);
       purgePrivateCache();
     };
@@ -23971,7 +24023,7 @@ function WorkbenchSession() {
     </div>}
     {account && tab.owned ? account.mustChangePassword
       ? <MandatoryPasswordChange locale={locale} onExit={changed => logout(changed ? "password-changed" : "manual")} />
-      : <DraftOwner.Provider value={account.email}><Workspace key={`${account.email}:${account.access}:${accountEpoch}`} account={account} locale={locale} setLocale={setLocale} logout={logoutForAccount} /></DraftOwner.Provider>
+      : <DraftOwner.Provider value={account.email}><Workspace key={`${account.email}:${account.access}:${accountEpoch}`} account={account} locale={locale} setLocale={setLocale} logout={logoutForAccount} signedInNow={signedInNow} /></DraftOwner.Provider>
       : <Login locale={locale} setLocale={setLocale} onLogin={login} notice={loginNotice} progress={loginProgress} />}
   </>;
 }

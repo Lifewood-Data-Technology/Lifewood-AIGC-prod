@@ -411,3 +411,14 @@ fieldset.hs-step { gap: 10px; }
   .hs-table td.hs-inline-cell { display: block; padding: 0 0 10px; }
   .hs-table td.hs-inline-cell::before { display: none; }
 }
+
+/* 2026-12-10: a staged Project can be set aside ("not handled in AIGC") and restored from the ignored list. */
+.app-shell .modal-card.hs-dialog.small:has(> .dialog-scroll-body), .modal-card.hs-dialog.small:has(> .dialog-scroll-body) { --dialog-width: 560px; --dialog-height: 440px; }
+.hs-row-actions { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.hs-quiet-button { min-height: 30px; padding: 2px 0; border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 13px; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.hs-quiet-button:hover { color: var(--text); }
+.hs-quiet-button:focus-visible, .hs-dismissed > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.hs-dismissed { display: grid; gap: 10px; }
+.hs-dismissed > summary { width: fit-content; cursor: pointer; color: var(--muted); font-size: 14px; font-weight: 600; }
+.hs-dismissed[open] > summary { margin-bottom: 10px; }
+.hs-dismissed td > small.bad { display: block; margin-top: 4px; color: var(--bad); }

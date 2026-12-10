@@ -166,6 +166,8 @@ export interface HubSpotProjectLinkSummary {
   readonly plannedDueDate?:string|null;readonly clientSource?:"mapping"|"project"|null;
   /** Staged Projects only: why it waits and what this account may do about it (plan v2 §6). */
   readonly intake?:HubSpotIntakeState;
+  /** A staged Project a PM set aside as "not handled in AIGC" (sync state history_only): the reason, who and when. */
+  readonly dismissed?:{reason:string;by:string|null;at:string|null};
   /** Plan v3 §2.3: a reviewed change of the Project's Primary company and the actions this account may take. */
   readonly companyReview?:{fromCompanyId:string|null;toCompanyId:string|null;fromCompanyName:string|null;toCompanyName:string|null;toKind:"customer"|"shared"|"deseret"|"none";toClientId:string|null;
     sameCustomer:boolean;accepted:boolean;actions:("accept_new_company"|"restore_hubspot"|"reassign_request")[]};

@@ -134,6 +134,8 @@ const eventNames: Record<string, [string, string]> = {
   "hubspot.company.delete": ["删除 HubSpot 公司对应", "HubSpot company removed"],
   "hubspot.company.import": ["导入 HubSpot 公司对应", "HubSpot companies imported"],
   "hubspot.project.complete_intake": ["补齐 HubSpot 项目资料", "HubSpot project details completed"],
+  "hubspot.project.dismiss": ["HubSpot 项目不在 AIGC 处理", "HubSpot project set aside in AIGC"],
+  "hubspot.project.restore": ["HubSpot 项目恢复到待补齐", "HubSpot project restored to the staged list"],
   "hubspot.project.accept_company": ["确认 HubSpot 项目新公司", "HubSpot project company confirmed"],
   "hubspot.project.restore_company": ["改回 HubSpot 项目公司", "HubSpot project company restored"],
   "hubspot.project.reassign_request": ["HubSpot 项目改归客户", "HubSpot project moved to customer"],

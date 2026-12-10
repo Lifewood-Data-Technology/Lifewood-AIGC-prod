@@ -10,7 +10,8 @@ export const hubspotProjectSql = {
   P08: "SELECT * FROM hubspot_project_links WHERE request_id=? FOR UPDATE",
   P09: "UPDATE hubspot_project_links SET project_id=?,sync_state='synced',revision=revision+1 WHERE id=? AND revision=? AND project_id IS NULL AND sync_state='synced'",
   P10: "SELECT * FROM hubspot_project_links WHERE connection_id=? AND client_id=? ORDER BY id",
-  P11: "SELECT * FROM hubspot_project_links WHERE connection_id=? AND client_id IS NULL AND sync_state IN ('staging','pending_review') ORDER BY id LIMIT 200",
+  /** The intake queue of a binding PM: staged and reviewed Projects, then the ones a PM set aside (2026-12-10, "not handled in AIGC"). */
+  P11: "SELECT * FROM hubspot_project_links WHERE connection_id=? AND client_id IS NULL AND (sync_state IN ('staging','pending_review') OR (sync_state='history_only' AND request_id IS NULL AND project_id IS NULL AND JSON_CONTAINS(intake_flags_json,'\"dismissed_in_aigc\"'))) ORDER BY sync_state='history_only',id LIMIT 200",
   // D-SYNC-1 §9.11 (S2–S5)
   P12: "INSERT INTO hubspot_project_links(id,connection_id,external_project_id,origin,client_id,request_id,project_id,sync_state,raw_snapshot_json,intake_flags_json,op,op_state,op_payload_json,op_next_ms) VALUES(?,?,NULL,'aigc_origin',?,NULL,?,'outbox_pending','{}','[]','project_create','pending',?,?)",
   P13: "UPDATE hubspot_project_links SET intake_flags_json=?,sync_state=?,conflict_snapshot_json=?,revision=revision+1 WHERE id=? AND revision=?",

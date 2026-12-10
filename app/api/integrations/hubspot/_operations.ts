@@ -1,7 +1,7 @@
 import { apiError, authenticatedEmail } from "../../_auth";
 import { consumeRateLimit, PublicError, readBoundedJson } from "../../../../lib/security-controls";
 import { bindTicket } from "../../../../db/hubspot-api-bind";
-import { acknowledgeProjectReview, releaseExistingTickets } from "../../../../db/hubspot-api-project";
+import { acknowledgeProjectReview, dismissStagedProject, releaseExistingTickets, restoreDismissedProject } from "../../../../db/hubspot-api-project";
 import { completeProjectIntake } from "../../../../db/hubspot-api-intake";
 import { resolveCompanyChange } from "../../../../db/hubspot-api-review";
 import { diffTicket, resolveTicket, uncertainJobs } from "../../../../db/hubspot-api-diff";
@@ -10,10 +10,10 @@ import { env } from "../../../../runtime/node-environment";
 import { adjudicateHubSpotNonApplication, readHubSpotApproverKeys } from "../../../../db/hubspot-policy";
 import { getHubSpotConfig, readHubSpotProjectLive, reconcileHubSpotLink, refreshStoredCompanyClients, requestHubSpotSync, setHubSpotProjectPrimaryCompany } from "../../../../runtime/hubspot-sync";
 
-type Operation="sync"|"diff"|"resolve"|"lookup"|"confirm"|"uncertain"|"reconcile"|"adjudicate"|"release"|"acknowledge"|"complete"|"review";
+type Operation="sync"|"diff"|"resolve"|"lookup"|"confirm"|"uncertain"|"reconcile"|"adjudicate"|"release"|"acknowledge"|"complete"|"review"|"dismiss"|"restore";
 const validFields:Record<Operation,readonly string[]>={
   sync:[],diff:[],uncertain:[],reconcile:[],adjudicate:["proposal","approvals"],release:["revision"],acknowledge:["revision"],
-  complete:["revision","client","plannedDueDate","scope"],review:["revision","action","client"],
+  complete:["revision","client","plannedDueDate","scope"],review:["revision","action","client"],dismiss:["revision","reason"],restore:["revision"],
   lookup:["projectId","languageProjectId","ticketId","tombstoneOverrideReason"],confirm:["projectId","languageProjectId","ticketId","confirmationTicket","tombstoneOverrideReason"],
   resolve:["decision","receiptId","baseHash","remoteHash","expectedRevision","expectedPlanVersion","linkRevision"],
 };
@@ -71,6 +71,13 @@ export async function hubspotEndpoint(request:Request,op:Operation,linkId?:strin
         result=await resolveCompanyChange(actor,localId(linkId),input,{db:env.DB,config:getHubSpotConfig(),canManageCustomers:customerDecision,
           setPrimaryCompany:setHubSpotProjectPrimaryCompany,wake:requestHubSpotSync,
           createCustomer:async(c,actorEmail,customer,now)=>(await import("../../../../db/backend")).createCustomerInTransaction(c,actorEmail,customer,now)});
+        break;
+      // 2026-12-10: a staged Project is set aside in AIGC only (HubSpot is never written), or put back in the staged list.
+      case "dismiss": result=await dismissStagedProject(actor,localId(linkId),input);break;
+      case "restore":
+        result=await restoreDismissedProject(actor,localId(linkId),input);
+        // Committed: the next run re-reads the Project; a failed wake only delays that to the scheduled run.
+        await requestHubSpotSync().catch(error=>console.warn("HubSpot sync wake deferred",{error:String(error)}));
         break;
       case "lookup":
       case "confirm": result=await bindTicket(actor,input,op==="confirm");break;

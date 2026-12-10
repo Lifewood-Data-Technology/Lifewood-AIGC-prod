@@ -1238,7 +1238,66 @@ describe("plan v3 · completing staged Projects, company review and company sett
     ]));
     for (const reason of [/这个客户正在删除，删除完成或撤销后再处理/, /这个项目的工单已按旧方式受理过，不会再生成需求/, /请在 HubSpot 为项目设置主公司/,
       /HubSpot 阶段恢复为规划中或执行中后自动处理/, /待客户管理员指定负责销售/]) assert.match(text(), reason);
-    assert.equal(document.querySelectorAll(".hs-staging tbody button").length, 0);
+    // 2026-12-10: every staged row can be set aside; there is still nothing else to press.
+    assert.equal(document.querySelectorAll(".hs-staging tbody button:not(.hs-quiet-button)").length, 0);
+    assert.equal(document.querySelectorAll(".hs-staging tbody button.hs-quiet-button").length, 5);
+  });
+
+  it("sets a staged Project aside with a required reason and restores it from the ignored list", async () => {
+    const deseret = staged({ name: "额外宣传片", flags: ["deseret_confirm_required"], externalDueDate: "2026-12-20", companyId: "338487480054", companyName: "Deseret Book",
+      intake: { situation: "deseret", knownClientId: "c-fitmi", salesEmail: "sunny@example.test", suggestedSalesEmail: null, needsDue: false, canComplete: true, canRemember: false, shared: false } });
+    routes["POST /api/integrations/hubspot/project-links/pl1/dismiss"] = () => ({ status: 200, body: { linkId: "pl1", revision: 4, syncState: "history_only" } });
+    let refreshed = 0;
+    await render(panel([deseret], { refresh: () => { refreshed += 1; } }));
+    assert.ok(button("确认归入 Deseret Book"), "the existing action stays");
+    assert.equal(document.querySelector(".hs-dismissed"), null, "no ignored list while nothing was set aside");
+    await click("不在 AIGC 处理");
+    assert.match(dialog()!.textContent ?? "", /额外宣传片 · HubSpot #931200000102/);
+    assert.match(dialog()!.textContent ?? "", /只从 AIGC 待补齐列表移出，不会修改或删除 HubSpot 里的项目。/);
+    const confirm = button("确认移出", dialog()!)!;
+    assert.equal(confirm.disabled, true);
+    assert.match(dialog()!.textContent ?? "", /还需：填写原因/);
+    const reason = dialog()!.querySelector<HTMLTextAreaElement>("textarea")!;
+    assert.equal(reason.maxLength, 200);
+    await setValue(reason, "   ");
+    assert.equal(button("确认移出", dialog()!)!.disabled, true, "blank text is not a reason");
+    assert.equal(calls.length, 0);
+    await setValue(reason, " 测试项目，线下处理 ");
+    await click("确认移出");
+    assert.deepEqual(calls.map(call => [call.method, call.url, call.body]), [["POST", "/api/integrations/hubspot/project-links/pl1/dismiss", { revision: 3, reason: "测试项目，线下处理" }]]);
+    assert.equal(dialog(), null);
+    assert.equal(refreshed, 1);
+    assert.match(text(), /“额外宣传片”已移出，可在「已忽略」中恢复。/);
+    assertHygiene("dismiss dialog");
+
+    // After the refresh the Project is listed under "已忽略" only, with its reason, and can be put back.
+    calls = [];
+    routes["POST /api/integrations/hubspot/project-links/pl1/restore"] = () => ({ status: 200, body: { linkId: "pl1", revision: 5, syncState: "staging" } });
+    const ignored = staged({ name: "额外宣传片", syncState: "history_only", revision: 4, flags: ["deseret_confirm_required", "dismissed_in_aigc"], companyId: "338487480054", companyName: "Deseret Book",
+      intake: undefined, dismissed: { reason: "测试项目，线下处理", by: "pm@example.test", at: "2026-12-10T04:00:00.000Z" } });
+    await render(panel([ignored], { refresh: () => { refreshed += 1; } }));
+    assert.match(document.querySelector(".hs-section-head h3")!.textContent ?? "", /资料待补齐的 HubSpot 项目 0/);
+    const fold = document.querySelector<HTMLDetailsElement>("details.hs-dismissed")!;
+    assert.equal(fold.open, false, "collapsed by default");
+    assert.equal(fold.querySelector("summary")!.textContent, "已忽略（1）");
+    assert.match(fold.textContent ?? "", /额外宣传片HubSpot #931200000102/);
+    assert.match(fold.textContent ?? "", /测试项目，线下处理pm@example\.test · 2026-12-10/);
+    assert.equal(button("不在 AIGC 处理"), undefined, "an ignored Project is not offered again");
+    await click("恢复到待补齐");
+    assert.deepEqual(calls.map(call => [call.method, call.url, call.body]), [["POST", "/api/integrations/hubspot/project-links/pl1/restore", { revision: 4 }]]);
+    assert.equal(refreshed, 2);
+    assert.match(text(), /“额外宣传片”已恢复到待补齐。/);
+  });
+
+  it("keeps the dismiss dialog open and names the refusal when the Project changed meanwhile", async () => {
+    routes["POST /api/integrations/hubspot/project-links/pl1/dismiss"] = () => ({ status: 409, body: { error: "The Ticket or local record changed. Reload and review.", code: "HUBSPOT_CONFLICT" } });
+    await render(panel([staged()]));
+    await click("不在 AIGC 处理");
+    await setValue(dialog()!.querySelector<HTMLTextAreaElement>("textarea")!, "重复");
+    await click("确认移出");
+    assert.ok(dialog(), "the dialog stays open");
+    assert.match(dialog()!.textContent ?? "", /没有移出/);
+    assert.match(dialog()!.textContent ?? "", /HubSpot 或本地资料刚变过，请刷新后再试。/);
   });
 
   const review = (patch: Partial<NonNullable<PL["companyReview"]>> = {}) => ({ fromCompanyId: "24019977001", toCompanyId: "24019977010", fromCompanyName: null, toCompanyName: null, toKind: "customer" as const,

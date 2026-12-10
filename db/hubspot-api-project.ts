@@ -29,6 +29,52 @@ export async function releaseExistingTickets(actor:Actor,linkId:string,input:Rec
   });
 }
 
+/** 2026-12-10: a staged HubSpot Project a PM decided not to handle in AIGC. It leaves the staged list only: the link becomes
+ * history only (sync ignores it), carries this flag and keeps the reason. HubSpot is never written. */
+export const dismissedProjectFlag="dismissed_in_aigc";
+const stagedLink=(link:RowDataPacket|undefined,revision:number) => {
+  if(!link || link.origin!=="hubspot" || !link.external_project_id) throw hidden();
+  if(link.request_id || link.project_id || link.client_id || Number(link.revision)!==revision) throw conflict();
+  return link;
+};
+const linkRevision=(input:Record<string,unknown>) => {
+  const revision=input.revision;
+  if(typeof revision!=="number" || !Number.isSafeInteger(revision) || revision<1) throw invalidField();
+  return revision;
+};
+const projectNameOf=(link:RowDataPacket) => {
+  try {const name=JSON.parse(String(link.raw_snapshot_json))?.properties?.hs_name;return typeof name==="string" && name ? name : null} catch {return null}
+};
+/** Set a staged Project aside with a short reason. Needs the same rights as completing it (a PM with the HubSpot link permission). */
+export async function dismissStagedProject(actor:Actor,linkId:string,input:Record<string,unknown>,db:HubSpotDatabase=env.DB) {
+  if(actor.role!=="project") throw forbidden();
+  const revision=linkRevision(input),reason=typeof input.reason==="string" ? input.reason.trim() : "";
+  if(!reason || reason.length>200) throw invalidField();
+  return db.transaction(async c=>{
+    await recheck(c,actor);
+    const link=stagedLink((await c.execute<RowDataPacket[]>(psql.P06,[linkId]))[0][0],revision);
+    if(link.sync_state!=="staging") throw conflict();
+    const at=new Date().toISOString();
+    one((await c.execute<ResultSetHeader>(psql.P13,[JSON.stringify([...new Set([...flags0(link),dismissedProjectFlag])]),"history_only",
+      JSON.stringify({dismissed:{reason,by:actor.email,at}}),link.id,link.revision]))[0]);
+    await audit(c,actor,"hubspot.project.dismiss",String(link.id),{externalProjectId:link.external_project_id,name:projectNameOf(link),reason});
+    return {linkId:String(link.id),revision:revision+1,syncState:"history_only"};
+  });
+}
+/** Put a Project that was set aside back in the staged list; the next sync run re-evaluates it. */
+export async function restoreDismissedProject(actor:Actor,linkId:string,input:Record<string,unknown>,db:HubSpotDatabase=env.DB) {
+  if(actor.role!=="project") throw forbidden();
+  const revision=linkRevision(input);
+  return db.transaction(async c=>{
+    await recheck(c,actor);
+    const link=stagedLink((await c.execute<RowDataPacket[]>(psql.P06,[linkId]))[0][0],revision);
+    if(link.sync_state!=="history_only" || !flags0(link).includes(dismissedProjectFlag)) throw conflict();
+    one((await c.execute<ResultSetHeader>(psql.P13,[JSON.stringify(flags0(link).filter(flag=>flag!==dismissedProjectFlag)),"staging",null,link.id,link.revision]))[0]);
+    await audit(c,actor,"hubspot.project.restore",String(link.id),{externalProjectId:link.external_project_id,name:projectNameOf(link)});
+    return {linkId:String(link.id),revision:revision+1,syncState:"staging"};
+  });
+}
+
 /** Review reasons a PM may acknowledge after checking HubSpot and the local request or project. A company change or a
  * missing local request is never acknowledged here; it needs the owner of the data to correct HubSpot first. */
 const acknowledgeable=new Set(["remote_changed_after_planning","remote_changed_after_acceptance","legacy_ticket_intake","task_added_after_completion","external_stage_changed"]);

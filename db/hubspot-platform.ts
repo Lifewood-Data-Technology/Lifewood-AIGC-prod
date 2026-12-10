@@ -72,6 +72,20 @@ async function intakeState(c:NativeReader,row:RowDataPacket,raw:{primaryCompanyI
     canRemember:canComplete && manageCustomers && Boolean(company) && !mapped && !shared};
 }
 
+const unlinkedProject=(row:RowDataPacket)=>!row.client_id && !row.request_id && !row.project_id;
+/** A staged Project with nothing left to complete in AIGC: cancelled or completed in HubSpot, archived, or no longer readable. */
+export function stagedProjectClosed(row:RowDataPacket,flags:string[],raw:{archived?:unknown}) {
+  return row.sync_state==="staging" && unlinkedProject(row) &&
+    (raw.archived===true || flags.some(flag=>flag==="external_cancelled" || flag==="external_completed" || flag==="remote_project_missing"));
+}
+/** The reason a PM gave when setting a staged Project aside ("not handled in AIGC"), with who and when. */
+function dismissedProject(row:RowDataPacket,flags:string[]):HubSpotProjectLinkSummary["dismissed"] {
+  if(row.sync_state!=="history_only" || !unlinkedProject(row) || !flags.includes("dismissed_in_aigc")) return undefined;
+  let note:{reason?:unknown;by?:unknown;at?:unknown}={};
+  try {note=JSON.parse(String(row.conflict_snapshot_json ?? "null"))?.dismissed ?? {}} catch {/* shown without a reason */}
+  return {reason:textValue(note.reason) ?? "",by:textValue(note.by),at:textValue(note.at)};
+}
+
 /** Read-only projection for the sign-off (delivery) scope: only what the delivery close card and
  * its blocking reasons need. No request link, ticket content or intake fields; never any action. */
 function deliveryLinkSummary(row:RowDataPacket):HubSpotLinkSummary {
@@ -174,6 +188,10 @@ export async function hubSpotPlatformSummary(db:HubSpotDatabase|NativeReader,act
         const flagsNow:string[]=JSON.parse(row.intake_flags_json);
         const hideRemote=flagsNow.includes("ownership_changed");
         const raw=hideRemote ? {} : JSON.parse(row.raw_snapshot_json),props=raw.properties ?? {};
+        // 2026-12-10: a staged Project that HubSpot cancelled, completed, archived or deleted leaves the list by itself.
+        // The link stays staged, so it returns when HubSpot reopens the Project.
+        if(stagedProjectClosed(row,flagsNow,raw)) continue;
+        const dismissed=dismissedProject(row,flagsNow);
         projectLinks.push({id:row.id,externalProjectId:row.external_project_id,requestId:row.request_id,projectId:row.project_id,clientId:row.client_id,
           name:textValue(props.hs_name),stage:hubspotProjectStageName(props.hs_pipeline_stage),syncState:row.sync_state,flags:JSON.parse(row.intake_flags_json),
           externalDueDate:textValue(props.hs_target_due_date),languages:textValue(props.language),
@@ -185,6 +203,7 @@ export async function hubSpotPlatformSummary(db:HubSpotDatabase|NativeReader,act
           companyId:hideRemote ? null : textValue(raw.primaryCompanyId),companyName:hideRemote ? null : textValue(raw.primaryCompanyName),
           plannedDueDate:textValue(row.planned_due_date),clientSource:row.client_source==="mapping" || row.client_source==="project" ? row.client_source : null,
           ...(row.sync_state==="staging" && !row.client_id ? {intake:await intakeState(c,row,raw,hubspotConfig,stored,actor,canBind,access.manageCustomers===true)} : {}),
+          ...(dismissed ? {dismissed} : {}),
           // The remote stays hidden after an ownership change; only a binding PM sees which company it moved to, to resolve it.
           ...(row.sync_state==="pending_review" && actor.role==="project" && canBind ? {companyReview:companyReview(row,JSON.parse(row.raw_snapshot_json),hubspotConfig,stored,actor,canBind,conn.mode==="controlled_bidirectional")} : {})});
       }

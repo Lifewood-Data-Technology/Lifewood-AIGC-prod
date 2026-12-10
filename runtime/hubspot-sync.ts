@@ -129,7 +129,8 @@ async function markMissingProject(db:HubSpotDatabase,config:HubSpotConfig,owner:
   await db.transaction(async c=>{
     const {now}=await ownedConnection(c,config,owner);
     const [link]=await hsRows(c,"SELECT * FROM hubspot_project_links WHERE id=? FOR UPDATE",linkId);
-    if(!link || link.sync_state==="paused_recycled") return;
+    // A history-only link (a legacy intake kept as history, or a Project a PM set aside) has nothing waiting on HubSpot.
+    if(!link || link.sync_state==="paused_recycled" || link.sync_state==="history_only") return;
     const flags:string[]=JSON.parse(link.intake_flags_json);
     if(flags.includes("remote_project_missing") && (link.sync_state==="pending_review" || link.sync_state==="staging")) return;
     // Unaccepted staging stays staging (nothing local depends on it); anything with local work goes to review.

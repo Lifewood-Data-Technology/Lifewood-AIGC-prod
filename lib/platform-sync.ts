@@ -122,6 +122,26 @@ export class WorkspaceScope {
   }
 }
 
+/** The scope a displayed workspace was loaded under: its token, grant and counted records (GET /api/sync?view=scope-detail). */
+export type HeldScope = {token: string; grant: string; items: ReadonlySet<string>};
+
+export function heldScope(detail: unknown): HeldScope | null {
+  const value = detail as {scopeToken?: unknown; grant?: unknown; items?: unknown} | null;
+  if (!value || typeof value.scopeToken !== "string" || !value.scopeToken || typeof value.grant !== "string" || !value.grant ||
+      !Array.isArray(value.items) || !value.items.every(item => typeof item === "string")) return null;
+  return {token: value.scopeToken, grant: value.grant, items: new Set(value.items as string[])};
+}
+
+/** True only when the observed scope is exactly `next`, nothing but its record list differs from the held scope, and every
+ * held record is still there: the scope gained records and took nothing away, so the displayed workspace holds nothing
+ * the account may no longer see. Anything else (a permission or role change, a lost record, an unreadable answer, a
+ * scope that changed again) is false, and the caller clears the workspace as before. */
+export function scopeOnlyWidened(held: HeldScope | null, next: HeldScope | null, observedToken: string) {
+  if (!held || !next || next.token !== observedToken || next.grant !== held.grant) return false;
+  for (const item of held.items) if (!next.items.has(item)) return false;
+  return true;
+}
+
 /** Polling remains available while a core download is running. Newer versions
  * are read after the active request and only the latest successful read is acknowledged. */
 export function coreSyncReader(confirmed: { current: string }, read: () => Promise<CoreSnapshot>, current: () => boolean,
