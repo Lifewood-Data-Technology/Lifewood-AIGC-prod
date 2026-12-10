@@ -444,9 +444,11 @@ fieldset.hs-step { gap: 10px; }
 .app-shell .data-list .hs-queue-ignored, .hs-queue-ignored { min-width: 680px; }
 .hs-queue-table :is(.hs-pill, .hs-stage) { white-space: normal; text-align: start; }
 .hs-queue-table td { overflow-wrap: anywhere; }
+/* Project names are shown in full (two test projects may differ only in their last words). */
+.app-shell .data-list .hs-queue-table td > strong, .hs-queue-table td > strong { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
 .hs-queue-waiting th:nth-child(1) { width: 18%; }
-.hs-queue-waiting th:nth-child(3) { width: 132px; }
-.hs-queue-waiting th:nth-child(4) { width: 124px; }
+.hs-queue-waiting th:nth-child(3) { width: 124px; }
+.hs-queue-waiting th:nth-child(4) { width: 150px; }
 .hs-queue-waiting th:nth-child(5) { width: 19%; }
 .hs-queue-ignored th:nth-child(1) { width: 28%; }
 .hs-queue-ignored th:nth-child(2) { width: 24%; }
