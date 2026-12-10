@@ -47,7 +47,7 @@ import { AssetPager, AssetReadStatus, useAssetPage, useLibrarySearch, useAssetLi
 import { assetPageSize, assetPageUrl, type AssetRowsPage, type AssetMemberPage, type SharedAssetPage } from "../lib/asset-library-page";
 import { FileDataBoundary, FileReadNotice, PlatformFilesContext, useFileRead } from "./PlatformFileData";
 import { PlatformFilesCache, FileReadError, type FileDetails, type DirectoryPage, type FolderPage } from "../lib/platform-files-cache";
-import { coreSyncReader, heldScope, scopeOnlyWidened, WorkbenchPoll, WorkspaceScope, type HeldScope } from "../lib/platform-sync";
+import { coreSyncReader, WorkbenchPoll, WorkspaceScope } from "../lib/platform-sync";
 import { withoutDeletedProjects } from "../lib/confirmed-project-deletion";
 import ProjectManagementWorkspace, { ProjectModal, ProjectFileActions, type PMListLocation } from "./ProjectManagementWorkspace";
 import { VideoAspect } from "./VideoAspect";
@@ -71,7 +71,7 @@ import { VideoPlanEditor, flattenVideoPlans, newVideoPlan, readVideoSpecDrafts, 
 import ProjectFormDialog from "./ProjectFormDialog";
 import type { HubSpotPlatformSummary } from "../lib/hubspot-contract";
 import { isDeseretIntakeRow, pmIntakeQueue, type DeseretIntakeRow } from "../lib/intake-queue";
-import { HubSpotAcceptanceScope, HubSpotBriefNotice, HubSpotCompanySettingsDialog, HubSpotIntakePanel, HubSpotLinkActions, HubSpotProjectLinks, HubSpotRequestComparison, HubSpotReviseDialog, hubspotIntakeHint, canReviseSubmitted, hubspotAcceptance, hubspotAcceptancePayload, hubspotActive, hubspotDeliveryConfirmNote, hubspotIntakeActive, hubspotSalesRequestsEnabled, hubspotLinkForRequest, hubspotProjectLinkForRequest, hubspotCompanyReviewPending, localizeHubSpotDeliveryError, hubspotRequestsNavEnabled, hubspotSanitizeText, useHubSpotDelivery, type HubSpotAcceptanceValue } from "./HubSpotPanels";
+import { HubSpotAcceptanceScope, HubSpotBriefNotice, HubSpotCompanySettingsDialog, HubSpotIntakePanel, HubSpotStagedQueue, hubspotQueueView, HubSpotLinkActions, HubSpotProjectLinks, HubSpotRequestComparison, HubSpotReviseDialog, hubspotIntakeHint, canReviseSubmitted, hubspotAcceptance, hubspotAcceptancePayload, hubspotActive, hubspotDeliveryConfirmNote, hubspotIntakeActive, hubspotSalesRequestsEnabled, hubspotLinkForRequest, hubspotProjectLinkForRequest, hubspotCompanyReviewPending, localizeHubSpotDeliveryError, hubspotRequestsNavEnabled, hubspotSanitizeText, useHubSpotDelivery, type HubSpotAcceptanceValue } from "./HubSpotPanels";
 import { type ProgressTask } from "./UploadProgressDialog";
 import { uploadErrorForStaff } from "../lib/production-workspace-errors";
 import UploadFeedback from "./UploadFeedback";
@@ -639,9 +639,6 @@ const sessionIdleTimeoutMs = 30 * 60_000;
 const PLATFORM_HEADERS_TIMEOUT_MS = 15_000;
 const PLATFORM_BODY_TIMEOUT_MS = 120_000;
 const SCOPE_CHANGED_ABORT = "workspace-scope-changed";
-/** 2026-12-10: after this person's own action asks for a refresh, a changed scope is first checked for "only gained records". */
-const OWN_REFRESH_WINDOW_MS = 10_000;
-const SCOPE_DETAIL_TIMEOUT_MS = 3_000;
 const sessionNotice = sessionExitNotice;
 
 const recordSessionActivity = () => {
@@ -5005,7 +5002,7 @@ export function ProjectRequestsPage({
   };
   const matchesTab = (item: Row) =>
     tab === "all" ||
-    (tab === "submitted" && item.status === "submitted") ||
+    ((tab === "submitted" || tab === "hubspot") && item.status === "submitted") ||
     (tab === "supplement" && returned(item)) ||
     (tab === "accepted" && item.status === "accepted");
   const requestLanguageCodes = (item: Row) => {
@@ -5500,9 +5497,15 @@ export function ProjectRequestsPage({
     en: sales ? "Accepted requests" : "Accepted archive",
     count: counts.accepted,
   };
+  // 2026-12-11: what HubSpot holds back (Projects to complete, the ones set aside, unlinked Tickets) is a tab of the PM's
+  // request queue, next to the requests that are ready, instead of tables above them.
+  const hubspotQueue = sales ? null : hubspotQueueView(platform.hubspot);
+  const hubspotTab = hubspotQueue && (platform.hubspot?.stagedCounts || hubspotQueue.staged.length + hubspotQueue.dismissed.length + hubspotQueue.tickets > 0)
+    ? { id: "hubspot", zh: "HubSpot 待补齐", en: "HubSpot to complete", count: hubspotQueue.waiting } : null;
+  const hubspotOpen = tab === "hubspot" && Boolean(hubspotTab);
   const tabs = sales
     ? [allTab, submittedTab, supplementTab, acceptedTab]
-    : [submittedTab, supplementTab, acceptedTab, allTab];
+    : [submittedTab, ...(hubspotTab ? [hubspotTab] : []), supplementTab, acceptedTab, allTab];
   const summaryCards = [
     sales ? { ...submittedTab, zh: "待负责人受理", en: "Awaiting PM review" } : submittedTab,
     supplementTab,
@@ -5528,8 +5531,8 @@ export function ProjectRequestsPage({
             (locale === "zh" ? "需求已提交给项目负责人。" : "Request submitted to the project manager."));
           return true;
         }} />}
-      <HubSpotIntakePanel summary={platform.hubspot} clients={platform.clients} locale={locale} refresh={refresh} localize={message => localizedError(message, locale)} showStaging={!sales}
-        salesOwners={platform.team.filter(account => account.access_group === "client" && account.status === "active")} canCreateCustomer={platform.account.access === "project" && Boolean(platform.permissions["customers.manage"])} />
+      <HubSpotIntakePanel summary={platform.hubspot} locale={locale} refresh={refresh} localize={message => localizedError(message, locale)}
+        queue={hubspotTab ? { waiting: hubspotTab.count, onOpen: () => setTab("hubspot") } : undefined} />
       <section className="request-summary-grid">
         {summaryCards.map(card => (
           <article key={card.id}>
@@ -5548,14 +5551,14 @@ export function ProjectRequestsPage({
               ? "客户需求队列"
               : "Customer request queue"
         }
-        meta={`${visible.length}`}
+        meta={`${hubspotOpen && hubspotTab ? hubspotTab.count : visible.length}`}
       >
         <div className="task-tabs list-status-tabs request-status-tabs">
           {tabs.map((item) => (
             <button
               key={item.id}
-              className={tab === item.id ? "active" : ""}
-              aria-pressed={tab === item.id}
+              className={(hubspotOpen ? item.id === "hubspot" : tab === item.id || (tab === "hubspot" && item.id === "submitted")) ? "active" : ""}
+              aria-pressed={hubspotOpen ? item.id === "hubspot" : tab === item.id || (tab === "hubspot" && item.id === "submitted")}
               onClick={() => setTab(item.id)}
             >
               {locale === "zh" ? item.zh : item.en}
@@ -5563,6 +5566,8 @@ export function ProjectRequestsPage({
             </button>
           ))}
         </div>
+        {hubspotOpen ? <HubSpotStagedQueue summary={platform.hubspot} clients={platform.clients} locale={locale} refresh={refresh} localize={message => localizedError(message, locale)}
+          salesOwners={platform.team.filter(account => account.access_group === "client" && account.status === "active")} canCreateCustomer={platform.account.access === "project" && Boolean(platform.permissions["customers.manage"])} /> : <>
         <div className="crm-toolbar request-toolbar filter-group">
           <FilterGroupHeading locale={locale} />
           <div className="crm-toolbar-row request-toolbar-row list-query-controls">
@@ -5813,6 +5818,7 @@ export function ProjectRequestsPage({
           </table>
         </DataListTable>
         {!visible.length && (tab !== "all" || query || clientFilter || salesFilter || languageFilter || dueFilter) ? <Empty locale={locale} /> : null}
+        </>}
       </Panel>
       {reviseRequest && hubspotLinkForRequest(platform.hubspot, reviseRequest.id) ? <HubSpotReviseDialog request={reviseRequest} link={hubspotLinkForRequest(platform.hubspot, reviseRequest.id)!} locale={locale}
         act={async (action, payload) => { const ok = await act(action, payload); if (ok) toast(locale === "zh" ? "修订已提交，等待项目负责人受理。" : "Revision submitted for project manager review."); return ok; }} onClose={() => setReviseRequest(null)} /> : null}
@@ -22327,21 +22333,8 @@ function Workspace({
   const fileSnapshot = useSyncExternalStore(filesCache.details.subscribe, filesCache.details.snapshot, filesCache.details.snapshot);
   const scopeRef = useRef(new WorkspaceScope());
   const pollingRef = useRef<WorkbenchPoll | null>(null);
-  // 2026-12-10: the scope the displayed workspace was loaded under, and when this person's own action last asked for a
-  // refresh. Together they let a scope that only gained records (a request just accepted, a project just created) refresh
-  // in place; every other scope change still clears the workspace at once.
-  const heldScopeRef = useRef<HeldScope | null>(null);
-  const ownRefreshAt = useRef(0);
+  // 2026-12-10: once a workspace has been shown, a full reload says "refreshing", never "signed in".
   const [workspaceShown, setWorkspaceShown] = useState(false);
-  const readScopeDetail = useCallback(async (signal?: AbortSignal) => {
-    try {
-      const timeout = AbortSignal.timeout(SCOPE_DETAIL_TIMEOUT_MS);
-      const response = await fetch("/api/sync?view=scope-detail", { cache: "no-store", signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
-      if (!response.ok) return null;
-      const body = await response.json() as { email?: string; access?: string };
-      return body.email === account.email && body.access === account.access ? heldScope(body) : null;
-    } catch { return null; }
-  }, [account.access, account.email]);
 
   const mergeNameTranslations = useCallback((rows: Row[]) => {
     setPlatform(current => current ? { ...current, nameTranslations: [
@@ -22727,14 +22720,6 @@ function Workspace({
       setPlatform(body);
       setWorkspaceShown(true);
       setWorkspaceError(false);
-      if (heldScopeRef.current?.token !== body.scopeToken) {
-        // The detail belongs to this snapshot only when it carries the same token and no other scope was seen since.
-        const token = body.scopeToken;
-        heldScopeRef.current = null;
-        void readScopeDetail().then(detail => {
-          if (detail?.token === token && scopeRef.current.token === token) heldScopeRef.current = detail;
-        });
-      }
       return body;
     })();
     platformRead.current = read;
@@ -22753,7 +22738,7 @@ function Workspace({
         pollingRef.current?.coreSettled();
       }
     }
-  }, [account.access, account.email, filesCache, logout, readScopeDetail]);
+  }, [account.access, account.email, filesCache, logout]);
   useEffect(() => {
     filesCache.open();
     const forgetCovers = onCoverSessionReset(() => filesCache.thumbnails.clear());
@@ -22768,10 +22753,7 @@ function Workspace({
     };
   }, [filesCache, refreshPlatform]);
   useEffect(() => {
-    if (!refreshKey) return;
-    // Every refresh a person's own action asks for comes through here (the poll reads the workspace by itself).
-    ownRefreshAt.current = Date.now();
-    void refreshPlatform().catch(() => {});
+    if (refreshKey) void refreshPlatform().catch(() => {});
   }, [refreshKey, refreshPlatform]);
   useEffect(() => {
     let current = true;
@@ -22809,19 +22791,11 @@ function Workspace({
           return;
         }
         if (!body.scopeToken || (!scopeOnly && !body.coreToken) || (includeFiles && !body.filesToken)) throw Error("Invalid sync state.");
-        // 2026-12-10: right after this person's own action, a new scope that kept every record and permission of the
-        // displayed one (it only gained records) refreshes in place. Unproven, late or failed checks clear as before.
-        let widened = false;
-        if (heldScopeRef.current && scopeRef.current.token && body.scopeToken !== scopeRef.current.token &&
-            Date.now() - ownRefreshAt.current < OWN_REFRESH_WINDOW_MS) {
-          widened = scopeOnlyWidened(heldScopeRef.current, await readScopeDetail(signal), body.scopeToken);
-          if (!current || signal.aborted) return;
-        }
         const accepted = scopeRef.current.observePoll(body.scopeToken, scopeAtStart, changed => {
           filesCache.observe(body.scopeToken, body.filesToken);
           if (changed) {
             platformController.current?.abort(SCOPE_CHANGED_ABORT);
-            if (!widened) setPlatform(null);
+            setPlatform(null);
             syncTokenRef.current = "";
           }
         });
@@ -22860,7 +22834,7 @@ function Workspace({
       window.removeEventListener('lifewood:automatic-preview',previewReady);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [account.access, account.email, filesCache, logout, readScopeDetail, refreshPlatform]);
+  }, [account.access, account.email, filesCache, logout, refreshPlatform]);
   // Only Sales has a requests menu; the PM intake queue lives inside project management (TECH_SPEC §7.1).
   const requestsNavAvailable = hubspotRequestsNavEnabled(account.access, platform?.hubspot);
   useEffect(() => {

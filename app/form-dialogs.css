@@ -85,3 +85,8 @@ html:has(.project-form-dialog[open]), body:has(.project-form-dialog[open]) { ove
 /* Iteration A (2026-12-10): "plan videos later" on the request planning section. */
 .request-planning .project-planning-toggle { display: flex; flex-direction: row; align-items: center; gap: 8px; font-weight: 600; }
 .request-planning .project-planning-toggle input { width: 16px; height: 16px; flex: none; margin: 0; accent-color: var(--accent); }
+/* 2026-12-11: language chips inside a spec row are tighter (two specs fit with less scrolling). */
+.app-shell .modal-grid .video-spec-row .video-language-picker > div, .pm-modal form .video-spec-row .video-language-picker > div { gap: 6px; margin-top: 4px; }
+.app-shell .modal-grid .video-spec-row .video-language-picker > div { grid-template-columns: repeat(auto-fit, minmax(min(136px, 100%), 1fr)); }
+.app-shell .modal-grid .video-spec-row .video-language-picker label, .pm-modal form .video-spec-row .video-language-picker label { min-height: 36px; padding: 5px 10px; }
+.video-spec-row { gap: 8px; padding: 10px 12px 12px; }

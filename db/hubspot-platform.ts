@@ -73,9 +73,10 @@ async function intakeState(c:NativeReader,row:RowDataPacket,raw:{primaryCompanyI
 }
 
 const unlinkedProject=(row:RowDataPacket)=>!row.client_id && !row.request_id && !row.project_id;
-/** A staged Project with nothing left to complete in AIGC: cancelled or completed in HubSpot, archived, or no longer readable. */
+/** A staged or reviewed Project with no customer, request or project, and nothing left to do in AIGC: cancelled or completed
+ * in HubSpot, archived, or gone. Mirrors the SQL of P11, which leaves these out before its limit. */
 export function stagedProjectClosed(row:RowDataPacket,flags:string[],raw:{archived?:unknown}) {
-  return row.sync_state==="staging" && unlinkedProject(row) &&
+  return (row.sync_state==="staging" || row.sync_state==="pending_review") && unlinkedProject(row) &&
     (raw.archived===true || flags.some(flag=>flag==="external_cancelled" || flag==="external_completed" || flag==="remote_project_missing"));
 }
 /** The reason a PM gave when setting a staged Project aside ("not handled in AIGC"), with who and when. */
@@ -174,13 +175,18 @@ export async function hubSpotPlatformSummary(db:HubSpotDatabase|NativeReader,act
     // Ticket intake mode reads nothing from 0015 and keeps its summary unchanged.
     const projectMode=Boolean(config && "intakeUnit" in config && config.intakeUnit==="project");
     const projectLinks:HubSpotProjectLinkSummary[]=[];
+    let projectQueue:HubSpotPlatformSummary["stagedCounts"];
     if(intake && projectMode){
       const rows:RowDataPacket[]=[];
       const hubspotConfig=config as Partial<HubSpotConfig>|null;
       const [storedRows]=await c.execute<RowDataPacket[]>(psql.P51);
       const stored=new Map(storedRows.map(row=>[String(row.company_id),{kind:String(row.kind),clientId:row.client_id==null?null:String(row.client_id),name:textValue(row.company_name)}]));
       for(const id of clientIds) rows.push(...(await c.execute<RowDataPacket[]>(psql.P10,[conn.id,id]))[0]);
-      if(actor.role==="project" && canBind) rows.push(...(await c.execute<RowDataPacket[]>(psql.P11,[conn.id]))[0]);
+      if(actor.role==="project" && canBind) {
+        rows.push(...(await c.execute<RowDataPacket[]>(psql.P11,[conn.id]))[0],...(await c.execute<RowDataPacket[]>(psql.P66,[conn.id]))[0]);
+        const [[counts]]=await c.execute<RowDataPacket[]>(psql.P67,[conn.id,conn.id]);
+        projectQueue={waiting:Number(counts?.waiting ?? 0),dismissed:Number(counts?.dismissed ?? 0)};
+      }
       for(const row of rows){
         // Review #1: the same per-record business scope as requests and projects, not just the customer.
         if(!(await visibleProjectLink(c,actor,row,canBind))) continue;
@@ -216,7 +222,7 @@ export async function hubSpotPlatformSummary(db:HubSpotDatabase|NativeReader,act
     return {mode:conn.mode,completedWriteback:conn.mode==="controlled_bidirectional" && (Number(conn.outbound_milestones)&1)===1,
       createEnabled:intake && conn.mode==="controlled_bidirectional" && config?.createEnabled===true && config.uniqueRequestPropertyVerified===true &&
         !(config && "writeProjectAllowlist" in config && config.writeProjectAllowlist?.length),
-      serverBusinessDate,links,...(projectMode?{projectLinks}:{}),
+      serverBusinessDate,links,...(projectMode?{projectLinks}:{}),...(projectQueue?{stagedCounts:projectQueue}:{}),
       ...(config && "writeProjectAllowlist" in config && config.writeProjectAllowlist?.length ? {writeProjects:config.writeProjectAllowlist.filter(id=>links.some(link=>link.projectId===id))} : {}),actions:!intake?[]:actor.role==="project" && canBind?["sync","bind"]:["sync"],requestsAccess:intake,
       ...(config && "intakeUnit" in config && config.intakeUnit==="project" ? {intakeUnit:"project" as const} : {})};
   };

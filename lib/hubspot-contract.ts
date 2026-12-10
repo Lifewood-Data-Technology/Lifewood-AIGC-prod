@@ -166,7 +166,7 @@ export interface HubSpotProjectLinkSummary {
   readonly plannedDueDate?:string|null;readonly clientSource?:"mapping"|"project"|null;
   /** Staged Projects only: why it waits and what this account may do about it (plan v2 §6). */
   readonly intake?:HubSpotIntakeState;
-  /** A staged Project a PM set aside as "not handled in AIGC" (sync state history_only): the reason, who and when. */
+  /** A Project a PM set aside as "not handled in AIGC" (sync state history_only): the reason, who and when. */
   readonly dismissed?:{reason:string;by:string|null;at:string|null};
   /** Plan v3 §2.3: a reviewed change of the Project's Primary company and the actions this account may take. */
   readonly companyReview?:{fromCompanyId:string|null;toCompanyId:string|null;fromCompanyName:string|null;toCompanyName:string|null;toKind:"customer"|"shared"|"deseret"|"none";toClientId:string|null;
@@ -199,6 +199,9 @@ export interface HubSpotPlatformSummary {
   readonly intakeUnit?:"ticket"|"project";
   /** UAT guard: when present, only these local projects (among those visible) are written to HubSpot. */
   readonly writeProjects?:string[];
+  /** For a PM with the HubSpot link permission: how many Projects wait in the staged list and how many were set aside,
+   * counted in full (each list itself carries at most 200). */
+  readonly stagedCounts?:{waiting:number;dismissed:number};
 }
 
 export interface HubSpotDiffVersions {

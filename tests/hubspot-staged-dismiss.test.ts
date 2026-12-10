@@ -1,17 +1,21 @@
-// 2026-12-10: a staged HubSpot Project can be set aside in AIGC ("not handled in AIGC") with a reason and restored; a staged
-// Project that HubSpot cancelled, completed, archived or deleted leaves the staged list by itself. HubSpot is never written.
+// 2026-12-10/11: a staged HubSpot Project can be set aside in AIGC ("not handled in AIGC") with a reason and restored; a staged
+// or reviewed Project that HubSpot cancelled, completed, archived or deleted leaves the list by itself. HubSpot is never
+// written, and restoring reads that one Project instead of starting a sync run.
+// The statements P11/P66/P67 (order, limit, the "closed" rule) run against a real MySQL in tests/hubspot-mysql-isolated.mjs;
+// the in-memory stand-in here only feeds the code around them.
 import test from "node:test";
 import assert from "node:assert/strict";
 import type {PoolConnection} from "mysql2/promise";
 import {hubspotSql as sql} from "../db/hubspot-sql.ts";
-import type {HubSpotConfig} from "../db/hubspot-integration.ts";
+import {projectTakenIn,type HubSpotConfig} from "../db/hubspot-integration.ts";
 import {hubspotProjectSql as psql,ingestHubSpotProject,type HubSpotProject} from "../db/hubspot-project.ts";
 import {dismissStagedProject,dismissedProjectFlag,restoreDismissedProject} from "../db/hubspot-api-project.ts";
 import {hubSpotPlatformSummary,stagedProjectClosed} from "../db/hubspot-platform.ts";
 import {pollProjects} from "../runtime/hubspot-sync.ts";
+import {createHubSpotTransport} from "../runtime/hubspot-transport.ts";
 import {hubspotProjectPipelineId,hubspotProjectStageIds} from "../lib/hubspot-contract.ts";
 
-const config:HubSpotConfig={portalId:"700",pipelineId:"31",timeZone:"Asia/Shanghai",companyClients:{},ownerEmails:{},
+const config:HubSpotConfig={portalId:"700",pipelineId:"31",timeZone:"Asia/Shanghai",companyClients:{"22":"client"},ownerEmails:{},
   intakeUnit:"project",projectPipelineId:hubspotProjectPipelineId,deseretCompanyId:"338487480054",deseretClientId:"deseret"};
 const now=Date.parse("2026-12-10T04:00:00.000Z");
 let clock=0;
@@ -23,25 +27,32 @@ function project(overrides:Record<string,string|null>={},rest:Partial<HubSpotPro
 }
 type Row=Record<string,unknown>;
 const pm={email:"pm@lifewood.com",role:"project" as const,guards:[{sql:"1=1",values:[]}]} as never;
-/** In-memory Project links. Unknown statements fail loudly, so a write to anything else would be noticed. */
-function fakeDb() {
-  const links:Row[]=[],writes:string[]=[],audits:unknown[][]=[];
+const flagsIn=(row:Row)=>JSON.parse(String(row.intake_flags_json)) as string[];
+const closedRow=(l:Row)=>l.request_id==null && l.project_id==null && (flagsIn(l).some(flag=>["external_cancelled","external_completed","remote_project_missing"].includes(flag)) ||
+  JSON.parse(String(l.raw_snapshot_json)).archived===true);
+/** In-memory Project links. Unknown statements fail loudly, so a write to anything else is noticed. */
+function fakeDb(opts:{mode?:string}={}) {
+  const links:Row[]=[],writes:string[]=[],audits:unknown[][]=[],state={mode:opts.mode ?? "controlled_bidirectional"};
   let cursor="{}";
+  const waiting=()=>links.filter(l=>l.client_id==null && ["staging","pending_review"].includes(String(l.sync_state)) && !closedRow(l));
+  const dismissed=()=>links.filter(l=>l.client_id==null && l.request_id==null && l.project_id==null && l.sync_state==="history_only" && flagsIn(l).includes("dismissed_in_aigc"));
   const c={
     async query() {return [[]]},
     async execute(statement:string,args:unknown[]=[]) {
       const read=statement.replace(/ FOR UPDATE$/,"");
-      if(read===sql.C01.replace(/ FOR UPDATE$/,"")) return [[{id:"conn",mode:"controlled_bidirectional",portal_id:"700",pipeline_id:"31",lease_owner:"lease",lease_until_ms:now+60000,project_cursor_json:cursor,outbound_milestones:1}]];
+      if(read===sql.C01.replace(/ FOR UPDATE$/,"")) return [[{id:"conn",mode:state.mode,portal_id:"700",pipeline_id:"31",lease_owner:"lease",lease_until_ms:now+60000,project_cursor_json:cursor,outbound_milestones:1}]];
       if(statement===sql.K01) return [[{now_ms:now}]];
       if(statement.startsWith("SELECT 1 AS ok")) return [[{ok:1}]];
       if(statement===psql.P01) return [links.filter(l=>l.external_project_id===args[1])];
       if(statement===psql.P06 || statement==="SELECT * FROM hubspot_project_links WHERE id=? FOR UPDATE") return [links.filter(l=>l.id===args[0])];
-      if(statement===psql.P11) return [links.filter(l=>l.client_id==null && (["staging","pending_review"].includes(String(l.sync_state)) ||
-        (l.sync_state==="history_only" && (JSON.parse(String(l.intake_flags_json)) as string[]).includes("dismissed_in_aigc"))))];
+      if(statement===psql.P11) return [waiting().slice(0,200)];
+      if(statement===psql.P66) return [dismissed().slice(0,200)];
+      if(statement===psql.P67) return [[{waiting:waiting().length,dismissed:dismissed().length}]];
       if(statement===psql.P31 || statement===psql.P51) return [[]];
-      if(statement===sql.B06) return [args[0]==="deseret" ? [{id:"deseret",owner_email:"sales"}] : []];
-      if(statement.startsWith("SELECT id,owner_email FROM clients")) return [args[0]==="deseret" ? [{id:"deseret",owner_email:"sales"}] : []];
+      if(statement===sql.B06) return [["deseret","client"].includes(String(args[0])) ? [{id:args[0],owner_email:"sales"}] : []];
+      if(statement.startsWith("SELECT id,owner_email FROM clients")) return [["deseret","client"].includes(String(args[0])) ? [{id:args[0],owner_email:"sales"}] : []];
       if(statement.startsWith("SELECT email FROM accounts")) return [[{email:args[0]}]];
+      if(statement.startsWith("SELECT account.email")) return [[{email:"pm-a"}]];
       if(statement.startsWith("SELECT 1 AS locked") || statement.startsWith("SELECT 1 FROM business_deletion_locks")) return [[]];
       if(statement.startsWith("SELECT id,external_project_id FROM hubspot_project_links")) return [links.filter(l=>String(l.id)>String(args[1]) && l.sync_state!=="paused_recycled").map(l=>({id:l.id,external_project_id:l.external_project_id}))];
       if(statement.startsWith("SELECT")) throw Error("Unexpected read: "+statement);
@@ -68,7 +79,10 @@ function fakeDb() {
     },
   } as unknown as PoolConnection;
   const db={transaction:<T>(fn:(conn:PoolConnection)=>Promise<T>)=>fn(c)};
-  return {db,c,links,writes,audits};
+  const reads:string[]=[];
+  /** What the restore reads: this one Project, or the failure the test sets. */
+  const deps=(live?:HubSpotProject|Error)=>({db,config,readProject:async(id:string)=>{reads.push(id);if(!live || live instanceof Error) throw live ?? Error("unset");return live}});
+  return {db,c,links,writes,audits,state,reads,deps};
 }
 async function staged(f:ReturnType<typeof fakeDb>,p:HubSpotProject=project()) {
   assert.equal(await ingestHubSpotProject(f.db,config,"lease",p),"staged");
@@ -76,121 +90,232 @@ async function staged(f:ReturnType<typeof fakeDb>,p:HubSpotProject=project()) {
 }
 const rejects=(status:number)=>(error:{status?:number})=>error.status===status;
 /** Review flags in a stable order, without the language default every English Project carries. */
-const flagsOf=(link:Row)=>(JSON.parse(String(link.intake_flags_json)) as string[]).filter(flag=>flag!=="default_region_assumed").sort();
-const summary=async(f:ReturnType<typeof fakeDb>,canBind=true)=>(await hubSpotPlatformSummary(f.c as never,pm,[],canBind,config,{intake:true,manageCustomers:true})).projectLinks ?? [];
+const flagsOf=(link:Row)=>flagsIn(link).filter(flag=>flag!=="default_region_assumed").sort();
+const kinds=(statements:string[])=>statements.map(statement=>statement===psql.P13 ? "P13" : statement===psql.P03 ? "P03" : statement.includes("INTO audit_logs") ? "audit" : statement);
+const gone=()=>Object.assign(Error("gone"),{status:404,projectMissing:true});
+const summary=async(f:ReturnType<typeof fakeDb>,canBind=true)=>hubSpotPlatformSummary(f.c as never,pm,[],canBind,config,{intake:true,manageCustomers:true});
+const dismiss=async(f:ReturnType<typeof fakeDb>,link:Row,reason="重复项目")=>dismissStagedProject(pm,String(link.id),{revision:link.revision,reason},f.deps());
 
 test("a Deseret Project made by hand is set aside with a reason: history only, audited, HubSpot untouched",async()=>{
   const f=fakeDb(),link=await staged(f);
   assert.deepEqual(flagsOf(link),["deseret_confirm_required"]);
   const before=f.writes.length;
-  const result=await dismissStagedProject(pm,String(link.id),{revision:link.revision,reason:"  测试项目，线下处理  "},f.db);
+  const result=await dismissStagedProject(pm,String(link.id),{revision:link.revision,reason:"  测试项目，线下处理  "},f.deps());
   assert.deepEqual(result,{linkId:link.id,revision:2,syncState:"history_only"});
   assert.equal(link.sync_state,"history_only");
   assert.deepEqual(flagsOf(link),["deseret_confirm_required",dismissedProjectFlag].sort());
   const note=JSON.parse(String(link.conflict_snapshot_json)).dismissed;
   assert.deepEqual({reason:note.reason,by:note.by,time:Number.isFinite(Date.parse(note.at))},{reason:"测试项目，线下处理",by:"pm@lifewood.com",time:true});
-  // Exactly one link update and one audit row; nothing else is written anywhere.
-  assert.deepEqual(f.writes.slice(before).map(statement=>statement===psql.P13 ? "P13" : statement.includes("INTO audit_logs") ? "audit" : statement),["P13","audit"]);
+  // Exactly one link update and one audit row; nothing is read from or written to HubSpot.
+  assert.deepEqual(kinds(f.writes.slice(before)),["P13","audit"]);
+  assert.deepEqual(f.reads,[]);
   const [action,actor,subject,details]=f.audits.at(-1)!;
   assert.deepEqual([action,actor,subject],["hubspot.project.dismiss","pm@lifewood.com",link.id]);
   assert.deepEqual(JSON.parse(String(details)),{externalProjectId:"5001",name:"Extra promo",reason:"测试项目，线下处理"});
 });
 
-test("a reason is required and only a staged, unlinked Project at the shown revision is set aside",async()=>{
+test("a reason is required and only a staged, unlinked Project at the shown revision is set aside, on a live connection",async()=>{
   const f=fakeDb(),link=await staged(f);
   const id=String(link.id),revision=link.revision;
   for(const input of [{revision},{revision,reason:"   "},{revision,reason:"x".repeat(201)},{revision,reason:7},{reason:"ok"},{revision:0,reason:"ok"}])
-    await assert.rejects(()=>dismissStagedProject(pm,id,input as never,f.db),rejects(422),JSON.stringify(input));
-  await assert.rejects(()=>dismissStagedProject(pm,id,{revision:Number(revision)+1,reason:"ok"},f.db),rejects(409),"stale revision");
-  await assert.rejects(()=>dismissStagedProject(pm,"nobody",{revision,reason:"ok"},f.db),rejects(404));
-  await assert.rejects(()=>dismissStagedProject({...(pm as object),role:"client"} as never,id,{revision,reason:"ok"},f.db),rejects(403),"Sales never sets a Project aside");
-  for(const patch of [{sync_state:"pending_review"},{sync_state:"synced",request_id:"r1"},{project_id:"p1"},{client_id:"client"}]) {
+    await assert.rejects(()=>dismissStagedProject(pm,id,input as never,f.deps()),rejects(422),JSON.stringify(input));
+  await assert.rejects(()=>dismissStagedProject(pm,id,{revision:Number(revision)+1,reason:"ok"},f.deps()),rejects(409),"stale revision");
+  await assert.rejects(()=>dismissStagedProject(pm,"nobody",{revision,reason:"ok"},f.deps()),rejects(404));
+  await assert.rejects(()=>dismissStagedProject({...(pm as object),role:"client"} as never,id,{revision,reason:"ok"},f.deps()),rejects(403),"Sales never sets a Project aside");
+  for(const patch of [{sync_state:"pending_review"},{sync_state:"synced",request_id:"r1"},{project_id:"p1"},{client_id:"client"},{connection_id:"another"}]) {
     const g=fakeDb(),other=await staged(g);
     Object.assign(other,patch);
-    await assert.rejects(()=>dismissStagedProject(pm,String(other.id),{revision:other.revision,reason:"ok"},g.db),rejects(409),JSON.stringify(patch));
+    await assert.rejects(()=>dismissStagedProject(pm,String(other.id),{revision:other.revision,reason:"ok"},g.deps()),rejects(409),JSON.stringify(patch));
   }
+  // A connection that was switched off freezes the queue, as it does for completing a Project.
+  f.state.mode="off";
+  await assert.rejects(()=>dismiss(f,link),(error:{status?:number;code?:string})=>error.status===503 && error.code==="HUBSPOT_UNAVAILABLE");
+  await assert.rejects(()=>restoreDismissedProject(pm,id,{revision},f.deps(project())),rejects(409),"nothing to restore");
+  f.state.mode="controlled_bidirectional";
   assert.equal(link.sync_state,"staging");assert.equal(f.audits.length,0);
   // The permission is rechecked inside the transaction.
   const denied={...(pm as object),guards:[{sql:"1=0",values:[]}]} as never,h=fakeDb(),third=await staged(h);
   const execute=h.c.execute.bind(h.c);
   (h.c as unknown as {execute:unknown}).execute=async(statement:string,args?:unknown[])=>statement.startsWith("SELECT 1 AS ok") ? [[]] : execute(statement as never,args as never);
-  await assert.rejects(()=>dismissStagedProject(denied,String(third.id),{revision:third.revision,reason:"ok"},h.db),rejects(403));
+  await assert.rejects(()=>dismissStagedProject(denied,String(third.id),{revision:third.revision,reason:"ok"},h.deps()),rejects(403));
 });
 
-test("sync leaves a Project that was set aside alone, and restoring it returns it to the staged list for re-evaluation",async()=>{
-  const f=fakeDb(),p=project(),link=await staged(f,p);
-  await dismissStagedProject(pm,String(link.id),{revision:link.revision,reason:"重复项目"},f.db);
-  const frozen={...link};
-  // HubSpot keeps changing (even to Cancelled): the link is not touched.
-  assert.equal(await ingestHubSpotProject(f.db,config,"lease",project({hs_pipeline_stage:hubspotProjectStageIds.Cancelled})),"ignored_scope");
-  // A Project deleted in HubSpot does not turn the link back into a staged row either.
-  const transport={async page(){throw Error("unused")},async read(){throw Error("unused")},async complete(){throw Error("read-only")},
-    async projectPage() {return {ids:[],after:null}},async readProject() {throw Object.assign(Error("gone"),{status:404})}};
-  await pollProjects({opts:{db:f.db,config,transport}} as never,"lease",()=>{});
-  assert.deepEqual(link,frozen);
-  await assert.rejects(()=>restoreDismissedProject(pm,String(link.id),{revision:Number(link.revision)+1},f.db),rejects(409),"stale revision");
-  await assert.rejects(()=>restoreDismissedProject({...(pm as object),role:"client"} as never,String(link.id),{revision:link.revision},f.db),rejects(403));
-  const result=await restoreDismissedProject(pm,String(link.id),{revision:link.revision},f.db);
-  assert.deepEqual(result,{linkId:link.id,revision:3,syncState:"staging"});
-  assert.deepEqual([link.sync_state,flagsOf(link),link.conflict_snapshot_json],["staging",["deseret_confirm_required"],null]);
-  assert.deepEqual(f.audits.map(row=>row[0]),["hubspot.project.dismiss","hubspot.project.restore"]);
-  await assert.rejects(()=>restoreDismissedProject(pm,String(link.id),{revision:link.revision},f.db),rejects(409),"only a Project that was set aside is restored");
-  // The next run re-evaluates it: the stage HubSpot has now is applied.
-  assert.equal(await ingestHubSpotProject(f.db,config,"lease",project({hs_pipeline_stage:hubspotProjectStageIds["On Hold"]})),"staged");
-  assert.deepEqual(flagsOf(link),["deseret_confirm_required","external_hold"]);
-});
-
-test("a legacy intake kept as history is never restored as a staged Project",async()=>{
+test("restoring reads that one Project (never a sync run) and lists it as HubSpot has it now",async()=>{
   const f=fakeDb(),link=await staged(f);
-  Object.assign(link,{sync_state:"history_only",intake_flags_json:"[]"});
-  await assert.rejects(()=>restoreDismissedProject(pm,String(link.id),{revision:link.revision},f.db),rejects(409));
-  assert.deepEqual(await summary(f),[],"and it is not listed as ignored");
+  await dismiss(f,link);
+  // While it was ignored, HubSpot moved the Project to another company and to Execution, and gave it a Ticket.
+  const live=project({hs_name:"Extra promo v2",hs_pipeline_stage:hubspotProjectStageIds.Execution},{primaryCompanyId:"77",primaryCompanyName:"Harbor Dental",ticketIds:["9001"]});
+  const before=f.writes.length;
+  const result=await restoreDismissedProject(pm,String(link.id),{revision:link.revision},f.deps(live));
+  assert.deepEqual(result,{linkId:link.id,revision:3,syncState:"staging",listed:true});
+  assert.deepEqual(f.reads,["5001"],"one read of this Project");
+  assert.deepEqual(kinds(f.writes.slice(before)),["P03","audit"],"one link update and one audit row; no request, no notification, no cursor");
+  const raw=JSON.parse(String(link.raw_snapshot_json));
+  assert.deepEqual([link.sync_state,raw.primaryCompanyId,raw.primaryCompanyName,raw.properties.hs_name,raw.ticketIds,link.conflict_snapshot_json,link.client_id,link.request_id],
+    ["staging","77","Harbor Dental","Extra promo v2",["9001"],null,null,null]);
+  assert.deepEqual(flagsOf(link),["missing_company"],"the reason it waits is today's (no customer for company 77), not the Deseret one it had");
+  assert.equal(Number(link.remote_modified_ms),Date.parse(String(live.properties.hs_lastmodifieddate)));
+  assert.deepEqual(JSON.parse(String(f.audits.at(-1)![3])),{externalProjectId:"5001",name:"Extra promo v2",listed:true});
+  await assert.rejects(()=>restoreDismissedProject(pm,String(link.id),{revision:link.revision},f.deps(live)),rejects(409),"only a Project that was set aside is restored");
+  // The next scheduled run takes it from there, as for any staged Project.
+  assert.equal(await ingestHubSpotProject(f.db,config,"lease",project({hs_pipeline_stage:hubspotProjectStageIds["On Hold"]},{primaryCompanyId:"77"})),"staged");
+  assert.deepEqual(flagsOf(link),["external_hold","missing_company"]);
 });
 
-test("the list shows staged Projects, then the ignored ones with their reason; closed Projects leave by themselves",async()=>{
-  const f=fakeDb();
-  const waiting=await staged(f,project({hs_name:"Waiting"},{id:"5001"}));
-  const aside=await staged(f,project({hs_name:"Aside"},{id:"5002"}));
-  const cancelled=await staged(f,project({hs_name:"Cancelled later"},{id:"5003"}));
-  const completed=await staged(f,project({hs_name:"Completed later"},{id:"5004"}));
-  const held=await staged(f,project({hs_name:"On hold"},{id:"5005"}));
-  const deleted=await staged(f,project({hs_name:"Deleted later"},{id:"5006"}));
-  const archived=await staged(f,project({hs_name:"Archived later"},{id:"5007"}));
-  await dismissStagedProject(pm,String(aside.id),{revision:aside.revision,reason:"不属于 AIGC"},f.db);
-  assert.equal(await ingestHubSpotProject(f.db,config,"lease",project({hs_name:"Cancelled later",hs_pipeline_stage:hubspotProjectStageIds.Cancelled},{id:"5003"})),"staged");
-  assert.equal(await ingestHubSpotProject(f.db,config,"lease",project({hs_name:"Completed later",hs_pipeline_stage:hubspotProjectStageIds.Completed},{id:"5004"})),"staged");
-  assert.equal(await ingestHubSpotProject(f.db,config,"lease",project({hs_name:"On hold",hs_pipeline_stage:hubspotProjectStageIds["On Hold"]},{id:"5005"})),"staged");
-  assert.equal(await ingestHubSpotProject(f.db,config,"lease",project({hs_name:"Archived later"},{id:"5007",archived:true})),"staged");
+test("a Project HubSpot closed while it was ignored is restored but not listed; an unreadable HubSpot restores nothing",async()=>{
+  for(const [label,live,flag] of [
+    ["cancelled",project({hs_pipeline_stage:hubspotProjectStageIds.Cancelled}),"external_cancelled"],
+    ["completed",project({hs_pipeline_stage:hubspotProjectStageIds.Completed}),"external_completed"],
+    ["archived",project({},{archived:true}),null],
+    ["deleted",gone(),"remote_project_missing"],
+  ] as const) {
+    const f=fakeDb(),link=await staged(f);
+    await dismiss(f,link);
+    const result=await restoreDismissedProject(pm,String(link.id),{revision:link.revision},f.deps(live as never));
+    assert.deepEqual([result.syncState,result.listed,link.sync_state],["staging",false,"staging"],label);
+    if(flag) assert.ok(flagsIn(link).includes(flag),label);
+    assert.equal(flagsIn(link).includes(dismissedProjectFlag),false,label);
+    assert.equal(stagedProjectClosed(link as never,flagsIn(link),JSON.parse(String(link.raw_snapshot_json))),true,label);
+    assert.deepEqual((await summary(f)).projectLinks,[],label);
+  }
+  // Anything but "the Project itself was not found" leaves the link exactly as it was.
+  for(const failure of [Object.assign(Error("a Ticket of it was not found"),{status:404}),Object.assign(Error("boom"),{status:500}),Object.assign(Error("timeout"),{name:"TimeoutError"})]) {
+    const f=fakeDb(),link=await staged(f);
+    await dismiss(f,link);
+    const frozen={...link},writes=f.writes.length;
+    await assert.rejects(()=>restoreDismissedProject(pm,String(link.id),{revision:link.revision},f.deps(failure)),(error:{status?:number;code?:string})=>error.status===503 && error.code==="HUBSPOT_UNAVAILABLE",failure.message);
+    assert.deepEqual(link,frozen);assert.equal(f.writes.length,writes);
+  }
+  const f=fakeDb(),link=await staged(f);
+  await dismiss(f,link);
+  await assert.rejects(()=>restoreDismissedProject(pm,String(link.id),{revision:link.revision},{db:f.db,config}),rejects(503),"no way to read HubSpot");
+  await assert.rejects(()=>restoreDismissedProject(pm,String(link.id),{revision:Number(link.revision)+1},f.deps(project())),rejects(409),"stale revision");
+  await assert.rejects(()=>restoreDismissedProject({...(pm as object),role:"client"} as never,String(link.id),{revision:link.revision},f.deps(project())),rejects(403));
+  await assert.rejects(()=>restoreDismissedProject(pm,String(link.id),{revision:link.revision},f.deps(project({},{id:"5999"}))),rejects(409),"another Project answered");
+  f.state.mode="off";
+  await assert.rejects(()=>restoreDismissedProject(pm,String(link.id),{revision:link.revision},f.deps(project())),rejects(503),"connection off");
+  assert.deepEqual(f.reads.filter(id=>id==="5001").length,1,"refused before any read, except the one that returned another Project");
+});
+
+test("Project sync leaves a Project that was set aside alone, whatever HubSpot does to it",async()=>{
+  const f=fakeDb(),link=await staged(f);
+  await dismiss(f,link);
+  const frozen={...link};
+  assert.equal(await ingestHubSpotProject(f.db,config,"lease",project({hs_pipeline_stage:hubspotProjectStageIds.Cancelled})),"ignored_scope");
   const transport={async page(){throw Error("unused")},async read(){throw Error("unused")},async complete(){throw Error("read-only")},
-    async projectPage() {return {ids:[],after:null}},
-    async readProject(id:string) {if(id==="5006") throw Object.assign(Error("gone"),{status:404});return JSON.parse(String(f.links.find(l=>l.external_project_id===id)!.raw_snapshot_json)) as HubSpotProject}};
+    async projectPage() {return {ids:[],after:null}},async readProject() {throw gone()}};
   await pollProjects({opts:{db:f.db,config,transport}} as never,"lease",()=>{});
-  assert.ok(flagsOf(deleted).includes("remote_project_missing"));
-  // The links themselves stay staged: nothing is deleted, and a reopened Project comes back.
-  assert.deepEqual([cancelled,completed,deleted,archived].map(link=>link.sync_state),["staging","staging","staging","staging"]);
-  const view=await summary(f);
-  assert.deepEqual(view.map(link=>[link.name,link.syncState,Boolean(link.intake),link.dismissed?.reason ?? null]),
-    [["Waiting","staging",true,null],["Aside","history_only",false,"不属于 AIGC"],["On hold","staging",true,null]]);
-  assert.deepEqual({by:view[1].dismissed!.by,at:Number.isFinite(Date.parse(String(view[1].dismissed!.at)))},{by:"pm@lifewood.com",at:true});
-  assert.equal(waiting.sync_state,"staging");assert.equal(held.sync_state,"staging");
-  // HubSpot reopens the cancelled Project: it is listed again.
-  assert.equal(await ingestHubSpotProject(f.db,config,"lease",project({hs_name:"Cancelled later"},{id:"5003"})),"staged");
-  assert.ok((await summary(f)).some(link=>link.name==="Cancelled later"));
-  // Without the HubSpot link permission neither list is shown.
-  assert.deepEqual(await summary(f,false),[]);
+  assert.deepEqual(link,frozen,"a deleted Project does not turn the link back into a staged row");
+  // A legacy intake kept as history is not a Project that was set aside: it is neither listed nor restorable.
+  Object.assign(link,{intake_flags_json:"[]",conflict_snapshot_json:null});
+  await assert.rejects(()=>restoreDismissedProject(pm,String(link.id),{revision:link.revision},f.deps(project())),rejects(409));
+  assert.deepEqual((await summary(f)).projectLinks,[]);
 });
 
-test("only an unlinked staged row is ever treated as closed",()=>{
+test("a Project that was set aside still takes in its Tickets; a legacy history record and a tombstone do not",async()=>{
+  const f=fakeDb(),link=await staged(f);
+  assert.equal(await projectTakenIn(f.c,"conn","5001"),true,"staged");
+  await dismiss(f,link);
+  assert.equal(await projectTakenIn(f.c,"conn","5001"),true,"set aside: a Ticket arriving now is there after the restore");
+  Object.assign(link,{intake_flags_json:"[]"});
+  assert.equal(await projectTakenIn(f.c,"conn","5001"),false,"legacy history only");
+  Object.assign(link,{sync_state:"paused_recycled"});
+  assert.equal(await projectTakenIn(f.c,"conn","5001"),false,"tombstone");
+  assert.equal(await projectTakenIn(f.c,"conn","5999"),false,"unknown Project");
+});
+
+test("only the Project itself answering 404 marks it missing; a 404 from something read with it changes nothing",async()=>{
+  const f=fakeDb(),a=await staged(f,project({hs_name:"A"},{id:"5001"})),b=await staged(f,project({hs_name:"B"},{id:"5002"}));
+  const warnings:unknown[]=[],warn=console.warn;
+  console.warn=(...args:unknown[])=>{warnings.push(args)};
+  try {
+    const transport={async page(){throw Error("unused")},async read(){throw Error("unused")},async complete(){throw Error("read-only")},
+      async projectPage() {return {ids:[],after:null}},
+      async readProject(id:string) {throw id==="5001" ? gone() : Object.assign(Error("a Ticket of it was not found"),{status:404})}};
+    await pollProjects({opts:{db:f.db,config,transport}} as never,"lease",()=>{});
+  } finally {console.warn=warn;}
+  assert.ok(flagsIn(a).includes("remote_project_missing"));
+  assert.equal(flagsIn(b).includes("remote_project_missing"),false);
+  assert.equal(b.revision,1,"untouched, and the run went on");
+  assert.equal(warnings.length,1);
+  // The transport tells the two apart: the Project read (also retried as archived) versus what is read with it.
+  const json=(body:unknown,status=200)=>new Response(JSON.stringify(body),{status,headers:{"content-type":"application/json"}});
+  const send=(missing:"project"|"companies")=>(async(url:string|URL)=>{
+    const path=String(url).replace("https://api.hubapi.com","");
+    if(path==="/account-info/v3/details") return json({portalId:700});
+    if(path.startsWith("/crm/v3/objects/0-970/5001?")) return missing==="project" ? json({category:"OBJECT_NOT_FOUND"},404) : json({id:"5001",properties:{hs_name:"P"}});
+    return json({category:"OBJECT_NOT_FOUND"},404);
+  }) as typeof fetch;
+  const read=(missing:"project"|"companies")=>createHubSpotTransport(config,"token",send(missing)).readProject!("5001",AbortSignal.timeout(1000));
+  await assert.rejects(()=>read("project"),(error:{status?:number;projectMissing?:boolean})=>error.status===404 && error.projectMissing===true);
+  await assert.rejects(()=>read("companies"),(error:{projectMissing?:boolean})=>error.projectMissing===undefined,"a failed association read is never 'the Project is gone'");
+});
+
+test("archiving and un-archiving are changes even when HubSpot leaves the properties and the modification time alone",async()=>{
+  const f=fakeDb(),p=project(),link=await staged(f,p);
+  const same=(archived:boolean):HubSpotProject=>({...p,archived,properties:{...p.properties}});
+  assert.equal(await ingestHubSpotProject(f.db,config,"lease",same(false)),"ignored_echo","nothing changed");
+  assert.equal(link.revision,1);
+  assert.equal(await ingestHubSpotProject(f.db,config,"lease",same(true)),"staged");
+  assert.deepEqual([JSON.parse(String(link.raw_snapshot_json)).archived,link.revision,link.sync_state],[true,2,"staging"]);
+  assert.deepEqual((await summary(f)).projectLinks,[],"archived: out of the list");
+  assert.equal(await ingestHubSpotProject(f.db,config,"lease",same(true)),"ignored_echo","no churn while it stays archived");
+  assert.equal(await ingestHubSpotProject(f.db,config,"lease",same(false)),"staged");
+  assert.equal(JSON.parse(String(link.raw_snapshot_json)).archived,false);
+  assert.deepEqual((await summary(f)).projectLinks!.map(row=>row.name),["Extra promo"],"un-archived: back in the list");
+});
+
+test("two lists with full counts: what waits, and what was set aside; closed Projects are in neither",async()=>{
+  const f=fakeDb();
+  await staged(f,project({hs_name:"Waiting"},{id:"5001"}));
+  const aside=await staged(f,project({hs_name:"Aside"},{id:"5002"}));
+  await staged(f,project({hs_name:"Cancelled later"},{id:"5003"}));
+  await staged(f,project({hs_name:"Completed later"},{id:"5004"}));
+  await staged(f,project({hs_name:"On hold"},{id:"5005"}));
+  const deleted=await staged(f,project({hs_name:"Deleted later"},{id:"5006"}));
+  const legacy=await staged(f,project({hs_name:"Legacy closed"},{id:"5008"}));
+  const legacyOpen=await staged(f,project({hs_name:"Legacy open"},{id:"5009"}));
+  await dismiss(f,aside,"不属于 AIGC");
+  for(const [id,name,stage] of [["5003","Cancelled later","Cancelled"],["5004","Completed later","Completed"],["5005","On hold","On Hold"]] as const)
+    assert.equal(await ingestHubSpotProject(f.db,config,"lease",project({hs_name:name,hs_pipeline_stage:hubspotProjectStageIds[stage]},{id})),"staged");
+  // Two reviews of the old Ticket intake with no local record: one of them was cancelled in HubSpot since.
+  Object.assign(legacy,{sync_state:"pending_review",intake_flags_json:JSON.stringify(["legacy_ticket_intake","external_cancelled"])});
+  Object.assign(legacyOpen,{sync_state:"pending_review",intake_flags_json:JSON.stringify(["legacy_ticket_intake"])});
+  Object.assign(deleted,{intake_flags_json:JSON.stringify([...flagsIn(deleted),"remote_project_missing"])});
+  const view=await summary(f);
+  assert.deepEqual(view.projectLinks!.map(link=>[link.name,link.syncState,Boolean(link.intake),link.dismissed?.reason ?? null]),
+    [["Waiting","staging",true,null],["On hold","staging",true,null],["Legacy open","pending_review",false,null],["Aside","history_only",false,"不属于 AIGC"]]);
+  assert.deepEqual(view.stagedCounts,{waiting:3,dismissed:1});
+  const ignored=view.projectLinks!.find(link=>link.dismissed)!;
+  assert.deepEqual({by:ignored.dismissed!.by,at:Number.isFinite(Date.parse(String(ignored.dismissed!.at)))},{by:"pm@lifewood.com",at:true});
+  // The closed ones keep their links (nothing is deleted); HubSpot reopening one brings it back.
+  assert.equal(f.links.length,8);
+  assert.equal(await ingestHubSpotProject(f.db,config,"lease",project({hs_name:"Cancelled later"},{id:"5003"})),"staged");
+  assert.ok((await summary(f)).projectLinks!.some(link=>link.name==="Cancelled later"));
+  // Without the HubSpot link permission neither list nor the counts are sent.
+  const plain=await summary(f,false);
+  assert.deepEqual([plain.projectLinks,plain.stagedCounts],[[],undefined]);
+});
+
+test("only an unlinked staged or reviewed row is ever treated as closed",()=>{
   const row=(patch:Row={})=>({sync_state:"staging",client_id:null,request_id:null,project_id:null,...patch}) as never;
   assert.equal(stagedProjectClosed(row(),["external_cancelled"],{}),true);
   assert.equal(stagedProjectClosed(row(),["external_completed"],{}),true);
   assert.equal(stagedProjectClosed(row(),["remote_project_missing"],{}),true);
   assert.equal(stagedProjectClosed(row(),[],{archived:true}),true);
+  assert.equal(stagedProjectClosed(row({sync_state:"pending_review"}),["legacy_ticket_intake","external_completed"],{}),true);
   assert.equal(stagedProjectClosed(row(),["external_hold","missing_due_date"],{archived:false}),false);
-  for(const patch of [{sync_state:"pending_review"},{sync_state:"synced",request_id:"r"},{project_id:"p"},{client_id:"c"}])
+  for(const patch of [{sync_state:"history_only"},{sync_state:"synced",request_id:"r"},{sync_state:"pending_review",request_id:"r"},{project_id:"p"},{client_id:"c"}])
     assert.equal(stagedProjectClosed(row(patch),["external_cancelled","remote_project_missing"],{archived:true}),false,JSON.stringify(patch));
 });
 
-test("the staged list reads the ignored Projects with the same statement, after the waiting ones",()=>{
-  assert.match(psql.P11,/client_id IS NULL AND \(sync_state IN \('staging','pending_review'\) OR \(sync_state='history_only' AND request_id IS NULL AND project_id IS NULL AND JSON_CONTAINS\(intake_flags_json,'"dismissed_in_aigc"'\)\)\) ORDER BY sync_state='history_only',id LIMIT 200$/);
+test("restoring never starts a sync run, and both actions need the HubSpot link permission",async()=>{
+  const {readFile}=await import("node:fs/promises");
+  const operations=await readFile(new URL("../app/api/integrations/hubspot/_operations.ts",import.meta.url),"utf8");
+  const restore=operations.slice(operations.indexOf('case "restore":'),operations.indexOf('case "lookup":'));
+  assert.match(restore,/restoreDismissedProject\(actor,localId\(linkId\),input,\{db:env\.DB,config:getHubSpotConfig\(\),readProject:readHubSpotProjectLive\}\)/);
+  assert.doesNotMatch(restore,/requestHubSpotSync/);
+  assert.match(operations,/dismiss:\["revision","reason"\],restore:\["revision"\]/);
+  // Every operation but sync, diff and resolve is authorised as "bind": a PM with integrations.hubspot.bind.
+  assert.match(operations,/actorFor\(email,op==="sync" \|\| op==="diff"\?"read":op==="resolve"\?"manage":"bind"/);
 });

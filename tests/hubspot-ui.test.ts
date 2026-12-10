@@ -81,17 +81,23 @@ const summary = (extra: Partial<import("../lib/hubspot-contract").HubSpotPlatfor
 const clients = [{ id: "client-1", name: "Folio Atelier" }];
 const noop = () => {};
 
+/** The requests page as a PM sees it since 2026-12-11: the HubSpot status bar, then (showStaging) the HubSpot queue tab. */
+function intake(props: Row) {
+  const { showStaging, clients: customers, salesOwners, canCreateCustomer, ...bar } = props;
+  return React.createElement(React.Fragment, null, React.createElement(P.HubSpotIntakePanel, bar as never),
+    showStaging ? React.createElement(P.HubSpotStagedQueue, { ...bar, clients: customers, salesOwners, canCreateCustomer } as never) : null);
+}
 describe("touchpoint A · intake strip, sync and staging", () => {
   it("renders nothing when HubSpot is missing or switched off", async () => {
-    await render(React.createElement(P.HubSpotIntakePanel, { summary: undefined, clients, locale: "zh", refresh: noop, showStaging: true }));
+    await render(intake({ summary: undefined, clients, locale: "zh", refresh: noop, showStaging: true }));
     assert.equal(text(), "");
-    await render(React.createElement(P.HubSpotIntakePanel, { summary: summary({ mode: "off" }), clients, locale: "zh", refresh: noop, showStaging: true }));
+    await render(intake({ summary: summary({ mode: "off" }), clients, locale: "zh", refresh: noop, showStaging: true }));
     assert.equal(text(), "");
   });
   for (const locale of ["zh", "en"] as const) it(`shows the Policy B strip, staging details and hidden empty groups (${locale})`, async () => {
     const staging = link({ id: "stage-1", ticketId: "970000101", syncState: "staging", sourceLanguage: "Filipino / Tagalog", plannedQuantity: null,
       flags: ["unmapped_language", "missing_quantity", "past_due_date"], description: { original: null, text: "[系统按结构化字段拼装] 项目：x；服务：video_generation；风格：Educational", source: "structured_fallback" } });
-    await render(React.createElement(P.HubSpotIntakePanel, { summary: summary({ links: [staging] }), clients, locale, refresh: noop, showStaging: true }));
+    await render(intake({ summary: summary({ links: [staging] }), clients, locale, refresh: noop, showStaging: true }));
     assert.match(text(), locale === "zh" ? /HubSpot 已连接/ : /HubSpot connected/);
     await click("ⓘ");
     assert.match(text(), locale === "zh" ? /客户确认最终交付后/ : /Customer approval of final delivery/);
@@ -101,13 +107,13 @@ describe("touchpoint A · intake strip, sync and staging", () => {
     assert.match(text(), locale === "zh" ? /工单摘要（按字段整理）/ : /Ticket summary \(from fields\)/);
     assert.match(text(), locale === "zh" ? /服务：视频制作；语种：菲律宾语 \/ 他加禄语.*片数：待核定/ : /Service: Video Production; Language: Filipino \/ Tagalog.*Quantity: to confirm/);
     assertHygiene(`staging ${locale}`);
-    await render(React.createElement(P.HubSpotIntakePanel, { summary: summary(), clients, locale, refresh: noop, showStaging: true }));
+    await render(intake({ summary: summary(), clients, locale, refresh: noop, showStaging: true }));
     assert.equal(document.querySelector(".hs-staging"), null);
   });
   it("groups every unlinked ticket once and collapses paused and other records", async () => {
     const states = ["staging", "pending_review", "error", "paused_recycled", "synced"] as const;
     const links = states.map((syncState, i) => link({ id: String(i), syncState, actions: syncState === "pending_review" ? ["diff"] : [] }));
-    await render(React.createElement(P.HubSpotIntakePanel, { summary: summary({ links: [...links, link({ projectId: "linked" })] }), clients, locale: "zh", refresh: noop, showStaging: true }));
+    await render(intake({ summary: summary({ links: [...links, link({ projectId: "linked" })] }), clients, locale: "zh", refresh: noop, showStaging: true }));
     const groups = [...document.querySelectorAll(".hs-staging")];
     assert.deepEqual(groups.map(g => g.querySelectorAll("tbody tr").length), [1, 2, 1, 1]);
     assert.deepEqual(groups.map(g => g.querySelector("h3,summary")?.textContent), ["资料待补齐的 HubSpot 工单 1", "需要核对的未关联工单 2", "已暂停记录 1", "其他未关联工单 1"]);
@@ -119,7 +125,7 @@ describe("touchpoint A · intake strip, sync and staging", () => {
   });
 
   it("sync information supports keyboard activation, Escape and loss of focus", async () => {
-    await render(React.createElement(P.HubSpotIntakePanel, { summary: summary({ mode: "readonly_poll" }), clients, locale: "zh", refresh: noop, showStaging: false }));
+    await render(intake({ summary: summary({ mode: "readonly_poll" }), clients, locale: "zh", refresh: noop, showStaging: false }));
     const info = button("ⓘ")!;
     for (const key of ["Enter", " "]) {
       await React.act(async () => { info.focus(); info.dispatchEvent(new window.KeyboardEvent("keydown", { key, bubbles: true })); });
@@ -133,7 +139,7 @@ describe("touchpoint A · intake strip, sync and staging", () => {
   it("syncs with loading feedback and automatic refresh; surfaces rate limits", async () => {
     let refreshed = 0, release!: () => void;
     routes["POST /api/integrations/hubspot/sync"] = () => new Promise(resolve => { release = () => resolve({ status: 202, body: { runId: "4f2c9a1e-0000-4000-8000-000000000000" } }); });
-    await render(React.createElement(P.HubSpotIntakePanel, { summary: summary(), clients, locale: "zh", refresh: () => { refreshed += 1; }, showStaging: false }));
+    await render(intake({ summary: summary(), clients, locale: "zh", refresh: () => { refreshed += 1; }, showStaging: false }));
     const sync = button("同步 HubSpot 工单")!;
     await React.act(async () => sync.click());
     assert.equal(button(/正在提交同步/)?.getAttribute("aria-busy"), "true");
@@ -150,7 +156,7 @@ describe("touchpoint A · intake strip, sync and staging", () => {
     assert.match(document.querySelector("[role=alert]")!.textContent!, /请求过于频繁/);
   });
   it("hides staging for sales and the sync button without permission", async () => {
-    await render(React.createElement(P.HubSpotIntakePanel, { summary: summary({ actions: [], links: [link({ syncState: "staging" })] }), clients, locale: "en", refresh: noop, showStaging: false }));
+    await render(intake({ summary: summary({ actions: [], links: [link({ syncState: "staging" })] }), clients, locale: "en", refresh: noop, showStaging: false }));
     assert.equal(button("Sync HubSpot tickets"), undefined);
     assert.doesNotMatch(text(), /missing details/);
   });
@@ -587,8 +593,45 @@ describe("touchpoint D · historical binding", () => {
     await render(React.createElement(P.HubSpotProjectLinks, { summary: summary({ actions: ["sync"] }), project, languages: tasks, locale: "zh", refresh: noop, accountEmail: "pm@example.test" }));
     assert.equal(text(), "");
     await render(React.createElement(P.HubSpotProjectLinks, { summary: summary({ actions: ["sync"], links: [link({ projectId: "p1", languageProjectId: "lp-1", syncState: "history_only", stage: "Completed" })] }), project, languages: tasks, locale: "zh", refresh: noop, accountEmail: "pm@example.test" }));
+    // 2026-12-11: a project whose tickets are in order shows one summary line; the tickets open on demand.
+    assert.match(text(), /HubSpot 工单关联.*1 张工单/);
+    assert.doesNotMatch(text(), /HubSpot #970000102|需要处理/);
+    const toggle = button("展开工单")!;
+    assert.equal(toggle.getAttribute("aria-expanded"), "false");
+    await click("展开工单");
     assert.match(text(), /HubSpot #970000102.*Winter catalogue · English/);
+    assert.equal(button("收起")!.getAttribute("aria-expanded"), "true");
+    assert.equal(document.getElementById(button("收起")!.getAttribute("aria-controls")!)?.className, "hs-project-body");
     assert.equal(button("补绑历史 HubSpot 工单"), undefined);
+  });
+  it("opens by itself when something needs a person, and drops the intake language notes of an accepted project", async () => {
+    type PL = import("../lib/hubspot-contract.ts").HubSpotProjectLinkSummary;
+    const source = (patch: Partial<PL> = {}) => ({ id: "pl1", externalProjectId: "9007", requestId: "r1", projectId: "p1", clientId: "c1", name: "Winter", stage: "Execution", syncState: "synced",
+      flags: ["default_region_assumed", "missing_language"], externalDueDate: null, languages: null, ticketCount: 1, revision: 2, ticketIds: ["970000102"], pendingTicketIds: [], outbound: null, ...patch }) as PL;
+    const show = (projectLinks: PL[], links = [link({ projectId: "p1", languageProjectId: "lp-1" })]) => render(React.createElement(P.HubSpotProjectLinks, {
+      summary: { ...summary({ actions: ["sync", "bind"], links }), projectLinks }, project, languages: tasks, locale: "zh", refresh: noop, accountEmail: "pm@example.test" }));
+    await show([source()]);
+    assert.match(text(), /项目 #9007.*执行中.*1 张工单/);
+    assert.equal(button("展开工单")!.getAttribute("aria-expanded"), "false");
+    assert.ok(button("补绑历史 HubSpot 工单"), "linking stays one click away while collapsed");
+    await click("展开工单");
+    assert.doesNotMatch(text(), /语种未映射|缺少语种|默认|待核定语种/, "no intake language notes on an accepted project");
+    assert.equal(document.querySelector(".hs-project-source p"), null, "no empty chip line");
+    // Existing tickets not yet released, a review, or a paused ticket open the section without a click.
+    for (const [label, projectLinks, links] of [
+      ["pending existing tickets", [source({ pendingTicketIds: ["970000999"], ticketCount: 2, flags: ["existing_tickets_pending"] })], undefined],
+      ["project under review", [source({ syncState: "pending_review", flags: ["remote_changed_after_acceptance"] })], undefined],
+      ["write to verify", [source({ outbound: { op: "project_complete", state: "uncertain", resultCode: "REMOTE_OUTCOME_UNKNOWN" } })], undefined],
+      ["paused ticket", [source()], [link({ projectId: "p1", languageProjectId: "lp-1", syncState: "paused_scope_mismatch" })]],
+    ] as const) {
+      await show([...projectLinks], links ? [...links] : undefined);
+      assert.equal(button("收起")?.getAttribute("aria-expanded"), "true", label);
+      assert.match(text(), /需要处理/, label);
+    }
+    await show([source({ pendingTicketIds: ["970000999"], ticketCount: 2 })]);
+    assert.match(text(), /尚未关联：#970000999/);
+    await click("收起");
+    assert.doesNotMatch(text(), /尚未关联：#970000999/, "a person may still collapse it");
   });
   it("looks up before confirming, resets on change and sends the confirmation ticket", async () => {
     routes["POST /api/integrations/hubspot/bind/lookup"] = () => ({ status: 200, body: lookupBody });
@@ -799,7 +842,7 @@ describe("Gate 4 UI review fixes", () => {
     const rows = P.hubspotDiffRows(diffDto({ local: { title: "x", requirements: "服务：video_generation", due_date: "2026-12-18", language_codes: "[]", videos_json: "[]" } }) as never, "zh");
     assert.equal(rows.find(row => row.key === "content")!.local, "服务：视频制作");
     const legacy = link({ id: "s9", syncState: "staging", description: { original: "服务：video_generation", text: "服务：video_generation", source: "original_content" } });
-    await render(React.createElement(P.HubSpotIntakePanel, { summary: summary({ links: [legacy] }), clients, locale: "en", refresh: noop, showStaging: true }));
+    await render(intake({ summary: summary({ links: [legacy] }), clients, locale: "en", refresh: noop, showStaging: true }));
     await React.act(async () => (document.querySelector("details summary") as HTMLElement).click());
     assertHygiene("legacy staging text");
   });
@@ -1070,7 +1113,7 @@ describe("HubSpot Project intake", () => {
         remoteModifiedMs: null, stage: "Not Started", syncState: "staging", flags: ["awaiting_project"], revision: 1,
         description: { original: null, text: "", source: "structured_fallback" }, actions: [] }],
     } as unknown as import("../lib/hubspot-contract.ts").HubSpotPlatformSummary;
-    await render(React.createElement(P.HubSpotIntakePanel, { summary, clients: [], locale: "zh", refresh: () => {}, showStaging: true }));
+    await render(intake({ summary, clients: [], locale: "zh", refresh: () => {}, showStaging: true }));
     assert.match(text(), /资料待补齐的 HubSpot 项目/);
     assert.match(text(), /Synthetic project/);
     assert.match(text(), /缺少客户映射/);
@@ -1119,7 +1162,7 @@ describe("plan v3 · completing staged Projects, company review and company sett
   const radio = (value: string) => document.querySelector<HTMLInputElement>(`input[type=radio][value="${value}"]`);
   const choice = (label: RegExp) => [...document.querySelectorAll("label")].find(item => label.test(item.textContent ?? ""))?.querySelector<HTMLInputElement>("input[type=radio]");
   async function check(input: HTMLInputElement | null | undefined) { assert.ok(input, "missing radio"); await React.act(async () => input!.click()); await flush(); }
-  const panel = (links: PL[], extra: Row = {}) => React.createElement(P.HubSpotIntakePanel, { summary: panelSummary(links), clients, locale: "zh", refresh: () => {}, showStaging: true,
+  const panel = (links: PL[], extra: Row = {}) => intake({ summary: panelSummary(links), clients, locale: "zh", refresh: () => {}, showStaging: true,
     salesOwners, canCreateCustomer: true, ...extra });
 
   it("matches customers by name or legal name in both directions and word by word", () => {
@@ -1243,14 +1286,15 @@ describe("plan v3 · completing staged Projects, company review and company sett
     assert.equal(document.querySelectorAll(".hs-staging tbody button.hs-quiet-button").length, 5);
   });
 
-  it("sets a staged Project aside with a required reason and restores it from the ignored list", async () => {
+  it("sets a staged Project aside with a required reason and restores it from the ignored view", async () => {
     const deseret = staged({ name: "额外宣传片", flags: ["deseret_confirm_required"], externalDueDate: "2026-12-20", companyId: "338487480054", companyName: "Deseret Book",
       intake: { situation: "deseret", knownClientId: "c-fitmi", salesEmail: "sunny@example.test", suggestedSalesEmail: null, needsDue: false, canComplete: true, canRemember: false, shared: false } });
     routes["POST /api/integrations/hubspot/project-links/pl1/dismiss"] = () => ({ status: 200, body: { linkId: "pl1", revision: 4, syncState: "history_only" } });
     let refreshed = 0;
     await render(panel([deseret], { refresh: () => { refreshed += 1; } }));
+    const views = () => [...document.querySelectorAll<HTMLButtonElement>(".hs-queue-head .hs-segmented button")].map(item => [item.textContent, item.getAttribute("aria-pressed")]);
+    assert.deepEqual(views(), [["待补齐 1", "true"], ["已忽略 0", "false"]]);
     assert.ok(button("确认归入 Deseret Book"), "the existing action stays");
-    assert.equal(document.querySelector(".hs-dismissed"), null, "no ignored list while nothing was set aside");
     await click("不在 AIGC 处理");
     assert.match(dialog()!.textContent ?? "", /额外宣传片 · HubSpot #931200000102/);
     assert.match(dialog()!.textContent ?? "", /只从 AIGC 待补齐列表移出，不会修改或删除 HubSpot 里的项目。/);
@@ -1270,23 +1314,75 @@ describe("plan v3 · completing staged Projects, company review and company sett
     assert.match(text(), /“额外宣传片”已移出，可在「已忽略」中恢复。/);
     assertHygiene("dismiss dialog");
 
-    // After the refresh the Project is listed under "已忽略" only, with its reason, and can be put back.
+    // After the refresh the Project is under "已忽略" only, with its reason, and can be put back.
     calls = [];
-    routes["POST /api/integrations/hubspot/project-links/pl1/restore"] = () => ({ status: 200, body: { linkId: "pl1", revision: 5, syncState: "staging" } });
+    routes["POST /api/integrations/hubspot/project-links/pl1/restore"] = () => ({ status: 200, body: { linkId: "pl1", revision: 5, syncState: "staging", listed: true } });
     const ignored = staged({ name: "额外宣传片", syncState: "history_only", revision: 4, flags: ["deseret_confirm_required", "dismissed_in_aigc"], companyId: "338487480054", companyName: "Deseret Book",
       intake: undefined, dismissed: { reason: "测试项目，线下处理", by: "pm@example.test", at: "2026-12-10T04:00:00.000Z" } });
     await render(panel([ignored], { refresh: () => { refreshed += 1; } }));
-    assert.match(document.querySelector(".hs-section-head h3")!.textContent ?? "", /资料待补齐的 HubSpot 项目 0/);
-    const fold = document.querySelector<HTMLDetailsElement>("details.hs-dismissed")!;
-    assert.equal(fold.open, false, "collapsed by default");
-    assert.equal(fold.querySelector("summary")!.textContent, "已忽略（1）");
-    assert.match(fold.textContent ?? "", /额外宣传片HubSpot #931200000102/);
-    assert.match(fold.textContent ?? "", /测试项目，线下处理pm@example\.test · 2026-12-10/);
+    assert.deepEqual(views(), [["待补齐 0", "true"], ["已忽略 1", "false"]]);
+    assert.match(text(), /没有待补齐的 HubSpot 项目。/);
     assert.equal(button("不在 AIGC 处理"), undefined, "an ignored Project is not offered again");
+    await click(/^已忽略/);
+    assert.deepEqual(views().map(view => view[1]), ["false", "true"]);
+    assert.match(text(), /额外宣传片HubSpot #931200000102/);
+    assert.match(text(), /测试项目，线下处理pm@example\.test · 2026-12-10/);
     await click("恢复到待补齐");
     assert.deepEqual(calls.map(call => [call.method, call.url, call.body]), [["POST", "/api/integrations/hubspot/project-links/pl1/restore", { revision: 4 }]]);
     assert.equal(refreshed, 2);
     assert.match(text(), /“额外宣传片”已恢复到待补齐。/);
+  });
+
+  it("says so when a restored Project is closed in HubSpot, and when HubSpot cannot be read", async () => {
+    const ignored = staged({ name: "旧片", syncState: "history_only", revision: 4, flags: ["dismissed_in_aigc"], intake: undefined, dismissed: { reason: "重复", by: "pm@example.test", at: "2026-12-10T04:00:00.000Z" } });
+    routes["POST /api/integrations/hubspot/project-links/pl1/restore"] = () => ({ status: 503, body: { error: "HubSpot could not be read. Try again shortly.", code: "HUBSPOT_UNAVAILABLE" } });
+    let refreshed = 0;
+    await render(panel([ignored], { refresh: () => { refreshed += 1; } }));
+    await click(/^已忽略/);
+    await click("恢复到待补齐");
+    assert.match(document.querySelector("[role=alert]")!.textContent ?? "", /暂时读不到 HubSpot，没有恢复。请稍后再试。/);
+    assert.equal(refreshed, 0);
+    routes["POST /api/integrations/hubspot/project-links/pl1/restore"] = () => ({ status: 200, body: { linkId: "pl1", revision: 5, syncState: "staging", listed: false } });
+    await click("恢复到待补齐");
+    assert.match(text(), /“旧片”已恢复。它在 HubSpot 已取消、完成或删除，所以不在待补齐显示；HubSpot 重新打开后会自动出现。/);
+    assert.equal(refreshed, 1);
+  });
+
+  it("the dismiss dialog keeps the revision it was opened with, so a row that changed meanwhile is refused", async () => {
+    let posted: Row | null = null;
+    routes["POST /api/integrations/hubspot/project-links/pl1/dismiss"] = call => { posted = call.body; return { status: 409, body: { error: "The Ticket or local record changed. Reload and review.", code: "HUBSPOT_CONFLICT" } }; };
+    await render(panel([staged({ revision: 3, name: "Harbor Dental intro" })]));
+    await click("不在 AIGC 处理");
+    // The sync changes the row (new company, new revision) while the PM is still typing.
+    await React.act(async () => root.render(panel([staged({ revision: 4, name: "Harbor Dental intro", companyId: "24019977099", companyName: "Another Company" })])));
+    await flush();
+    assert.ok(dialog(), "the dialog stays open");
+    await setValue(dialog()!.querySelector<HTMLTextAreaElement>("textarea")!, "重复");
+    await click("确认移出");
+    assert.deepEqual(posted, { revision: 3, reason: "重复" });
+    assert.match(dialog()!.textContent ?? "", /HubSpot 或本地资料刚变过，请刷新后再试。/);
+  });
+
+  it("shows full counts, the status-bar reminder, and aligned action slots for rows without a main button", async () => {
+    const other = { situation: "other", knownClientId: null, salesEmail: null, suggestedSalesEmail: null, needsDue: false, canComplete: false, canRemember: false, shared: false } as const;
+    const links = [staged({ id: "a" }), staged({ id: "b", name: "Hold", stage: "On Hold", flags: ["external_hold"], intake: other })];
+    let opened = 0;
+    const summary = { ...panelSummary(links), stagedCounts: { waiting: 230, dismissed: 3 } };
+    await render(React.createElement(React.Fragment, null,
+      React.createElement(P.HubSpotIntakePanel, { summary, locale: "zh", refresh: () => {}, queue: { waiting: P.hubspotQueueView(summary)!.waiting, onOpen: () => { opened += 1; } } }),
+      React.createElement(P.HubSpotStagedQueue, { summary, clients, locale: "zh", refresh: () => {} })));
+    await click("230 项待补齐 · 去处理");
+    assert.equal(opened, 1);
+    assert.equal(document.querySelectorAll(".hs-panel table").length, 0, "the status bar carries no table");
+    assert.deepEqual([...document.querySelectorAll(".hs-queue-head .hs-segmented button")].map(item => item.textContent), ["待补齐 230", "已忽略 3"]);
+    assert.match(text(), /这里显示前 2 项，共 230 项。/);
+    const rows = [...document.querySelectorAll(".hs-queue-table tbody tr")];
+    assert.deepEqual(rows.map(row => row.querySelectorAll(".hs-row-actions > *").length), [2, 2], "main slot + set aside, in every row");
+    assert.deepEqual(rows.map(row => row.querySelector(".hs-row-main")!.textContent), ["补齐项目资料", "等待处理"]);
+    assert.match(rows[1].querySelector(".hs-queue-reason")!.textContent ?? "", /HubSpot 阶段恢复为规划中或执行中后自动处理/);
+    // No reminder when nothing waits; sales never get one.
+    await render(React.createElement(P.HubSpotIntakePanel, { summary, locale: "zh", refresh: () => {}, queue: { waiting: 0, onOpen: () => {} } }));
+    assert.equal(button(/去处理/), undefined);
   });
 
   it("keeps the dismiss dialog open and names the refusal when the Project changed meanwhile", async () => {
@@ -1421,5 +1517,29 @@ describe("plan v3 · completing staged Projects, company review and company sett
     routes["GET /api/integrations/hubspot/companies"] = () => ({ status: 403, body: { error: "Forbidden", code: "HUBSPOT_FORBIDDEN" } });
     await render(React.createElement(P.HubSpotCompanySettings, { clients, locale: "zh" }));
     assert.match(text(), /需要客户资料管理权限/);
+  });
+
+  it("names a company that was imported without a name when editing it", async () => {
+    const companies = [company({ companyId: "24019977020", companyName: null, source: "env_import", revision: 3 }), company({ companyId: "24019977001", companyName: "FITMI Pte Ltd", revision: 2 })];
+    routes["GET /api/integrations/hubspot/companies"] = () => ({ status: 200, body: { connectionMode: "controlled_bidirectional", companies } });
+    routes["POST /api/integrations/hubspot/companies"] = () => ({ status: 200, body: { companyId: "24019977020", revision: 4 } });
+    await render(React.createElement(P.HubSpotCompanySettings, { clients, locale: "zh" }));
+    const row = (id: string) => [...document.querySelectorAll(".hs-company-settings tbody tr")].find(item => (item.textContent ?? "").includes(`#${id}`))!;
+    assert.match(row("24019977020").textContent ?? "", /未记录名称/);
+    await click("修改", row("24019977020"));
+    const form = document.querySelector<HTMLElement>(".hs-settings-form")!;
+    const name = [...form.querySelectorAll("label")].find(item => /公司名称（选填）/.test(item.textContent ?? ""))!.querySelector<HTMLInputElement>("input")!;
+    assert.equal(name.value, "");
+    assert.equal(form.querySelector("input[inputmode=numeric]"), null, "the company ID is not editable");
+    await setValue(name, "  Harbor Dental Group  ");
+    await click("保存", form);
+    assert.deepEqual(calls.find(call => call.method === "POST")!.body, { op: "update", companyId: "24019977020", revision: 3, kind: "customer", clientId: "c-fitmi", companyName: "Harbor Dental Group" });
+    // A name left as it is (or empty) is not sent, so the stored one stays.
+    calls = [];
+    await click("修改", row("24019977001"));
+    const stored = [...document.querySelectorAll<HTMLInputElement>(".hs-settings-form input")].find(input => input.value === "FITMI Pte Ltd")!;
+    await setValue(stored, "");
+    await click("保存", document.querySelector<HTMLElement>(".hs-settings-form")!);
+    assert.deepEqual(calls.find(call => call.method === "POST")!.body, { op: "update", companyId: "24019977001", revision: 2, kind: "customer", clientId: "c-fitmi" });
   });
 });

@@ -72,13 +72,10 @@ export async function hubspotEndpoint(request:Request,op:Operation,linkId?:strin
           setPrimaryCompany:setHubSpotProjectPrimaryCompany,wake:requestHubSpotSync,
           createCustomer:async(c,actorEmail,customer,now)=>(await import("../../../../db/backend")).createCustomerInTransaction(c,actorEmail,customer,now)});
         break;
-      // 2026-12-10: a staged Project is set aside in AIGC only (HubSpot is never written), or put back in the staged list.
-      case "dismiss": result=await dismissStagedProject(actor,localId(linkId),input);break;
-      case "restore":
-        result=await restoreDismissedProject(actor,localId(linkId),input);
-        // Committed: the next run re-reads the Project; a failed wake only delays that to the scheduled run.
-        await requestHubSpotSync().catch(error=>console.warn("HubSpot sync wake deferred",{error:String(error)}));
-        break;
+      // 2026-12-10: a staged Project is set aside in AIGC only, or put back in the staged list. Neither writes HubSpot nor
+      // starts a sync run (a run also sends queued writes); restoring reads that one Project.
+      case "dismiss": result=await dismissStagedProject(actor,localId(linkId),input,{db:env.DB,config:getHubSpotConfig()});break;
+      case "restore": result=await restoreDismissedProject(actor,localId(linkId),input,{db:env.DB,config:getHubSpotConfig(),readProject:readHubSpotProjectLive});break;
       case "lookup":
       case "confirm": result=await bindTicket(actor,input,op==="confirm");break;
     }

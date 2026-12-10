@@ -1,4 +1,9 @@
 /** Fixed statement texts for Project links. Kept apart from the 0014 registry, whose coverage is asserted statement by statement. */
+/** An unlinked Project with nothing left to do in AIGC: cancelled or completed in HubSpot, archived, or gone (the Project
+ * itself answered "not found"). The link is kept; it is only left out of the queue. Mirrors stagedProjectClosed(). */
+const closedUnlinked = "request_id IS NULL AND project_id IS NULL AND (JSON_CONTAINS(intake_flags_json,'\"external_cancelled\"') OR JSON_CONTAINS(intake_flags_json,'\"external_completed\"') OR JSON_CONTAINS(intake_flags_json,'\"remote_project_missing\"') OR IFNULL(JSON_CONTAINS(raw_snapshot_json,'true','$.archived'),0)=1)";
+const waitingQueue = "connection_id=? AND client_id IS NULL AND sync_state IN ('staging','pending_review') AND NOT (" + closedUnlinked + ")";
+const dismissedQueue = "connection_id=? AND client_id IS NULL AND request_id IS NULL AND project_id IS NULL AND sync_state='history_only' AND JSON_CONTAINS(intake_flags_json,'\"dismissed_in_aigc\"')";
 export const hubspotProjectSql = {
   P01: "SELECT * FROM hubspot_project_links WHERE __uq_external=UNHEX(SHA2(CAST(JSON_ARRAY(?,?) AS CHAR CHARACTER SET utf8mb4),256)) FOR UPDATE",
   P02: "INSERT INTO hubspot_project_links(id,connection_id,external_project_id,origin,client_id,request_id,project_id,sync_state,raw_snapshot_json,intake_flags_json,inbound_sync_hash,remote_modified_ms,base_request_revision,base_plan_version) VALUES(?,?,?,'hubspot',?,?,NULL,?,?,?,?,?,?,?)",
@@ -10,8 +15,12 @@ export const hubspotProjectSql = {
   P08: "SELECT * FROM hubspot_project_links WHERE request_id=? FOR UPDATE",
   P09: "UPDATE hubspot_project_links SET project_id=?,sync_state='synced',revision=revision+1 WHERE id=? AND revision=? AND project_id IS NULL AND sync_state='synced'",
   P10: "SELECT * FROM hubspot_project_links WHERE connection_id=? AND client_id=? ORDER BY id",
-  /** The intake queue of a binding PM: staged and reviewed Projects, then the ones a PM set aside (2026-12-10, "not handled in AIGC"). */
-  P11: "SELECT * FROM hubspot_project_links WHERE connection_id=? AND client_id IS NULL AND (sync_state IN ('staging','pending_review') OR (sync_state='history_only' AND request_id IS NULL AND project_id IS NULL AND JSON_CONTAINS(intake_flags_json,'\"dismissed_in_aigc\"'))) ORDER BY sync_state='history_only',id LIMIT 200",
+  /** The intake queue of a binding PM: staged and reviewed Projects still open in HubSpot (2026-12-11: closed ones are left
+   * out before the limit, so they can never crowd out a Project that still needs someone). */
+  P11: "SELECT * FROM hubspot_project_links WHERE " + waitingQueue + " ORDER BY id LIMIT 200",
+  /** Projects a PM set aside ("not handled in AIGC"), read and counted apart from the waiting queue. */
+  P66: "SELECT * FROM hubspot_project_links WHERE " + dismissedQueue + " ORDER BY id LIMIT 200",
+  P67: "SELECT (SELECT COUNT(*) FROM hubspot_project_links WHERE " + waitingQueue + ") AS waiting,(SELECT COUNT(*) FROM hubspot_project_links WHERE " + dismissedQueue + ") AS dismissed",
   // D-SYNC-1 §9.11 (S2–S5)
   P12: "INSERT INTO hubspot_project_links(id,connection_id,external_project_id,origin,client_id,request_id,project_id,sync_state,raw_snapshot_json,intake_flags_json,op,op_state,op_payload_json,op_next_ms) VALUES(?,?,NULL,'aigc_origin',?,NULL,?,'outbox_pending','{}','[]','project_create','pending',?,?)",
   P13: "UPDATE hubspot_project_links SET intake_flags_json=?,sync_state=?,conflict_snapshot_json=?,revision=revision+1 WHERE id=? AND revision=?",

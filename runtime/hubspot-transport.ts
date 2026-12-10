@@ -171,7 +171,12 @@ export function createHubSpotTransport(config:HubSpotConfig, token:string, send:
     const path=projectRoot+"/"+decimal(id)+"?"+new URLSearchParams({properties:projectFields.join(","),propertiesWithHistory:"hs_pipeline_stage,actual_completion_date"});
     let raw:Result;
     try {raw=await request<Result>(path,signal);}
-    catch (error) {if((error as {status?:number}).status!==404) throw error; raw=await request<Result>(path+"&archived=true",signal);}
+    catch (error) {
+      if((error as {status?:number}).status!==404) throw error;
+      // 2026-12-11: only this answer means the Project is gone; a 404 from anything read with it (companies, Tickets) does not.
+      try {raw=await request<Result>(path+"&archived=true",signal);}
+      catch (missing) {throw (missing as {status?:number}).status===404 ? Object.assign(missing as object,{projectMissing:true}) : missing;}
+    }
     let primaryCompanyId:string|null=null,ambiguousPrimary=false;
     const ticketIds:string[]=[],dealIds:string[]=[];
     if(!raw.archived) {

@@ -21,6 +21,9 @@ function reader(rows: Row[], opts: { stored?: Row[]; salesActive?: boolean } = {
       if (statement === sql.C01.replace(/ FOR UPDATE$/, "")) return [[{ id: "conn", mode: "controlled_bidirectional", outbound_milestones: 1 }]];
       if (statement.startsWith("SELECT 1 AS ok")) return [[{ ok: 1 }]];
       if (statement === psql.P11) return [rows];
+      // 2026-12-11: the ignored list and the full counts are read on their own.
+      if (statement === psql.P66) return [[]];
+      if (statement === psql.P67) return [[{ waiting: rows.length, dismissed: 0 }]];
       if (statement === psql.P51) return [opts.stored ?? []];
       if (statement.startsWith("SELECT 1 FROM business_deletion_locks")) return [[]];
       if (statement.startsWith("SELECT id,owner_email FROM clients")) return [args[0] === "client" ? [{ id: "client", owner_email: "sales@x" }] : []];

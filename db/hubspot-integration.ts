@@ -544,9 +544,12 @@ export function projectIntakeAllows(config:HubSpotConfig,project:{id:string;prop
   return true;
 }
 export const intakeScoped=(config:HubSpotConfig)=>Boolean(config.intakeProjectAllowlist?.length) || config.projectIntakeSince!=null;
-/** Spec §9.17: a HubSpot Project that can take in new Tickets: taken in and live (not deleted to a tombstone, not history only). */
+/** Spec §9.17: a HubSpot Project that can take in new Tickets: taken in and live (not deleted to a tombstone, not history only).
+ * 2026-12-11: a Project a PM set aside ("not handled in AIGC") is not a legacy history record; it keeps taking in its Tickets
+ * like a staged Project, so a Ticket that arrives meanwhile is there when the Project is restored. */
 export async function projectTakenIn(c:PoolConnection,connectionId:string,externalProjectId:string) {
-  return (await hsRows(c,psql.P01,connectionId,externalProjectId)).some(row=>!["paused_recycled","history_only"].includes(String(row.sync_state)));
+  return (await hsRows(c,psql.P01,connectionId,externalProjectId)).some(row=>row.sync_state!=="paused_recycled" &&
+    (row.sync_state!=="history_only" || (JSON.parse(String(row.intake_flags_json || "[]")) as string[]).includes("dismissed_in_aigc")));
 }
 export const isTaskOrigin=(link:RowDataPacket|undefined)=>Boolean(link && link.binding_mode==="aigc_origin" && !link.request_id && link.language_project_id);
 /** UAT guard: with HUBSPOT_WRITE_PROJECT_ALLOWLIST set, only links of the listed local AIGC projects may be written to HubSpot. */

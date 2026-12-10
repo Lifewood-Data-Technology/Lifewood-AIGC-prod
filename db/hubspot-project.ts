@@ -184,8 +184,10 @@ export async function ingestHubSpotProject(db:HubSpotDatabase,config:HubSpotConf
       return requestId ? "applied" : state==="staging" ? "staged" : "conflict";
     }
     // Staging and review re-evaluate local state (restored sales account, new mapping, a cleared reason) even when the remote is unchanged.
-    if(!["staging","paused_recycled","pending_review"].includes(String(link.sync_state)) && link.inbound_sync_hash && Buffer.from(link.inbound_sync_hash).equals(hash) && Number(link.remote_modified_ms)===mtime) return "ignored_echo";
     const prior=JSON.parse(link.raw_snapshot_json) as HubSpotProject;
+    // 2026-12-11: archiving is not part of the hash and may leave the modification time alone, so it is compared by itself.
+    const archiveUnchanged=Boolean(prior.archived)===project.archived;
+    if(!["staging","paused_recycled","pending_review"].includes(String(link.sync_state)) && archiveUnchanged && link.inbound_sync_hash && Buffer.from(link.inbound_sync_hash).equals(hash) && Number(link.remote_modified_ms)===mtime) return "ignored_echo";
     const [request]=link.request_id ? await hsRows(c,sql.B01,link.request_id) : [];
     let requestId:string|null=link.request_id ?? null,state=link.sync_state==="paused_recycled" ? (link.conflict_snapshot_json ? "pending_review" : "synced") : String(link.sync_state);
     let conflict=link.conflict_snapshot_json ? JSON.parse(link.conflict_snapshot_json) : null;
@@ -236,7 +238,7 @@ export async function ingestHubSpotProject(db:HubSpotDatabase,config:HubSpotConf
     if(state==="pending_review" && !f.flags.some(flag=>stickyFlags.has(flag)) && (link.project_id || (requestId && f.scope==="intake"))) {state="synced";conflict=null}
     const flagsJson=JSON.stringify([...new Set(f.flags)]);
     // Nothing changed (a reviewed or staged link re-evaluated to the same result): no write, no revision churn.
-    if(state===link.sync_state && flagsJson===link.intake_flags_json && client===(link.client_id??null) && requestId===(link.request_id??null) &&
+    if(state===link.sync_state && archiveUnchanged && flagsJson===link.intake_flags_json && client===(link.client_id??null) && requestId===(link.request_id??null) &&
       Number(link.remote_modified_ms)===mtime && link.inbound_sync_hash && Buffer.from(link.inbound_sync_hash).equals(hash) &&
       baseRevision===(link.base_request_revision??null) && basePlan===(link.base_plan_version??null)) return "ignored_echo";
     one(await hsWrite(c,psql.P03,client,requestId,state,json,conflict?JSON.stringify(conflict):null,flagsJson,hash,mtime,baseRevision,basePlan,link.id,link.revision));

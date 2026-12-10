@@ -153,6 +153,37 @@ async function rehearsal({c,assertOwned,loopback,nativeDump,nativeImport}) {
     assert.deepEqual(await report('待制作','2026-12-01'),['制作中','2026-12-01']);
     assert.deepEqual(await report('制作中',null),['制作中',null]);
   } finally {await c.rollback();}
+  // Iteration A+ (2026-12-11): the PM's HubSpot queue on real MySQL. Closed Projects are left out before the limit of 200,
+  // so they never crowd out a Project that waits; the ignored list is read and counted on its own; each list is in ID order.
+  await c.beginTransaction();
+  try {
+    const [[conn]]=await c.query('SELECT id FROM hubspot_connections LIMIT 1');
+    let external=7000;
+    const add=(id,state,flags,raw={},extra={})=>c.query('INSERT INTO hubspot_project_links SET ?',{id,connection_id:conn.id,external_project_id:String(++external),origin:'hubspot',
+      sync_state:state,raw_snapshot_json:JSON.stringify({id:String(external),archived:false,...raw}),intake_flags_json:JSON.stringify(flags),...extra});
+    const n=i=>String(i).padStart(3,'0');
+    // 210 closed rows sort before everything else: cancelled, completed, gone and archived, staged or under legacy review.
+    for(let i=0;i<210;i++) await add('q-a-closed-'+n(i),i%5===4?'pending_review':'staging',
+      [['external_cancelled'],['external_completed'],['remote_project_missing'],[],['legacy_ticket_intake','external_cancelled']][i%5],i%5===3?{archived:true}:{});
+    for(let i=0;i<205;i++) await add('q-b-wait-'+n(i),'staging',i%2?['missing_company']:['missing_due_date','default_region_assumed']);
+    await add('q-c-review','pending_review',['legacy_ticket_intake']);
+    for(let i=0;i<203;i++) await add('q-d-aside-'+n(i),'history_only',['missing_company','dismissed_in_aigc'],{},{conflict_snapshot_json:JSON.stringify({dismissed:{reason:'r'+i,by:'pm@example.test',at:'2026-12-11T00:00:00Z'}})});
+    await add('q-e-legacy-history','history_only',[]);
+    await add('q-f-recycled','paused_recycled',[]);
+    const [waiting]=await c.execute(projectSql.P11,[conn.id]);
+    assert.equal(waiting.length,200);
+    assert.deepEqual(waiting.map(row=>row.id),Array.from({length:200},(_,i)=>'q-b-wait-'+n(i)),'the first 200 that wait, in ID order; no closed row uses a slot');
+    const [aside]=await c.execute(projectSql.P66,[conn.id]);
+    assert.deepEqual(aside.map(row=>row.id),Array.from({length:200},(_,i)=>'q-d-aside-'+n(i)));
+    const [[counts]]=await c.execute(projectSql.P67,[conn.id,conn.id]);
+    assert.deepEqual([Number(counts.waiting),Number(counts.dismissed)],[206,203],'full counts: 205 staged + 1 open legacy review; 203 set aside');
+    // A row with a customer, a request or a project is never in either list, whatever its flags say.
+    await c.query("UPDATE hubspot_project_links SET sync_state='staging',intake_flags_json='[]' WHERE id='q-e-legacy-history'");
+    const [[after]]=await c.execute(projectSql.P67,[conn.id,conn.id]);
+    assert.equal(Number(after.waiting),207);
+    const [[other]]=await c.execute(projectSql.P67,['no-such-connection','no-such-connection']);
+    assert.deepEqual([Number(other.waiting),Number(other.dismissed)],[0,0]);
+  } finally {await c.rollback();}
   await verifySchema(c,latest);await assertOwned(c);
   const source=await tableSnapshot(c), dump=await nativeDump(db);
   assert.ok(Buffer.isBuffer(dump)&&dump.length>1024);

@@ -3488,10 +3488,9 @@ async function workspaceMembership(account: PublicAccount, rows: DatabaseResult[
   const restricted = ["client", "production", "quality"].includes(account.access);
   const projects = restricted ? rows.shift()!.results : [];
   const languages = restricted ? rows.shift()!.results : [];
-  const businessRows = account.access === "project" || account.access === "client" ? rows.shift()!.results : null;
-  const businessScope = businessRows ? await sha256(JSON.stringify(businessRows)) : "";
+  const businessScope = account.access === "project" || account.access === "client" ? await sha256(JSON.stringify(rows.shift()!.results)) : "";
   const productionFolderScope = account.access === "production" ? await sha256(JSON.stringify(rows.shift()!.results)) : "";
-  return {projects, languages, productionFolderScope, businessScope, businessRows: businessRows ?? []};
+  return {projects, languages, productionFolderScope, businessScope};
 }
 
 export async function getWorkspaceScopeState(email: string) {
@@ -3508,34 +3507,6 @@ export async function getWorkspaceScopeState(email: string) {
     const {projects, languages, productionFolderScope, businessScope} = await workspaceMembership(account, rows);
     const scopeToken = await workspaceScopeToken(account, row.management_revision, capabilities, projects, languages, productionFolderScope, businessScope);
     return {email: account.email, access: account.access, scopeToken};
-  };
-  return db.readSnapshot ? db.readSnapshot(read) : read(db);
-}
-
-/** The scope behind a scope token, split so a client can tell a scope that only gained records from any other change
- * (2026-12-10): `grant` covers the account, its role, permissions and the editor's folder areas; `items` lists every record
- * the token counts (restricted projects and tasks, and a PM's or Sales's requests, customers and owned projects). A new
- * scope with the same grant and every earlier item took nothing away. Same reads and snapshot as getWorkspaceScopeState. */
-export async function getWorkspaceScopeDetail(email: string) {
-  const db = database();
-  const read = async (reader: Database) => {
-    const account = await getAccount(email, reader);
-    if (!account || account.mustChangePassword) return null;
-    const row = await reader.prepare("SELECT id, management_revision FROM accounts WHERE email = ?")
-      .bind(account.email).first<{management_revision:number}>();
-    if (!row) return null;
-    const capabilities = await accountCapabilities(account, reader);
-    const statements = workspaceMembershipStatements(reader, account);
-    const rows = statements.length ? await reader.batch(statements) : [];
-    const {projects, languages, productionFolderScope, businessScope, businessRows} = await workspaceMembership(account, rows);
-    const scopeToken = await workspaceScopeToken(account, row.management_revision, capabilities, projects, languages, productionFolderScope, businessScope);
-    const grant = await sha256(JSON.stringify([account.email, account.access, Number(row.management_revision), Object.entries(capabilities).sort(), productionFolderScope]));
-    const items = [
-      ...projects.map(item => "project:" + String(item.id)),
-      ...languages.map(item => "task:" + String(item.id)),
-      ...businessRows.map(item => `business:${String(item.kind)}:${String(item.id)}:${Number(item.owned)}`),
-    ];
-    return {email: account.email, access: account.access, scopeToken, grant, items};
   };
   return db.readSnapshot ? db.readSnapshot(read) : read(db);
 }
@@ -3668,9 +3639,11 @@ async function readWorkspaceSyncState(
     // UAT S2: HubSpot sync changes (new Project members, review flags, releases) reach open pages without a manual reload.
     // Scoped to visible customers; only counts and revision sums enter the hashed token.
     db.prepare(`SELECT COALESCE(SUM(h.kind = 'p'), 0) AS project_links, COALESCE(SUM(CASE WHEN h.kind = 'p' THEN h.revision ELSE 0 END), 0) AS project_revisions, COALESCE(SUM(h.kind = 't'), 0) AS ticket_links, COALESCE(SUM(CASE WHEN h.kind = 't' THEN h.revision ELSE 0 END), 0) AS ticket_revisions FROM (SELECT 'p' AS kind, client_id, revision FROM hubspot_project_links UNION ALL SELECT 't' AS kind, client_id, revision FROM hubspot_object_links) h JOIN clients c ON c.id = h.client_id WHERE ${clients.sql}`).bind(...clients.values),
-    // 2026-12-10: HubSpot Projects with no customer yet (staged, or set aside by a PM) are a PM's intake queue: a change the
-    // sync makes to them (cancelled, deleted, reopened, newly staged) refreshes an open PM page by itself.
-    db.prepare("SELECT COUNT(*) AS staged_links, COALESCE(SUM(revision), 0) AS staged_revisions FROM hubspot_project_links WHERE client_id IS NULL AND ? = 'project'").bind(account.access),
+    // 2026-12-10: HubSpot Projects with no customer yet (staged, or set aside by a PM) are the intake queue of PMs with the
+    // HubSpot link permission. A change the sync makes to them (cancelled, deleted, reopened, newly staged) refreshes their
+    // open page by itself; nobody else's version moves, and a connection switched off counts nothing.
+    db.prepare("SELECT COUNT(*) AS staged_links, COALESCE(SUM(l.revision), 0) AS staged_revisions FROM hubspot_project_links l JOIN hubspot_connections k ON k.id = l.connection_id AND k.mode <> 'off' WHERE l.client_id IS NULL AND ? = 1")
+      .bind(account.access === "project" && capabilities["integrations.hubspot.bind"] === true ? 1 : 0),
     // project_files supplies the core workflow/quality rows as well as the status of each detail version.
     db.prepare(`SELECT COUNT(*) AS item_count,
                        COALESCE(SUM(CRC32(pf.id || ':' || pf.status || ':' || pf.directory)), 0) AS file_changes

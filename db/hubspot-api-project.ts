@@ -1,10 +1,11 @@
-import type { ResultSetHeader, RowDataPacket } from "mysql2/promise";
+import type { PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { env } from "../runtime/node-environment";
 import { hubspotProjectSql as psql } from "./hubspot-project-sql";
-import { hsRows, one, type HubSpotDatabase } from "./hubspot-integration";
+import { dateInstant, hsConnection, hsNow, hsRows, one, type HubSpotConfig, type HubSpotDatabase } from "./hubspot-integration";
 import { hubspotSql as sql } from "./hubspot-sql";
-import { pendingProjectTickets } from "./hubspot-project";
+import { hashHubSpotProject, pendingProjectTickets, safeProject, verifiedProjectIntake, type HubSpotProject } from "./hubspot-project";
 import { activeProject, audit, conflict, forbidden, hidden, invalidField, recheck, type Actor } from "./hubspot-api-access";
+import { PublicError } from "../lib/security-controls";
 
 /** D-SYNC-1 §9.11 (S2): the project's PM confirms that the remaining existing HubSpot Tickets need no link. Exactly the
  * Tickets pending at that revision are released; a Ticket added later gates creation again. Idempotent. */
@@ -30,8 +31,12 @@ export async function releaseExistingTickets(actor:Actor,linkId:string,input:Rec
 }
 
 /** 2026-12-10: a staged HubSpot Project a PM decided not to handle in AIGC. It leaves the staged list only: the link becomes
- * history only (sync ignores it), carries this flag and keeps the reason. HubSpot is never written. */
+ * history only (Project sync ignores it), carries this flag and keeps the reason. HubSpot is never written. */
 export const dismissedProjectFlag="dismissed_in_aigc";
+export type StagedProjectDeps={db:HubSpotDatabase;config:HubSpotConfig;
+  /** The live Project, read outside any transaction; rejects with `projectMissing` when the Project itself is not found. */
+  readProject?:(externalProjectId:string)=>Promise<HubSpotProject>};
+const closedFlags=["external_cancelled","external_completed","remote_project_missing"];
 const stagedLink=(link:RowDataPacket|undefined,revision:number) => {
   if(!link || link.origin!=="hubspot" || !link.external_project_id) throw hidden();
   if(link.request_id || link.project_id || link.client_id || Number(link.revision)!==revision) throw conflict();
@@ -45,15 +50,22 @@ const linkRevision=(input:Record<string,unknown>) => {
 const projectNameOf=(link:RowDataPacket) => {
   try {const name=JSON.parse(String(link.raw_snapshot_json))?.properties?.hs_name;return typeof name==="string" && name ? name : null} catch {return null}
 };
+/** As for completing a staged Project: the connection must be on, and the link must belong to it. */
+async function liveConnection(c:PoolConnection,config:HubSpotConfig,link:RowDataPacket) {
+  const conn=await hsConnection(c,config);
+  if(conn.mode==="off") throw new PublicError("HubSpot is disabled.",503,"HUBSPOT_UNAVAILABLE");
+  if(link.connection_id!==conn.id) throw conflict();
+}
 /** Set a staged Project aside with a short reason. Needs the same rights as completing it (a PM with the HubSpot link permission). */
-export async function dismissStagedProject(actor:Actor,linkId:string,input:Record<string,unknown>,db:HubSpotDatabase=env.DB) {
+export async function dismissStagedProject(actor:Actor,linkId:string,input:Record<string,unknown>,deps:StagedProjectDeps) {
   if(actor.role!=="project") throw forbidden();
   const revision=linkRevision(input),reason=typeof input.reason==="string" ? input.reason.trim() : "";
   if(!reason || reason.length>200) throw invalidField();
-  return db.transaction(async c=>{
+  return deps.db.transaction(async c=>{
     await recheck(c,actor);
     const link=stagedLink((await c.execute<RowDataPacket[]>(psql.P06,[linkId]))[0][0],revision);
     if(link.sync_state!=="staging") throw conflict();
+    await liveConnection(c,deps.config,link);
     const at=new Date().toISOString();
     one((await c.execute<ResultSetHeader>(psql.P13,[JSON.stringify([...new Set([...flags0(link),dismissedProjectFlag])]),"history_only",
       JSON.stringify({dismissed:{reason,by:actor.email,at}}),link.id,link.revision]))[0]);
@@ -61,17 +73,51 @@ export async function dismissStagedProject(actor:Actor,linkId:string,input:Recor
     return {linkId:String(link.id),revision:revision+1,syncState:"history_only"};
   });
 }
-/** Put a Project that was set aside back in the staged list; the next sync run re-evaluates it. */
-export async function restoreDismissedProject(actor:Actor,linkId:string,input:Record<string,unknown>,db:HubSpotDatabase=env.DB) {
+/** Put a Project that was set aside back in the staged list. 2026-12-11: this one Project is first read from HubSpot (a
+ * read, never a write, and no sync run is started), so the list shows its company and stage as they are now. A Project
+ * that HubSpot closed meanwhile is restored too, but stays out of the list until HubSpot reopens it (`listed` is false).
+ * No request is created here: the next scheduled run admits the Project if it qualifies. */
+export async function restoreDismissedProject(actor:Actor,linkId:string,input:Record<string,unknown>,deps:StagedProjectDeps) {
   if(actor.role!=="project") throw forbidden();
-  const revision=linkRevision(input);
-  return db.transaction(async c=>{
+  const revision=linkRevision(input),{config}=deps;
+  if(!deps.readProject) throw new PublicError("HubSpot is unavailable.",503,"HUBSPOT_UNAVAILABLE");
+  const dismissed=(link:RowDataPacket|undefined) => {
+    const row=stagedLink(link,revision);
+    if(row.sync_state!=="history_only" || !flags0(row).includes(dismissedProjectFlag)) throw conflict();
+    return row;
+  };
+  const external=await deps.db.transaction(async c=>{
     await recheck(c,actor);
-    const link=stagedLink((await c.execute<RowDataPacket[]>(psql.P06,[linkId]))[0][0],revision);
-    if(link.sync_state!=="history_only" || !flags0(link).includes(dismissedProjectFlag)) throw conflict();
-    one((await c.execute<ResultSetHeader>(psql.P13,[JSON.stringify(flags0(link).filter(flag=>flag!==dismissedProjectFlag)),"staging",null,link.id,link.revision]))[0]);
-    await audit(c,actor,"hubspot.project.restore",String(link.id),{externalProjectId:link.external_project_id,name:projectNameOf(link)});
-    return {linkId:String(link.id),revision:revision+1,syncState:"staging"};
+    const link=dismissed((await c.execute<RowDataPacket[]>(psql.P06,[linkId]))[0][0]);
+    await liveConnection(c,config,link);
+    return String(link.external_project_id);
+  });
+  // Network never inside a transaction. Only "the Project itself was not found" counts as gone; any other failure changes nothing.
+  let live:HubSpotProject|null=null;
+  try {live=await deps.readProject(external);}
+  catch(error) {
+    if((error as {projectMissing?:boolean})?.projectMissing!==true) throw new PublicError("HubSpot could not be read. Try again shortly.",503,"HUBSPOT_UNAVAILABLE");
+  }
+  if(live && (live.portalId!==config.portalId || live.id!==external)) throw conflict();
+  return deps.db.transaction(async c=>{
+    await recheck(c,actor);
+    const link=dismissed((await c.execute<RowDataPacket[]>(psql.P06,[linkId]))[0][0]);
+    if(String(link.external_project_id)!==external) throw conflict();
+    await liveConnection(c,config,link);
+    let flags:string[],archived=false;
+    if(live) {
+      const mtime=dateInstant(live.properties.hs_lastmodifieddate);
+      if(!Number.isFinite(mtime)) throw conflict();
+      const fresh=await verifiedProjectIntake(c,live,config,await hsNow(c));
+      flags=[...new Set(fresh.flags)];archived=live.archived;
+      one((await c.execute<ResultSetHeader>(psql.P03,[null,null,"staging",JSON.stringify(safeProject(live)),null,JSON.stringify(flags),await hashHubSpotProject(live),mtime,null,null,link.id,link.revision]))[0]);
+    } else {
+      flags=[...new Set([...flags0(link).filter(flag=>flag!==dismissedProjectFlag),"remote_project_missing"])];
+      one((await c.execute<ResultSetHeader>(psql.P13,[JSON.stringify(flags),"staging",null,link.id,link.revision]))[0]);
+    }
+    const listed=!archived && !flags.some(flag=>closedFlags.includes(flag));
+    await audit(c,actor,"hubspot.project.restore",String(link.id),{externalProjectId:external,name:live?.properties.hs_name ?? projectNameOf(link),listed});
+    return {linkId:String(link.id),revision:revision+1,syncState:"staging",listed};
   });
 }
 

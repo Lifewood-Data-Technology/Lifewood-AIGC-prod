@@ -119,7 +119,9 @@ export async function pollProjects(state:{opts:HubSpotWorkerOptions},owner:strin
         await ingestHubSpotProject(db,config,owner,await withCompanyName(transport,config,project));
       } catch(err) {
         if(!isNotFoundError(err)) throw err;
-        await markMissingProject(db,config,owner,String(link.id));
+        // A 404 from something read with the Project (a company, a Ticket) is not proof the Project is gone: skip it this round.
+        if((err as {projectMissing?:boolean}).projectMissing===true) await markMissingProject(db,config,owner,String(link.id));
+        else console.warn("HubSpot Project read incomplete",{linkId:String(link.id)});
       }
     }
     await save(links.length===50 ? {...cursor,boundAfter:String(links.at(-1)!.id)} : {...cursor,watermark:cursor.upper,phase:"idle",after:null,boundAfter:""});
