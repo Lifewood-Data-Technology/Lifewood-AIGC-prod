@@ -75,7 +75,6 @@ test("a known customer without a live sales owner waits for a customer manager; 
 });
 
 test("migration 0018 adds the company table and the link confirmation columns, absent from older schema versions", async () => {
-  assert.equal(currentSchemaVersion, "0018");
   type Schema = { tables: Record<string, { columns: Record<string, unknown>; checkConstraints: Record<string, unknown> }> };
   const before: Schema = schemaForVersion("0017"), after: Schema = schemaForVersion("0018");
   assert.equal(before.tables.hubspot_company_clients, undefined);
@@ -90,4 +89,16 @@ test("migration 0018 adds the company table and the link confirmation columns, a
   assert.equal(migration.statements.length, 2);
   assert.match(migration.statements[0], /^CREATE TABLE hubspot_company_clients/);
   assert.match(migration.statements[1], /^ALTER TABLE hubspot_project_links ADD COLUMN client_source/);
+});
+
+// Iteration A (2026-12-10): 0019 adds the nullable production start day to language tasks.
+test("migration 0019 adds the production start day to language tasks, absent from 0018", async () => {
+  assert.equal(currentSchemaVersion, "0019");
+  type Schema = { tables: Record<string, { columns: Record<string, { notNull?: boolean }> }> };
+  const before: Schema = schemaForVersion("0018"), after: Schema = schemaForVersion("0019");
+  assert.equal(before.tables.language_projects.columns.production_start_date, undefined);
+  assert.equal(after.tables.language_projects.columns.production_start_date.notNull, false);
+  const migration = (await readMigrations()).find(row => row.version === "0019")!;
+  assert.equal(migration.statements.length, 1);
+  assert.match(migration.statements[0], /ALTER TABLE language_projects ADD COLUMN production_start_date VARCHAR\(255\) NULL;?$/);
 });

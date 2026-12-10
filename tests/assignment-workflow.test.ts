@@ -154,3 +154,49 @@ test("concurrent MySQL assignment confirmations return one snapshot and one expl
     try {await admin.query("DROP DATABASE IF EXISTS "+database);} finally {await admin.end();}
   }
 });
+
+// Iteration A (2026-12-10): the day production starts is chosen at assignment (default today) and recorded once.
+const businessDay=(offset=0)=>new Date(Date.parse(new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Singapore",year:"numeric",month:"2-digit",day:"2-digit"}).format(Date.now())+"T00:00:00Z")+offset*86400000).toISOString().slice(0,10);
+const startOf=(db:ReturnType<typeof contractDatabase>,id:string)=>({...db.sqlite.prepare("SELECT production_start_date d,status s FROM language_projects WHERE id=?").get(id)} as {d:string|null;s:string});
+
+test("assignment into production records the chosen start day once; reassignment and partial assignment keep it",async t=>{
+  const {db,send,task}=setup(t);
+  db.insert("accounts",{id:"e2",email:"e2",name:"E2",status:"active",access_group:"production",must_change_password:0});
+  const chosen=businessDay(-2);
+  const first=await send({assignments:JSON.stringify([editor,reviewer]),productionStartDate:chosen});
+  assert.equal(first.status,200,JSON.stringify(first.body));
+  assert.deepEqual(startOf(db,task),{d:chosen,s:"制作中"});
+  // A later reassignment (still in production) never moves the recorded day, whatever date is sent.
+  const again=await send({targets:JSON.stringify([{id:task,revision:2}]),assignments:JSON.stringify([{role:"editor",assigneeEmail:"e2",reason:"leave",notes:"handover"}]),productionStartDate:businessDay()});
+  assert.equal(again.status,200,JSON.stringify(again.body));
+  assert.deepEqual(startOf(db,task),{d:chosen,s:"制作中"});
+  // Only one role filled: the task stays unassigned and no day is recorded.
+  const partial=await send({targets:JSON.stringify([{id:"sibling",revision:1}]),assignments:JSON.stringify([editor])});
+  assert.equal(partial.status,200,JSON.stringify(partial.body));
+  assert.deepEqual(startOf(db,"sibling"),{d:null,s:"待分配"});
+  // Completing it without a chosen day records today's business date.
+  const rest=await send({targets:JSON.stringify([{id:"sibling",revision:2}]),assignments:JSON.stringify([reviewer])});
+  assert.equal(rest.status,200,JSON.stringify(rest.body));
+  assert.deepEqual(startOf(db,"sibling"),{d:businessDay(),s:"制作中"});
+});
+
+test("an invalid production start day is refused before anything changes",async t=>{
+  const {db,send,task}=setup(t);
+  for(const bad of ["2026-02-30","10/12/2026",businessDay(400)]) {
+    const res=await send({assignments:JSON.stringify([editor,reviewer]),productionStartDate:bad});
+    assert.equal(res.status,422,bad);assert.equal(res.body.code,"INVALID_PRODUCTION_START_DATE",bad);
+  }
+  assert.deepEqual(startOf(db,task),{d:null,s:"待分配"});
+});
+
+test("an editor's first progress report on a waiting task records the start day only when none is recorded",async t=>{
+  const {PROGRESS_ENTERS_PRODUCTION_SQL}=await import("../db/backend");
+  const {db}=setup(t);
+  db.insert("language_projects",{id:"waiting",video_id:"waiting",project_id:"P",status:"待制作",revision:1});
+  db.insert("language_projects",{id:"dated",video_id:"dated",project_id:"P",status:"待制作",revision:1,production_start_date:"2026-12-01"});
+  db.insert("language_projects",{id:"running",video_id:"running",project_id:"P",status:"制作中",revision:1});
+  for(const id of ["waiting","dated","running"]) db.sqlite.prepare(PROGRESS_ENTERS_PRODUCTION_SQL).run("2026-12-10","2026-12-10T08:00:00Z",id);
+  assert.deepEqual(startOf(db,"waiting"),{d:"2026-12-10",s:"制作中"});
+  assert.deepEqual(startOf(db,"dated"),{d:"2026-12-01",s:"制作中"});
+  assert.deepEqual(startOf(db,"running"),{d:null,s:"制作中"},"a task already in production is not given a day by a later report");
+});

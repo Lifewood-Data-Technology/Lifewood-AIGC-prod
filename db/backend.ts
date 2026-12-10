@@ -1,5 +1,7 @@
+import { supportedLanguages } from "../lib/supported-languages";
 import { activeAsset, cardSelect, liveAssetFile, memberSelect, readAssetBrowser, readAssetPreviews } from "./asset-browser";
 import { readHubSpotConfig } from "../runtime/hubspot-transport";
+import { calendarDay, hintHubSpotOutbound } from "./hubspot-integration";
 import { acceptedHubSpotScope, recordHubSpotDelivery, reviseSubmittedHubSpot } from "./hubspot-workflow";
 import { enqueueHubSpotOrigin, applyHubSpotLifecycle } from "./hubspot-integration";
 import { hubSpotPlatformSummary } from "./hubspot-platform";
@@ -1895,28 +1897,23 @@ const renderOutputDirectories = [
 // en-GB keeps "English" and only its zh/en display labels say UK. `ar` stays valid for
 // historical records but is no longer offered for selection (new Arabic work uses ar-SA,
 // which is listed first so a legacy name lookup of "Arabic" resolves to it).
-const supportedLanguages = [
-  { code: "en-US", name: "English (US)", zh: "英语（美国）", en: "English (US)" },
-  { code: "en-GB", name: "English", zh: "英语（英国）", en: "English (UK)" },
-  { code: "zh-CN", name: "Chinese", zh: "中文", en: "Chinese" },
-  { code: "ms-MY", name: "Bahasa Melayu", zh: "马来语", en: "Bahasa Melayu" },
-  { code: "th-TH", name: "Thai", zh: "泰语", en: "Thai" },
-  { code: "id-ID", name: "Indonesian", zh: "印度尼西亚语", en: "Indonesian" },
-  { code: "vi-VN", name: "Vietnamese", zh: "越南语", en: "Vietnamese" },
-  { code: "ja-JP", name: "Japanese", zh: "日语", en: "Japanese" },
-  { code: "ko-KR", name: "Korean", zh: "韩语", en: "Korean" },
-  { code: "yue-HK", name: "Cantonese", zh: "粤语", en: "Cantonese" },
-  { code: "es-ES", name: "Spanish", zh: "西班牙语", en: "Spanish" },
-  { code: "pt-BR", name: "Portuguese", zh: "葡萄牙语", en: "Portuguese" },
-  { code: "ar-SA", name: "Arabic", zh: "阿拉伯语", en: "Arabic" },
-  { code: "zh-TW", name: "Chinese (Traditional)", zh: "繁体中文", en: "Chinese (Traditional)" },
-  { code: "es-419", name: "Spanish (Latin America)", zh: "西班牙语（拉丁美洲）", en: "Spanish (Latin America)" },
-  { code: "fr-FR", name: "French", zh: "法语", en: "French" },
-  { code: "de-DE", name: "German", zh: "德语", en: "German" },
-  { code: "it-IT", name: "Italian", zh: "意大利语", en: "Italian" },
-  { code: "ar", name: "Arabic", zh: "阿拉伯语", en: "Arabic" },
-  { code: "hi-IN", name: "Hindi", zh: "印地语", en: "Hindi" },
-] as const;
+/** Iteration A (2026-12-10): an editor's progress report on a waiting task moves it into production and records the start day if
+ * none was chosen at assignment. production_start_date is assigned before status: MySQL evaluates SET left to right, so both
+ * expressions read the row's previous status (SQLite reads old values anyway). Binds: start day, updated_at, task id. */
+export const PROGRESS_ENTERS_PRODUCTION_SQL = "UPDATE language_projects SET production_start_date = CASE WHEN status = '待制作' AND production_start_date IS NULL THEN ? ELSE production_start_date END, status = CASE WHEN status = '待制作' THEN '制作中' ELSE status END, updated_at = ?, revision = revision + 1 WHERE id = ?";
+/** Iteration A (2026-12-10): today's business date (the HubSpot time zone, Singapore by default) for production start days. */
+export function productionBusinessDay() {
+  let timeZone = "Asia/Singapore";
+  try { timeZone = readHubSpotConfig()?.timeZone || timeZone; } catch { /* a broken HubSpot config never blocks production */ }
+  return calendarDay(new Date().toISOString(), timeZone) || new Date().toISOString().slice(0, 10);
+}
+/** A real calendar date in YYYY-MM-DD, within a year of today (a typo like 2062 or 1926 is refused). */
+function validProductionStartDate(value: string) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const day = new Date(`${value}T00:00:00Z`);
+  if (!Number.isFinite(day.getTime()) || day.toISOString().slice(0, 10) !== value) return false;
+  return Math.abs(day.getTime() - Date.parse(`${productionBusinessDay()}T00:00:00Z`)) <= 366 * 86400000;
+}
 const customerRegions = new Set<string>(customerRegionOptions.map(([value]) => value));
 const customerIndustries = new Set([
   "FMCG",
@@ -10259,9 +10256,9 @@ export async function runWorkflowAction(
         ),
       db
         .prepare(
-          `UPDATE language_projects SET status = CASE WHEN status = '待制作' THEN '制作中' ELSE status END, updated_at = ?, revision = revision + 1 WHERE id = ?`,
+          PROGRESS_ENTERS_PRODUCTION_SQL,
         )
-        .bind(now, languageProjectId),
+        .bind(productionBusinessDay(), now, languageProjectId),
       projectSummaryUpdateStatement(db, String(language.project_id)),
       db
         .prepare(
@@ -10319,6 +10316,8 @@ export async function runWorkflowAction(
       ${sourceCheckpoint ? "AND EXISTS(SELECT 1 FROM production_checkpoints WHERE id=? AND updated_at=?)" : ""}
       ${directEdit ? "AND EXISTS(SELECT 1 FROM production_checkpoints WHERE id=? AND status='ready' AND editable_until>=?) AND NOT EXISTS(SELECT 1 FROM handover_records WHERE checkpoint_id=?)" : ""}`;
     await guardedMutation(db, checkpointGuard, [...checkpointAuthority.values,languageProjectId,actor.email,Number(language.revision),String(language.status),JSON.stringify(requestedVersionIds),...readable.values,...(sourceCheckpoint?[String(sourceCheckpoint.id),String(sourceCheckpoint.updated_at)]:[]),...(directEdit?[checkpointId,now,checkpointId]:[])], statements);
+    // Iteration A: a task that just entered production can get its HubSpot Ticket now instead of after the next poll.
+    if (String(language.status) === "待制作") hintHubSpotOutbound();
     return {
       ok: true,
       checkpointId,
@@ -10341,6 +10340,11 @@ export async function runWorkflowAction(
     if (!Array.isArray(targets) || targets.length<1 || targets.length>20 || targets.some(row=>!row || typeof row.id!=="string" || !Number.isSafeInteger(row.revision)) || new Set(targets.map(row=>row.id)).size!==targets.length) throw new PublicError("Select 1–20 language tasks.");
     const assignments = parseAssignments(payload);
     if (assignments.some(change => change.targetIds?.some(id => !targets.some(target => target.id === id)))) throw new PublicError("Invalid assignment selection.");
+    // Iteration A (2026-12-10): the day production starts, chosen in the assignment dialog (default: today's business date).
+    // Recorded only for tasks this assignment moves into production and only when none is recorded yet.
+    const productionStartDate = payload.productionStartDate?.trim() || productionBusinessDay();
+    if (!validProductionStartDate(productionStartDate)) throw new PublicError("Choose a valid production start date.", 422, "INVALID_PRODUCTION_START_DATE");
+    let enteredProduction = false;
     const audit = auditRequestContext.getStore();
     const authority = await authorityGuard("projects.manage");
     const conditions = [authority.sql], values = [...authority.values], statements: DatabaseStatement[] = [];
@@ -10379,7 +10383,9 @@ export async function runWorkflowAction(
       const reviewer = taskChanges.find(change => change.role === "reviewer")?.assignee.email || String(task.reviewer_email || "");
       const nextStatus=["待分配","待补充资料"].includes(String(task.status))?(editor&&reviewer?"制作中":"待分配"):String(task.status);
       conditions.push("EXISTS (SELECT 1 FROM language_projects lp JOIN projects p ON p.id=lp.project_id JOIN clients c ON c.id=p.client_id WHERE lp.id=? AND lp.revision=? AND lp.status NOT IN ('已交付','已归档','已终止') AND p.status NOT IN ('已归档','已终止','已交付') AND c.deleted_at IS NULL AND c.status<>'Disabled') AND NOT EXISTS (SELECT 1 FROM handover_records WHERE language_project_id=? AND status='pending')"); values.push(String(task.id),requested.revision,String(task.id));
-      statements.push(db.prepare("UPDATE language_projects SET editor_email=?,reviewer_email=?,status=?,revision=revision+1,updated_at=? WHERE id=?").bind(editor||null,reviewer||null,nextStatus,now,task.id));
+      const entering = nextStatus === "制作中" && ["待分配","待补充资料"].includes(String(task.status));
+      if (entering) enteredProduction = true;
+      statements.push(db.prepare("UPDATE language_projects SET editor_email=?,reviewer_email=?,status=?,production_start_date=COALESCE(production_start_date,?),revision=revision+1,updated_at=? WHERE id=?").bind(editor||null,reviewer||null,nextStatus,entering?productionStartDate:null,now,task.id));
       const historyNotes: string[] = [];
       for (const {role,assignee,reason,notes,attachmentIds: roleFiles} of taskChanges) {
         const previous=String(task[role==="editor"?"editor_email":"reviewer_email"]||"");
@@ -10433,6 +10439,8 @@ export async function runWorkflowAction(
       }
       throw error;
     }
+    // Iteration A: tasks that just entered production get their HubSpot Tickets in the next sync round; wake it now.
+    if (enteredProduction) hintHubSpotOutbound();
     return {ok:true,count:targets.length,tasks:snapshots};
   }
   if (action === "project.handover.prepare") {
@@ -10736,15 +10744,20 @@ export async function runWorkflowAction(
       ["待分配", "待补充资料"].includes(String(target.status))
         ? "制作中"
         : String(target.status);
+    // Iteration A (2026-12-10): entering production here records the start day once (chosen, or today's business date).
+    const entering = nextStatus === "制作中" && String(target.status) !== "制作中";
+    const productionStartDate = payload.productionStartDate?.trim() || productionBusinessDay();
+    if (entering && !validProductionStartDate(productionStartDate)) throw new PublicError("Choose a valid production start date.", 422, "INVALID_PRODUCTION_START_DATE");
     const statements: DatabaseStatement[] = [
       db
         .prepare(
-          `UPDATE language_projects SET editor_email = ?, reviewer_email = ?, status = ?, updated_at = ?, revision = revision + 1 WHERE id = ?`,
+          `UPDATE language_projects SET editor_email = ?, reviewer_email = ?, status = ?, production_start_date = COALESCE(production_start_date, ?), updated_at = ?, revision = revision + 1 WHERE id = ?`,
         )
         .bind(
           payload.editorEmail,
           payload.reviewerEmail,
           nextStatus,
+          entering ? productionStartDate : null,
           now,
           target.id,
         ),
@@ -10869,6 +10882,7 @@ export async function runWorkflowAction(
       ],
       statements,
     );
+    if (entering) hintHubSpotOutbound();
     return { ok: true, status: nextStatus };
   }
   if (action === "production.submit_qc") {

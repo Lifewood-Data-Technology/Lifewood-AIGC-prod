@@ -1204,6 +1204,9 @@ export type HubSpotAcceptanceState = {
   mode: "auto" | "choose"; options: { id: string; label: string }[]; allowProject: boolean;
   /** D-SYNC-1: set when the request came from a HubSpot Project instead of a Ticket. */
   project?: HubSpotProjectLinkSummary;
+  /** Iteration A (2026-12-10): what HubSpot gets on acceptance. Tickets are no longer created then: a task gets its Ticket once
+   * people are assigned and production starts, unless the Project already has Tickets or creation is off. */
+  autoTickets?: { mode: "later" } | { mode: "existing"; count: number } | { mode: "off" };
 };
 /** Mirrors acceptedHubSpotScope: the ticket binds to one language task or an explicit whole-project scope. */
 export function hubspotAcceptance(summary: HubSpotPlatformSummary | null | undefined, request: Row | null, plannedLanguages: string[][], projectTasks: Row[], locale: HubSpotLocale): HubSpotAcceptanceState | null {
@@ -1220,8 +1223,12 @@ export function hubspotAcceptance(summary: HubSpotPlatformSummary | null | undef
     else if (!["synced", "outbox_pending"].includes(projectLink.syncState)) blocked.push(pick(locale, `HubSpot 项目当前为「${hubspotSyncLabel(projectLink.syncState, locale)}」，请先完成核对。`, `The HubSpot project is "${hubspotSyncLabel(projectLink.syncState, locale)}". Resolve it first.`));
     if (!projectLink.companyReview && projectLink.stage !== "Planning" && projectLink.stage !== "Execution") blocked.push(pick(locale, `HubSpot 项目阶段为「${hubspotProjectStageLabel(projectLink.stage, locale)}」，不能受理。`, `The HubSpot project stage is "${hubspotProjectStageLabel(projectLink.stage, locale)}" and cannot be accepted.`));
     if (!plannedLanguages.length) blocked.push(pick(locale, "请至少核定 1 片视频。", "Confirm at least one video."));
-    if (projectLink.ticketCount) notices.push(pick(locale, `该项目在 HubSpot 已有 ${projectLink.ticketCount} 张工单，受理后可在项目内关联到对应语言任务，避免重复建单。`, `The project already has ${projectLink.ticketCount} HubSpot tickets. After acceptance, link them to their language tasks to avoid duplicates.`));
-    return { link: null, blocked, notices, code: null, mode: "auto", options: [], allowProject: false, project: projectLink };
+    // Iteration A: one status line replaces the old "already has N tickets" notice. S3 holds new Tickets while the HubSpot
+    // Project has unlinked ones, and creates none when creation is off, read-only or limited to an allowlist.
+    const autoTickets: HubSpotAcceptanceState["autoTickets"] = !summary.createEnabled ? { mode: "off" }
+      : projectLink.ticketCount ? { mode: "existing", count: projectLink.ticketCount }
+      : { mode: "later" };
+    return { link: null, blocked, notices, code: null, mode: "auto", options: [], allowProject: false, project: projectLink, autoTickets };
   }
   if (!link) return { link: null, blocked: [pick(locale, "未找到对应的 HubSpot 工单，请先同步后再受理。", "The HubSpot ticket is not visible. Sync before accepting.")], notices, code: null, mode: "auto", options: [], allowProject: false };
   if (link.bindingMode === "aigc_origin" && !link.ticketId) return null;
@@ -1266,6 +1273,14 @@ export function hubspotAcceptancePayload(state: HubSpotAcceptanceState | null, v
   }
   return {};
 }
+/** Iteration A (2026-12-10): one line on what happens in HubSpot after acceptance (no Ticket is created at acceptance). */
+function HubSpotAutoTickets({ value, locale }: { value: NonNullable<HubSpotAcceptanceState["autoTickets"]>; locale: HubSpotLocale }) {
+  return <p className="hs-auto-tickets">{value.mode === "existing"
+    ? pick(locale, `HubSpot 已有 ${value.count} 张工单，受理后可在项目页关联到对应语言任务或放行。`, `HubSpot already has ${value.count} tickets; after acceptance, link them to their language tasks or release them on the project page.`)
+    : value.mode === "later"
+      ? pick(locale, "受理后仅关联 HubSpot 项目，暂不建工单；待项目内拆定任务并分配人员开始制作时，再自动同步新建 HubSpot 工单。", "Acceptance links the HubSpot project only. Tickets are created automatically later, when tasks are planned and people are assigned to start production.")
+      : pick(locale, "受理后仅关联 HubSpot 项目，暂不自动建工单。", "Acceptance links the HubSpot project only; tickets are not created automatically.")}</p>;
+}
 export function HubSpotAcceptanceScope({ state, value, onChange, locale, acknowledge }: {
   state: HubSpotAcceptanceState | null; value: HubSpotAcceptanceValue; onChange: (value: HubSpotAcceptanceValue) => void; locale: HubSpotLocale;
   /** D-SYNC-1: lets the PM keep the local version of a reviewed HubSpot Project right where acceptance is blocked; plan v3
@@ -1278,15 +1293,14 @@ export function HubSpotAcceptanceScope({ state, value, onChange, locale, acknowl
   if (project && hubspotCompanyReviewPending(project) && acknowledge) return <section className="full-field hs-accept" aria-label={pick(locale, "HubSpot 项目信息", "HubSpot project")}>
     <div className="hs-section-head"><h3>{pick(locale, "HubSpot 项目", "HubSpot project")} <span className="hs-num hs-inline-muted">#{s(project.externalProjectId)}</span></h3>
       <span className="hs-chips"><span className="hs-pill warn">{pick(locale, "公司待核对", "Company to review")}</span></span>
-      <small>{pick(locale, "核对完成后，会重新读取 HubSpot 的阶段、语种和交期，再继续受理。", "After the review, the HubSpot stage, languages and due date are read again before acceptance.")}</small></div>
+      <small>{pick(locale, "核对完成后，会重新读取 HubSpot 的阶段和交期，再继续受理。", "After the review, the HubSpot stage and due date are read again before acceptance.")}</small></div>
     {state.blocked.filter(text => text !== pick(locale, ...COMPANY_REVIEW_BLOCK)).map(text => <Notice key={text} tone="bad" alert title={text} />)}
     <HubSpotAcknowledge link={project} context={{ clients: acknowledge.clients ?? [], salesOwners: acknowledge.salesOwners, canCreateCustomer: acknowledge.canCreateCustomer }} locale={locale} refresh={acknowledge.refresh} localize={acknowledge.localize} />
   </section>;
   if (project) return <section className="full-field hs-accept" aria-label={pick(locale, "HubSpot 项目信息", "HubSpot project")}>
-    <div className="hs-section-head"><h3>{pick(locale, "HubSpot 项目（只读）", "HubSpot project (read only)")}</h3><span className="hs-chips"><HubSpotProjectStageBadge stage={project.stage} locale={locale} /><HubSpotSyncBadge state={project.syncState} locale={locale} /></span></div>
+    <div className="hs-section-head"><h3>{pick(locale, "关联的 HubSpot 项目", "Linked HubSpot project")}</h3><span className="hs-chips"><HubSpotProjectStageBadge stage={project.stage} locale={locale} /><HubSpotSyncBadge state={project.syncState} locale={locale} /></span></div>
     <dl className="hs-facts">
       <div><dt>{pick(locale, "项目", "Project")}</dt><dd className="hs-num">#{s(project.externalProjectId)}</dd></div>
-      <div><dt>{pick(locale, "原始语种", "Source languages")}</dt><dd>{project.languages ? project.languages.split(";").map(value => hubspotLanguageLabel(value.trim(), locale)).join(pick(locale, "、", ", ")) : pick(locale, "未填写，受理时核定", "Not set; confirm at acceptance")}</dd></div>
       <div><dt>{pick(locale, "客户要求交付日", "Customer due date")}</dt><dd className="hs-num">{hubspotDate(project.externalDueDate) || pick(locale, "HubSpot 未提供", "Not in HubSpot")}</dd></div>
       {project.plannedDueDate ? <div><dt>{pick(locale, "PM 计划交付日", "PM planned due date")}</dt><dd className="hs-num">{hubspotDate(project.plannedDueDate)}</dd></div> : null}
       <div><dt>{pick(locale, "已有工单", "Existing tickets")}</dt><dd className="hs-num">{project.ticketCount}</dd></div>
@@ -1294,6 +1308,9 @@ export function HubSpotAcceptanceScope({ state, value, onChange, locale, acknowl
     </dl>
     {state.blocked.map(text => <Notice key={text} tone="bad" alert title={text} />)}
     {!state.blocked.length && state.notices.map(text => <Notice key={text} tone="info" title={text} />)}
+    {state.autoTickets && <HubSpotAutoTickets value={state.autoTickets} locale={locale} />}
+    {/* Iteration A (2026-12-10): names are not written back to HubSpot. */}
+    <p className="hs-field-note">{pick(locale, "名称以 AIGC 为准，受理后改名不会同步到 HubSpot。", "Names follow AIGC; later renames are not synced to HubSpot.")}</p>
     {project.syncState === "pending_review" && acknowledge && <HubSpotAcknowledge link={project} context={{ clients: acknowledge.clients ?? [], salesOwners: acknowledge.salesOwners, canCreateCustomer: acknowledge.canCreateCustomer }} locale={locale} refresh={acknowledge.refresh} localize={acknowledge.localize} />}
   </section>;
   return <section className="full-field hs-accept" aria-label={pick(locale, "HubSpot 工单信息", "HubSpot ticket")}>

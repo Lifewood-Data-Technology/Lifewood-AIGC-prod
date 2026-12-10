@@ -52,7 +52,7 @@ function fakeDb(patch:Partial<State>={}) {
     if(statement===psql.P46) return [state.deseret.filter(id=>id===args[0] && !state.projectLinks.some(l=>l.project_id===id)).map(id=>({id}))];
     if(statement===psql.P14) return [state.projectLinks.filter(l=>l.project_id===args[0]).map(l=>({...l}))];
     if(statement===psql.P16) return [state.projectLinks.filter(l=>l.project_id && l.external_project_id).map(l=>({...l}))];
-    if(statement===psql.P17) return [state.tasks.filter(t=>t.project_id===args[0] && !["已终止","已暂停","已交付","已归档"].includes(String(t.status)) && !state.ticketLinks.some(l=>l.project_id===t.project_id && (l.language_project_id===t.id || l.language_project_id==null))).map(t=>({id:t.id}))];
+    if(statement===psql.P17) return [state.tasks.filter(t=>t.project_id===args[0] && !["已终止","已暂停","已交付","已归档","待分配","待补充资料"].includes(String(t.status)) && !state.ticketLinks.some(l=>l.project_id===t.project_id && (l.language_project_id===t.id || l.language_project_id==null))).map(t=>({id:t.id}))];
     if(statement===psql.P21) return [state.projectLinks.filter(l=>(["pending","retry"].includes(String(l.op_state)) && Number(l.op_next_ms)<=now) || l.op_state==="uncertain").map(l=>({...l}))];
     if(statement===psql.P26) return [state.deseret.filter(id=>!state.projectLinks.some(l=>l.project_id===id)).map(id=>({id}))];
     if(statement===psql.P29) return [state.tasks.filter(t=>t.id===args[0] && t.project_id===args[1])];
@@ -66,7 +66,7 @@ function fakeDb(patch:Partial<State>={}) {
     // Delivery proof of a task without a Ticket (db/hubspot-delivery.ts): delivered tasks carry a signed delivery date.
     if(statement.startsWith("SELECT lp.id,lp.status,")) return [state.tasks.filter(t=>t.project_id===args[0] && t.status!=="已终止" && (args[1]==null || t.id===args[1]))
       .map(t=>({id:t.id,status:t.status,locked:0,signed_at:t.signed_at??"2026-12-06T02:00:00.000Z"}))];
-    if(statement===psql.P35) return [state.projectLinks.filter(l=>l.external_project_id && l.sync_state==="synced" && state.tasks.some(t=>t.project_id===l.project_id && !["已终止","已暂停","已交付","已归档"].includes(String(t.status)) && !state.ticketLinks.some(x=>x.project_id===t.project_id && (x.language_project_id===t.id || x.language_project_id==null)))).map(l=>({...l}))];
+    if(statement===psql.P35) return [state.projectLinks.filter(l=>l.external_project_id && l.sync_state==="synced" && state.tasks.some(t=>t.project_id===l.project_id && !["已终止","已暂停","已交付","已归档","待分配","待补充资料"].includes(String(t.status)) && !state.ticketLinks.some(x=>x.project_id===t.project_id && (x.language_project_id===t.id || x.language_project_id==null)))).map(l=>({...l}))];
     if(statement===psql.P36) return [state.projectLinks.filter(l=>l.project_id && l.external_project_id && String(l.id)>String(args[1])).map(l=>({...l}))];
     if(statement===psql.P34) {const l=link(args[1]);if(!l||l.revision!==args[2])return ok(0);Object.assign(l,{released_ticket_ids:args[0],revision:Number(l.revision)+1});return ok();}
     if(statement===sql.L04) return [state.ticketLinks.filter(l=>l.project_id===args[0]).map(l=>({id:l.id,language_project_id:l.language_project_id}))];
@@ -270,9 +270,9 @@ test("S5 creates one Deseret Project with company and deal, or claims an existin
 });
 
 test("a task Ticket carries the language task key, PM owner, mapped duration and the Project's Primary company",async()=>{
-  const f=fakeDb({projectLinks:[acceptedLink({released_ticket_ids:JSON.stringify(["9001"])})],tasks:[{id:"t-1",project_id:"p1",status:"制作中",language:"英语（美国）",language_code:"en-US",due_date:"2026-12-20",video_name:"Clinic intro",duration_seconds:45}]});
+  const f=fakeDb({projectLinks:[acceptedLink({released_ticket_ids:JSON.stringify(["9001"])})],tasks:[{id:"t-1",project_id:"p1",status:"制作中",language:"英语（美国）",language_code:"en-US",due_date:"2026-12-20",video_name:"Clinic intro",duration_seconds:45,aspect_ratio:"9:16"}]});
   const link={id:"tl",project_id:"p1",language_project_id:"t-1",client_id:"client"};
-  assert.deepEqual(await taskTicket(f.c,config,link as never),{companyId:"22",externalProjectId:"5001",properties:{aigc_origin_key:"task:t-1",subject:"Dental · Clinic intro · 英语（美国）",
+  assert.deepEqual(await taskTicket(f.c,config,link as never),{companyId:"22",externalProjectId:"5001",properties:{aigc_origin_key:"task:t-1",subject:"Dental · Clinic intro · 45s · 9:16 · 英语（美国）",
     hubspot_owner_id:"95",service_type:"video_generation",hs_pipeline:"31",hs_pipeline_stage:"4243065534",target_completion_date:"2026-12-20T00:00:00.000Z",aigc_language:"English",aigc_video_duration:"45s"}});
   f.state.tasks[0].duration_seconds=37;
   assert.equal(((await taskTicket(f.c,config,link as never)) as {properties:Row}).properties.aigc_video_duration,"Custom");
@@ -491,4 +491,83 @@ test("plan v2 §4.1: a Project completed in AIGC without a company mapping gets 
   assert.equal((await enqueueHubSpotProjectWork({db:g.db,config:unmapped,transport:transport()},"lease")).tickets,1);
   const h=fakeDb({projectLinks:[acceptedLink()],tasks:[{id:"t-1",project_id:"p1",status:"制作中"}],ticketLinks:[{...closedTicket("3"),external_object_id:"9001"}]});
   assert.equal((await enqueueHubSpotProjectWork({db:h.db,config:unmapped,transport:transport()},"lease")).tickets,0,"no mapping and no confirmation");
+});
+
+// Iteration A (2026-12-10): an AIGC-side write wakes the sync shortly after the transaction instead of waiting for the poll.
+test("a queued HubSpot write wakes the sync once, after a short delay; nothing queued wakes nothing",async()=>{
+  const {setHubSpotOutboundWaker,hintHubSpotOutbound,HUBSPOT_WAKE_DELAY_MS}=await import("../db/hubspot-integration.ts");
+  test.mock.timers.enable({apis:["setTimeout"]});
+  let woken=0;
+  try {
+    setHubSpotOutboundWaker(()=>{woken++;});
+    const tasks=[{id:"t-1",project_id:"p1",status:"制作中"}];
+    const gated=fakeDb({projectLinks:[acceptedLink({intake_flags_json:JSON.stringify(["existing_tickets_pending"])})],tasks});
+    await enqueueHubSpotProjectWork({db:gated.db,config,transport:transport()},"lease");
+    test.mock.timers.tick(HUBSPOT_WAKE_DELAY_MS);
+    assert.equal(woken,0,"nothing queued");
+    const released=fakeDb({projectLinks:[acceptedLink()],tasks,ticketLinks:[{...closedTicket("3"),external_object_id:"9001"}]});
+    assert.equal((await enqueueHubSpotProjectWork({db:released.db,config,transport:transport()},"lease")).tickets,1);
+    test.mock.timers.tick(HUBSPOT_WAKE_DELAY_MS-1);
+    assert.equal(woken,0,"waits for the enclosing transaction to commit");
+    test.mock.timers.tick(1);
+    assert.equal(woken,1);
+    hintHubSpotOutbound();hintHubSpotOutbound();
+    test.mock.timers.tick(HUBSPOT_WAKE_DELAY_MS);
+    assert.equal(woken,2,"several writes in one moment wake once");
+    setHubSpotOutboundWaker(()=>{throw Error("sync unavailable");});
+    hintHubSpotOutbound();
+    assert.doesNotThrow(()=>test.mock.timers.tick(HUBSPOT_WAKE_DELAY_MS),"a failed wake never reaches the business write");
+    setHubSpotOutboundWaker(null);
+    hintHubSpotOutbound();
+    test.mock.timers.tick(HUBSPOT_WAKE_DELAY_MS);
+    assert.equal(woken,2,"no sync service, no wake");
+  } finally {setHubSpotOutboundWaker(null);test.mock.timers.reset();}
+});
+
+// Iteration A (2026-12-10): one subject rule for S3 Tickets and the acceptance preview — "project · video · 45s · 9:16 · language".
+test("task Ticket subjects carry the version (duration, aspect) and leave out repeats, pending and missing values",async()=>{
+  const {hubspotTicketSubject:subject,hubspotTicketLanguage}=await import("../lib/hubspot-ticket-subject.ts");
+  const t=(projectName:string,videoName:string,durationSeconds:unknown,aspectRatio:unknown,language="English (US)")=>subject({projectName,videoName,durationSeconds,aspectRatio,language});
+  assert.equal(t("Dental","Clinic intro",45,"16:9"),"Dental · Clinic intro · 45s · 16:9 · English (US)");
+  assert.equal(t("FITMI 品牌短片","FITMI 品牌短片",60,"1:1"),"FITMI 品牌短片 · 60s · 1:1 · English (US)","a video repeating the project name");
+  assert.equal(t("Wright, Jason. Dear Missionary · DB-c51510d6981e","Wright, Jason. Dear Missionary",180,"9:16"),
+    "Wright, Jason. Dear Missionary · DB-c51510d6981e · 180s · 9:16 · English (US)","a Deseret book: the video repeats the title part");
+  assert.equal(t("Brand  Film","brand film ",null,""),"Brand  Film · English (US)","case and spacing ignored; missing values left out");
+  assert.equal(t("P","Trailer",undefined,"pending"),"P · Trailer · English (US)","pending aspect and missing duration are left out");
+  assert.equal(t("P","Trailer","","16 : 9"),"P · Trailer · 16:9 · English (US)","a spaced ratio is normalised");
+  assert.equal(t("P","Trailer",0,"0:9"),"P · Trailer · English (US)","zero values are not versions");
+  assert.equal(t("P","Trailer",45.5,"x"),"P · Trailer · English (US)","non-integer seconds and invalid ratios are left out");
+  assert.equal(t("Direct Messages","Direct Messages-45s",45,"16:9"),"Direct Messages · Direct Messages-45s · 16:9 · English (US)","the name already says 45s");
+  assert.equal(t("Spot 9：16","Spot cut",30,"9:16"),"Spot 9：16 · Spot cut · 30s · English (US)","the name already says 9:16");
+  assert.equal(t("Promo","Promo 45 秒版",45,"9:16"),"Promo · Promo 45 秒版 · 9:16 · English (US)","45 秒 counts as the duration");
+  assert.equal(t("Promo","145s cut",45,"16:9"),"Promo · 145s cut · 45s · 16:9 · English (US)","145s is not 45s");
+  assert.equal(t("Brand Film Part 2","Brand Film",30,"16:9"),"Brand Film Part 2 · Brand Film · 30s · 16:9 · English (US)","a prefix alone is not a repeat");
+  assert.equal(t("x".repeat(300),"v",15,"1:1").length,255);
+  assert.equal(hubspotTicketLanguage("en-US"),"English (US)");assert.equal(hubspotTicketLanguage("en-GB"),"English");assert.equal(hubspotTicketLanguage("xx"),"xx");
+});
+
+// Iteration A (2026-12-10): a task gets its HubSpot Ticket once people are assigned and production starts, not at acceptance.
+test("S3 waits for production: unassigned tasks get no Ticket, and a started one carries its start day",async()=>{
+  assert.match(psql.P17,/'待分配','待补充资料'/);assert.match(psql.P35,/'待分配','待补充资料'/);
+  const ticket={...closedTicket("3"),external_object_id:"9001"};
+  const waiting=fakeDb({projectLinks:[acceptedLink()],tasks:[{id:"t-1",project_id:"p1",status:"待分配"},{id:"t-2",project_id:"p1",status:"待补充资料"}],ticketLinks:[ticket]});
+  assert.equal((await enqueueHubSpotProjectWork({db:waiting.db,config,transport:transport()},"lease")).tickets,0,"accepted but not assigned");
+  const started=fakeDb({projectLinks:[acceptedLink()],tasks:[{id:"t-1",project_id:"p1",status:"制作中"},{id:"t-2",project_id:"p1",status:"待分配"}],ticketLinks:[ticket]});
+  assert.equal((await enqueueHubSpotProjectWork({db:started.db,config,transport:transport()},"lease")).tickets,1);
+  assert.deepEqual(started.state.enqueued.map(args=>args[1]),["create:task:t-1"]);
+  // The Ticket carries the start day in HubSpot's Start Date format; none (or an invalid value) leaves the field out.
+  const link={id:"tl",project_id:"p1",language_project_id:"t-1",client_id:"client"};
+  const task={id:"t-1",project_id:"p1",status:"制作中",language:"English (US)",language_code:"en-US",due_date:"2026-12-20",video_name:"Clinic intro",duration_seconds:45,aspect_ratio:"16:9"};
+  const props=async(patch:Row)=>((await taskTicket(fakeDb({projectLinks:[acceptedLink({released_ticket_ids:JSON.stringify(["9001"])})],tasks:[{...task,...patch}]}).c,config,link as never)) as {properties?:Row;blocked?:string});
+  assert.equal((await props({production_start_date:"2026-12-08"})).properties?.aigc_start_date,"2026-12-08T00:00:00.000Z");
+  assert.equal(Object.hasOwn((await props({})).properties!,"aigc_start_date"),false);
+  assert.equal(Object.hasOwn((await props({production_start_date:"2026-02-30"})).properties!,"aigc_start_date"),false);
+  // A queued create whose task went back to unassigned is not sent.
+  assert.deepEqual(await props({status:"待分配"}),{blocked:"CREATE_TASK_UNAVAILABLE"});
+});
+
+test("S4 never completes a Project while a task is still waiting for assignment",async()=>{
+  const released=acceptedLink({released_ticket_ids:JSON.stringify(["9001","902","903"]),raw_snapshot_json:memberSnapshot});
+  const f=fakeDb({tasks:[{id:"t-1",project_id:"p1",status:"已交付"},{id:"t-2",project_id:"p1",status:"待分配"}],ticketLinks:[closedTicket("1","2026-12-05")]});
+  assert.deepEqual(await projectCompletion(f.c,released as never,"Asia/Shanghai"),{ready:false,reason:"tasks_open"});
 });

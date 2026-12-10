@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { hubspotProjectSql } from "../db/hubspot-project-sql.ts";
 import type { PoolConnection,RowDataPacket } from "mysql2/promise";
 import { hubspotSql as sql } from "../db/hubspot-sql.ts";
-import { hsConnection,hsNow,hsRows,hsWrite,hsAudit,ingestHubSpotTicket,mergeStoredCompanyClients,one,ownedConnection,requestSnapshot,updateHubSpotLink,dateInstant,ticketIds,validHubSpotId,type HubSpotConfig,type HubSpotTicket } from "../db/hubspot-integration.ts";
+import { setHubSpotOutboundWaker,hsConnection,hsNow,hsRows,hsWrite,hsAudit,ingestHubSpotTicket,mergeStoredCompanyClients,one,ownedConnection,requestSnapshot,updateHubSpotLink,dateInstant,ticketIds,validHubSpotId,type HubSpotConfig,type HubSpotTicket } from "../db/hubspot-integration.ts";
 import { dispatchHubSpotHead,reconcileLink,retryAt,type HubSpotWorkerOptions } from "./hubspot-jobs.ts";
 export {HubSpotRejectedWrite,type HubSpotTransport,type HubSpotWorkerOptions} from "./hubspot-jobs.ts";
 export type {HubSpotConfig,HubSpotTicket} from "../db/hubspot-integration.ts";
@@ -139,7 +139,7 @@ async function markMissingProject(db:HubSpotDatabase,config:HubSpotConfig,owner:
     await hsAudit(c,"hubspot.project_missing",link.id,JSON.stringify({externalProjectId:link.external_project_id}),new Date(now).toISOString());
   });
 }
-type State={opts:HubSpotWorkerOptions;base:HubSpotConfig;imported?:boolean;refresher?:ReturnType<typeof setInterval>;stopping:boolean;timer?:ReturnType<typeof setTimeout>;launch?:Promise<string>;running?:Promise<void>;id?:string;failures:number};
+type State={opts:HubSpotWorkerOptions;base:HubSpotConfig;imported?:boolean;refresher?:ReturnType<typeof setInterval>;stopping:boolean;timer?:ReturnType<typeof setTimeout>;launch?:Promise<string>;running?:Promise<void>;id?:string;failures:number;again?:boolean};
 const symbol=Symbol.for("lifewood.hubspot.sync");
 const shared=globalThis as typeof globalThis & {[symbol]?:State};
 function service() {
@@ -324,7 +324,9 @@ async function launch(s:State):Promise<string> {
     if(elected!==owner) {schedule(s,60000);return elected}
     s.id=owner;
     s.running=refreshStoredCompanyClients(s).then(()=>pollRun(s,owner)).then(()=>{s.failures=0},()=>{s.failures++;console.warn("HubSpot synchronization incomplete",{runId:owner,attempt:s.failures})}).finally(()=>{
-      s.id=undefined;s.running=undefined;schedule(s,s.failures?retryAt(Date.now(),s.failures)-Date.now():60000);
+      // Iteration A: a wake that arrived during this run (its write may have missed the outbound step) runs again at once.
+      const again=s.again;s.again=false;
+      s.id=undefined;s.running=undefined;schedule(s,s.failures?retryAt(Date.now(),s.failures)-Date.now():again?0:60000);
     });
     return owner;
   })();
@@ -332,17 +334,20 @@ async function launch(s:State):Promise<string> {
 }
 export async function requestHubSpotSync() {
   const s=service();s.failures=0;
+  if(s.id) s.again=true;
   return {runId:await launch(s)};
 }
 export function startHubSpotSync(opts:HubSpotWorkerOptions) {
   if(shared[symbol] && !shared[symbol]!.stopping) throw Error("HubSpot worker already started");
   const state:State={opts,base:opts.config,stopping:false,failures:0};
   shared[symbol]=state;schedule(state,0);
+  // Iteration A: AIGC-side writes (Ticket create/close, accepted HubSpot Projects) wake the sync instead of waiting for the poll.
+  setHubSpotOutboundWaker(()=>requestHubSpotSync());
   // Review finding 7: every instance (not only the poll leader) serves requests with the current company settings.
   const refresh=()=>void refreshStoredCompanyClients(state).catch(error=>console.warn("HubSpot company settings refresh failed",{error:String(error)}));
   if(opts.config.intakeUnit==="project") {refresh();state.refresher=setInterval(refresh,60000);state.refresher.unref();}
   return async()=>{
-    state.stopping=true;if(state.timer) clearTimeout(state.timer);if(state.refresher) clearInterval(state.refresher);
+    state.stopping=true;setHubSpotOutboundWaker(null);if(state.timer) clearTimeout(state.timer);if(state.refresher) clearInterval(state.refresher);
     try {await state.launch}finally{await state.running;if(shared[symbol]===state) delete shared[symbol]}
   };
 }

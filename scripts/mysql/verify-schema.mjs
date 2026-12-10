@@ -6,6 +6,7 @@ import {explorerIndexes, verifyExplorerIndexes} from './explorer-indexes.mjs';
 export function schemaForVersion(version=currentSchemaVersion) {
  if (!migrationNames.some(name => name.slice(0, 4) === version)) throw Error('Unknown schema version');
  const schema=structuredClone(snapshot);
+ if (version < '0019') delete schema.tables.language_projects.columns.production_start_date;
  if (version < '0018' && schema.tables.hubspot_project_links) {
   delete schema.tables.hubspot_company_clients;
   const projects=schema.tables.hubspot_project_links;
@@ -86,7 +87,7 @@ export async function verifySchema(c, version=currentSchemaVersion){
   if(columns.filter(c=>!c.COLUMN_NAME.startsWith('__uq_')).length!==Object.keys(source.columns).length)throw Error('Column count mismatch: '+source.name);
   for(const field of Object.values(source.columns)){
    const col=columns.find(c=>c.COLUMN_NAME===field.name);if(!col||col.IS_NULLABLE!==(field.notNull?'NO':'YES')||(field.primaryKey&&col.COLUMN_KEY!=='PRI'))throw Error('Column definition mismatch: '+source.name+'.'+field.name);
-   const expected=field.type==='integer'?'bigint':field.type==='real'?'double':field.primaryKey||field.name==='id'||['_id','_hash','_salt','_email','_at'].some(s=>field.name.endsWith(s))||['email','key','created_by','updated_by','owner_email','due_date'].includes(field.name)?'varchar':'longtext';
+   const expected=field.type==='integer'?'bigint':field.type==='real'?'double':field.primaryKey||field.name==='id'||['_id','_hash','_salt','_email','_at'].some(s=>field.name.endsWith(s))||['email','key','created_by','updated_by','owner_email','due_date','production_start_date'].includes(field.name)?'varchar':'longtext';
    if(col.DATA_TYPE!==expected)throw Error('Column type mismatch: '+source.name+'.'+field.name);
    if(expected==='varchar'&&col.CHARACTER_MAXIMUM_LENGTH!==(field.name.includes('email')?254:255))throw Error('Column width mismatch');
   }

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {createHash,randomBytes} from 'node:crypto';
 import {currentSchemaVersion,readMigrations} from '../scripts/mysql/migrations.mjs';
 import {runMigrations} from '../scripts/mysql-migrate.mjs';
+import {PROGRESS_ENTERS_PRODUCTION_SQL} from '../db/backend.ts';
 import {verifySchema,schemaForVersion} from '../scripts/mysql/verify-schema.mjs';
 import {verifyHubSpotRelationships} from '../scripts/mysql/verify-hubspot-schema.mjs';
 import {verifyTriggers} from '../scripts/mysql/verify-triggers.mjs';
@@ -138,6 +139,19 @@ async function rehearsal({c,assertOwned,loopback,nativeDump,nativeImport}) {
   try {
     await c.query("INSERT INTO hubspot_company_clients(company_id,connection_id,kind,client_id,outbound_primary,source,created_by,created_at) VALUES('999','conn','customer','gone-client',0,'settings','project@example.test','2026-12-09T00:00:00Z')");
     await assert.rejects(verifyHubSpotRelationships(c,latest),/company mapping references: 999/);
+  } finally {await c.rollback();}
+  // Iteration A (2026-12-10): MySQL evaluates SET left to right, so the progress-report fallback must read the previous status.
+  await c.beginTransaction();
+  try {
+    const report=async(status,start)=>{
+      await c.query("UPDATE language_projects SET status=?,production_start_date=? WHERE id='task'",[status,start]);
+      await c.execute(PROGRESS_ENTERS_PRODUCTION_SQL,['2026-12-10','2026-12-10T08:00:00Z','task']);
+      const [[row]]=await c.query("SELECT status,production_start_date d FROM language_projects WHERE id='task'");
+      return [row.status,row.d];
+    };
+    assert.deepEqual(await report('待制作',null),['制作中','2026-12-10']);
+    assert.deepEqual(await report('待制作','2026-12-01'),['制作中','2026-12-01']);
+    assert.deepEqual(await report('制作中',null),['制作中',null]);
   } finally {await c.rollback();}
   await verifySchema(c,latest);await assertOwned(c);
   const source=await tableSnapshot(c), dump=await nativeDump(db);

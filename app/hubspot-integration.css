@@ -304,6 +304,22 @@ fieldset.hs-step { gap: 10px; }
 .hs-pill.neutral { background: var(--surface-2); color: var(--text); }
 .hs-pill.neutral::before { background: var(--muted); }
 .hs-inline-muted { color: var(--muted); font-size: 13px; }
+.hs-field-note { display: block; margin-top: 4px; color: var(--muted); font-size: 12px; font-weight: 400; line-height: 1.5; }
+/* Iteration A: one line on what happens in HubSpot after acceptance. */
+.hs-accept > p.hs-auto-tickets { margin: 0; padding: 9px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--text); font-size: 13px; line-height: 1.55; }
+.hs-accept > p.hs-field-note { margin: 0; }
+/* Iteration A: the production start date in the assignment dialog. */
+/* A full-width row above the two role cards: the date on the left, what it does on the right. */
+.pm-modal .pm-assignment-roles > .pm-start-date { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(11rem, 14rem) minmax(0, 1fr); gap: .5rem 1.25rem; align-items: start; padding: .75rem 1rem; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2); }
+/* The full-width row adds a third grid track under auto-fit; keep the two role cards at half width each. */
+.pm-modal .pm-assignment-roles:has(> .pm-start-date, > .pm-start-record) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.pm-modal .pm-assignment-roles > .pm-start-record { grid-column: 1 / -1; }
+.pm-start-record p { margin: 0; }
+.pm-start-date > label { display: grid; gap: 4px; margin: 0; }
+.pm-start-date input[type="date"] { width: 100%; }
+.pm-start-notes { display: grid; gap: 4px; padding-top: 1.35rem; }
+.pm-start-notes small { display: block; margin: 0; font-size: 12.5px; font-weight: 400; line-height: 1.5; }
+@media (max-width: 640px) { .pm-modal .pm-assignment-roles:has(> .pm-start-date, > .pm-start-record), .pm-modal .pm-assignment-roles > .pm-start-date { grid-template-columns: 1fr; } .pm-start-notes { padding-top: 0; } }
 .hs-warn-text { color: var(--warn) !important; font-weight: 600; }
 .row-action.danger { color: var(--bad); }
 .hs-compact-button { min-height: 32px; padding: 4px 12px; font-size: 13px; white-space: nowrap; }

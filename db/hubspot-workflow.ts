@@ -62,6 +62,7 @@ async function acceptHubSpotProject(c:PoolConnection,requestId:string,projectId:
 }
 export async function acceptedHubSpotScope(c:PoolConnection,requestId:string,projectId:string,mode:unknown,choice:string|undefined,explicitTask:string|undefined,confirmedQuantity:number) {
   const [ref]=await hsRows(c,sql.L07,null,requestId,null);
+  // Iteration A (2026-12-10): no Ticket is created at acceptance any more (tasks wait for assignment), so nothing to wake here.
   if(!ref && mode==="hubspot_intake" && await acceptHubSpotProject(c,requestId,projectId))return;
   if(!ref && mode!=="hubspot_intake")return;
   const [link]=ref?await hsRows(c,sql.L02,ref.id):[];

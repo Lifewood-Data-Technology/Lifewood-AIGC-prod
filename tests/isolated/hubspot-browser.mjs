@@ -115,7 +115,7 @@ export async function browserLifecycle(h) {
   await pm.getByRole('button',{name:/受理需求并创建项目与视频任务|Accept & create project and video tasks/}).click();
   const accept=pm.locator('.request-decision-modal');await accept.locator('.hs-accept').waitFor();
   const whole=accept.getByLabel(/整项目|Whole project/);if(await whole.count())await whole.check();
-  await shot(pm,'02-pm-accept-scope-zh-light-1440');await accept.getByRole('button',{name:/确认受理并建单|^Accept & create$/}).click();
+  await shot(pm,'02-pm-accept-scope-zh-light-1440');await accept.getByRole('button',{name:/^确认受理$|^Confirm acceptance$/}).click();
   await accept.waitFor({state:'hidden'});
   const [link]=await h.rows('SELECT * FROM hubspot_object_links WHERE request_id=?',[request.id]);assert.ok(link.project_id);
   const tasks=await h.rows('SELECT * FROM language_projects WHERE project_id=?',[link.project_id]);assert.equal(tasks.length,1);const task=tasks[0];

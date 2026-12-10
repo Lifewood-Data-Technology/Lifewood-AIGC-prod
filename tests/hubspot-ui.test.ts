@@ -1014,15 +1014,32 @@ describe("Gate 4 UI review fixes", () => {
 // D-SYNC-1 (TECH_SPEC §9.3–9.4): a request sourced from a HubSpot Project.
 type ProjectLink = import("../lib/hubspot-contract.ts").HubSpotProjectLinkSummary;
 describe("HubSpot Project intake", () => {
-  it("the PM acceptance panel shows Project facts, blocks inactive Projects and sends no Ticket scope",()=>{
+  it("the PM acceptance panel shows Project facts, blocks inactive Projects and sends no Ticket scope",async()=>{
     const projectLink=(patch:Partial<ProjectLink>={}):ProjectLink=>({id:"pl",externalProjectId:"5001",requestId:"req",projectId:null,clientId:"client",
       name:"Dental",stage:"Planning",syncState:"synced",flags:[],externalDueDate:"2026-12-20T00:00:00Z",languages:"English",ticketCount:2,revision:1,ticketIds:["9001","9002"],pendingTicketIds:[],outbound:null,...patch});
     const summary=(link:ProjectLink):import("../lib/hubspot-contract.ts").HubSpotPlatformSummary=>({mode:"readonly_poll",createEnabled:false,completedWriteback:false,links:[],projectLinks:[link],actions:["sync"]});
     const request={id:"req",creation_mode:"hubspot_intake",status:"submitted"};
     const ok=P.hubspotAcceptance(summary(projectLink()),request,[["en-US"]],[],"zh")!;
     assert.equal(ok.project?.externalProjectId,"5001");assert.deepEqual(ok.blocked,[]);
-    assert.match(ok.notices[0],/已有 2 张工单/);
+    assert.deepEqual(ok.notices,[],"the auto-ticket line replaces the old existing-ticket notice");
     assert.deepEqual(P.hubspotAcceptancePayload(ok,{scope:"",taskId:""}),{});
+    // Iteration A (2026-12-10): no Ticket at acceptance; the card says what happens instead. No language field, one-line names note.
+    const scope=(state:ReturnType<typeof P.hubspotAcceptance>)=>render(React.createElement(P.HubSpotAcceptanceScope,{state,value:{scope:"",taskId:""},onChange:()=>{},locale:"zh"}));
+    assert.deepEqual(ok.autoTickets,{mode:"off"},"creation off, read-only or allowlisted");
+    await scope(ok);
+    assert.match(text(),/关联的 HubSpot 项目/);
+    assert.doesNotMatch(text(),/只读|原始语种|Source languages|自动建工单（/);
+    assert.match(text(),/受理后仅关联 HubSpot 项目，暂不自动建工单。/);
+    assert.match(text(),/名称以 AIGC 为准，受理后改名不会同步到 HubSpot/);
+    const writable=(link:ProjectLink)=>({...summary(link),mode:"controlled_bidirectional",createEnabled:true}) as import("../lib/hubspot-contract.ts").HubSpotPlatformSummary;
+    const existing=P.hubspotAcceptance(writable(projectLink()),request,[["en-US"]],[],"zh")!;
+    assert.deepEqual(existing.autoTickets,{mode:"existing",count:2});
+    await scope(existing);
+    assert.match(text(),/HubSpot 已有 2 张工单，受理后可在项目页关联到对应语言任务或放行。/);
+    const later=P.hubspotAcceptance(writable(projectLink({ticketCount:0})),request,[["en-US"],["en-US","ja-JP"]],[],"zh")!;
+    assert.deepEqual(later.autoTickets,{mode:"later"});
+    await scope(later);
+    assert.match(text(),/受理后仅关联 HubSpot 项目，暂不建工单；待项目内拆定任务并分配人员开始制作时，再自动同步新建 HubSpot 工单。/);
     for(const patch of [{stage:"On Hold"},{stage:"Review"},{syncState:"pending_review"}] as Partial<ProjectLink>[]) {
       const state=P.hubspotAcceptance(summary(projectLink(patch)),request,[["en-US"]],[],"en")!;
       assert.ok(state.blocked.length);assert.equal(P.hubspotAcceptancePayload(state,{scope:"",taskId:""}),null);

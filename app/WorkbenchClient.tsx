@@ -4665,11 +4665,14 @@ function ProjectEditModal({
   locale,
   close: onClose,
   submit,
+  hubspotLinked = false,
 }: {
   project: Row;
   locale: Locale;
   close: () => void;
   submit: (payload: Record<string, string>) => Promise<boolean>;
+  /** Iteration A (2026-12-10): the project is linked to HubSpot, so a rename here is not written back. */
+  hubspotLinked?: boolean;
 }) {
   const t = text[locale];
   const [saving, setSaving] = useState(false);
@@ -4723,6 +4726,9 @@ function ProjectEditModal({
               defaultValue={draft.value.name ?? s(project.source_name || project.name)}
               required
             />
+            {hubspotLinked && <small className="hs-field-note">{locale === "zh"
+              ? "这个项目关联了 HubSpot。这里改名只改 AIGC，不会同步修改 HubSpot 的项目或工单名称；需要一致时请同时在 HubSpot 里修改。"
+              : "This project is linked to HubSpot. Renaming here changes AIGC only; HubSpot project and ticket names are not updated. Rename them in HubSpot too to keep them consistent."}</small>}
           </label>
           <label>
             <span>{locale === "zh" ? "中文名称" : "Chinese name"}</span>
@@ -6476,6 +6482,10 @@ export function ProjectRequestsPage({
               <label>
                 <span>{locale === "zh" ? "项目名称" : "Project name"} *</span>
                 <input name="name" defaultValue={s(selected?.title)} required />
+                {/* Iteration A (2026-12-10): a rename here is not written back to HubSpot. */}
+                {(hubspotLinkForRequest(platform.hubspot, selected.id) || hubspotProjectLinkForRequest(platform.hubspot, selected.id)) && <small className="hs-field-note">{locale === "zh"
+                  ? "这里改名只改 AIGC 里的项目名称，不会同步修改 HubSpot 的项目或工单名称。需要保持一致时，请同时在 HubSpot 里修改。"
+                  : "Renaming here changes the AIGC project only; the HubSpot project and ticket names are not updated. Rename them in HubSpot too to keep them consistent."}</small>}
               </label>
               <label>
                 <span>{t.due} *</span>
@@ -6687,8 +6697,8 @@ export function ProjectRequestsPage({
                   ? t.loading
                   : decision === "accept"
                     ? locale === "zh"
-                      ? "确认受理并建单"
-                      : "Accept & create"
+                      ? "确认受理"
+                      : "Confirm acceptance"
                     : locale === "zh"
                       ? "退回补充"
                       : "Return for update"}
@@ -7164,6 +7174,8 @@ function ProjectsPage({
           locale={locale}
           close={() => setEditingProject(null)}
           submit={submitEdit}
+          hubspotLinked={Boolean(platform.hubspot && ((platform.hubspot.projectLinks ?? []).some(link => link.projectId === s(editingProject.id))
+            || platform.hubspot.links.some(link => link.projectId === s(editingProject.id))))}
         />
       ) : null}
       {addingVideoProject ? <div className="modal-backdrop"><form className="modal-card video-create-modal" role="dialog" aria-modal="true" onSubmit={(event) => { event.preventDefault(); void submitProjectVideo(); }}><DialogSections><header><div><span className="eyebrow">{s(addingVideoProject.name)}</span><h2>{locale === "zh" ? "添加视频" : "Add video"}</h2></div><button type="button" aria-label={t.cancel} onClick={() => setAddingVideoProject(null)}>×</button></header><div className="modal-grid"><VideoPlanEditor locale={locale} videos={newProjectVideo} onChange={setNewProjectVideo} single /></div><footer><button type="button" className="secondary-button" onClick={() => setAddingVideoProject(null)}>{t.cancel}</button><button type="submit" className="primary-button">{locale === "zh" ? "创建视频任务" : "Create video tasks"}</button></footer></DialogSections></form></div> : null}

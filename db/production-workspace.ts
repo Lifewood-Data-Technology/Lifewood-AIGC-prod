@@ -5,7 +5,8 @@ import { previousProductionRender, lastProductionFinal } from "./deseret-render-
 import { deseretSceneSubmission } from "./deseret-scene-submission";
 import { submissionNoteRequired } from "../lib/deseret-editor-stage";
 import { archiveStatements, engineeringFolderGuard, nativeArchiveFiles, savedArchiveVersionsGuard } from "./deseret-production-archive";
-import { deseretArchiveClosedStatuses } from "./backend";
+import { deseretArchiveClosedStatuses, productionBusinessDay } from "./backend";
+import { hintHubSpotOutbound } from "./hubspot-integration";
 import type { DeseretIntegrationState } from "../lib/deseret-workspace";
 import { uploadTypeError, categoryUploadPurpose, uploadSizeError } from "../lib/upload-policy";
 import {projectStorageKey} from "../lib/project-storage-key";
@@ -482,7 +483,7 @@ export async function submitProductionWorkspace(email: string, payload: Record<s
   const updateProgress=!materials&&(!daily||workDate>=String(reports[0]?.date||"")&&workDate>=reportDay(lastFinal?.at||(!reports.length?task.production_progress_at:null)||""));
   statements.push(sceneSubmission?.storyboard
     ? db.prepare("UPDATE language_projects SET status='待质检',updated_at=?,revision=revision+1 WHERE id=?").bind(now,taskId)
-    : updateProgress?db.prepare("UPDATE language_projects SET production_progress=?,production_progress_note=?,production_progress_at=?,production_progress_by=?,status=CASE WHEN ?=1 THEN '待质检' WHEN status='待制作' THEN '制作中' ELSE status END,updated_at=?,revision=revision+1 WHERE id=?").bind(final?100:percent,note,now,email,final?1:0,now,taskId):db.prepare("UPDATE language_projects SET updated_at=?,revision=revision+1 WHERE id=?").bind(now,taskId),
+    : updateProgress?db.prepare("UPDATE language_projects SET production_progress=?,production_progress_note=?,production_progress_at=?,production_progress_by=?,production_start_date=CASE WHEN status='待制作' AND production_start_date IS NULL THEN ? ELSE production_start_date END,status=CASE WHEN ?=1 THEN '待质检' WHEN status='待制作' THEN '制作中' ELSE status END,updated_at=?,revision=revision+1 WHERE id=?").bind(final?100:percent,note,now,email,productionBusinessDay(),final?1:0,now,taskId):db.prepare("UPDATE language_projects SET updated_at=?,revision=revision+1 WHERE id=?").bind(now,taskId),
     ...(!materials?[db.prepare("DELETE FROM production_checkpoint_drafts WHERE language_project_id=? AND editor_email=?").bind(taskId,email)]:[]),
     projectSummaryUpdateStatement(db,String(task.project_id)),
     db.prepare("UPDATE production_staged_files SET state='committed',committed_version_id=id,committed_submission_id=?,updated_at=? WHERE id IN(SELECT value FROM json_each(?))").bind(id,now,JSON.stringify(staged.map(f=>f.id))),
@@ -528,5 +529,8 @@ export async function submitProductionWorkspace(email: string, payload: Record<s
     if(receipt) return JSON.parse(receipt.response_json);
     throw error;
   }
+  // Iteration A (2026-12-10): the first progress on a waiting task starts production (start day recorded above, before status);
+  // wake the HubSpot sync so the task's Ticket is created now rather than on the next poll.
+  if(updateProgress && String(task.status)==="待制作") hintHubSpotOutbound();
   return output;
 }

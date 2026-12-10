@@ -1,3 +1,4 @@
+import { hubspotTicketSubject } from "../lib/hubspot-ticket-subject.ts";
 import { randomUUID } from "node:crypto";
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { hubspotSql as sql } from "../db/hubspot-sql.ts";
@@ -105,8 +106,9 @@ const durations=new Set([5,10,15,30,45,60,90,120,180]);
 /** Properties of the Ticket AIGC creates for one language task (§9.5). */
 export async function taskTicket(c:PoolConnection,config:HubSpotConfig,link:RowDataPacket,live?:HubSpotProject):Promise<{blocked:string}|{properties:Record<string,string>;companyId:string;externalProjectId:string}> {
   const [task]=await hsRows(c,psql.P29,link.language_project_id,link.project_id),[project]=await hsRows(c,sql.B07,link.project_id),[projectLink]=await hsRows(c,psql.P14,link.project_id);
-  // Round-2 review #11: a task delivered (or a project paused) after queueing gets no new Ticket.
-  if(!task || !project || ["已终止","已暂停","已交付","已归档"].includes(String(task.status)) || ["已暂停","已终止"].includes(String(project.status))) return {blocked:"CREATE_TASK_UNAVAILABLE"};
+  // Round-2 review #11: a task delivered (or a project paused) after queueing gets no new Ticket. Iteration A (2026-12-10): nor
+  // does a task not yet in production (Tickets are created once people are assigned and production starts).
+  if(!task || !project || ["已终止","已暂停","已交付","已归档","待分配","待补充资料"].includes(String(task.status)) || ["已暂停","已终止"].includes(String(project.status))) return {blocked:"CREATE_TASK_UNAVAILABLE"};
   if(!projectLink?.external_project_id || projectLink.sync_state!=="synced") return {blocked:"CREATE_PROJECT_UNLINKED"};
   const companyId=JSON.parse(projectLink.raw_snapshot_json).primaryCompanyId;
   if(!validHubSpotId(companyId) || !companyForLink(config,projectLink,companyId,project.client_id) || project.client_id!==link.client_id) return {blocked:"CREATE_COMPANY_UNKNOWN"};
@@ -124,10 +126,14 @@ function taskTicketProperties(config:HubSpotConfig,project:RowDataPacket,task:Ro
   const language=hubspotLanguageForCode(String(task.language_code));
   const seconds=task.duration_seconds==null ? null : Number(task.duration_seconds);
   const properties:Record<string,string>={aigc_origin_key:taskOriginKey(task.id),
-    subject:[project.name,task.video_name,task.language||task.language_code].filter(Boolean).join(" · ").slice(0,255),
+    subject:hubspotTicketSubject({projectName:project.name,videoName:task.video_name,durationSeconds:task.duration_seconds,aspectRatio:task.aspect_ratio,language:task.language||task.language_code}),
     hubspot_owner_id:owner,service_type:"video_generation",hs_pipeline:config.pipelineId,hs_pipeline_stage:"4243065534",target_completion_date:String(task.due_date)+"T00:00:00.000Z"};
   if(language) properties.aigc_language=language;
   if(seconds!=null && Number.isFinite(seconds) && seconds>0) properties.aigc_video_duration=durations.has(seconds) ? seconds+"s" : "Custom";
+  // Iteration A (2026-12-10): the day production started (chosen at assignment), in HubSpot's Start Date format. Only at creation:
+  // an existing Ticket is never patched with it here (that belongs to iteration B's update channel).
+  const start=String(task.production_start_date ?? "");
+  if(/^\d{4}-\d{2}-\d{2}$/.test(start) && new Date(start+"T00:00:00.000Z").toISOString().slice(0,10)===start) properties.aigc_start_date=start+"T00:00:00.000Z";
   return properties;
 }
 async function assertRemoteIdentity(c:PoolConnection,conn:RowDataPacket,link:RowDataPacket,ticket:HubSpotTicket,config:HubSpotConfig,creating=false) {

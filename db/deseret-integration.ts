@@ -7,6 +7,7 @@ import { archiveClosedStatuses, isStoryboardFileVersion, scopeDeseretReview, sto
 import { createHash, randomUUID } from "node:crypto";
 import type { Database, DatabaseStatement } from "./database";
 import { guardedMutation } from "./mutation-guard";
+import { hintHubSpotOutbound } from "./hubspot-integration";
 import { archiveCandidates, archiveSelection, packageSources, publicationHandoverGuard, taskArchives, taskHandovers } from "./deseret-production-archive";
 import { productionReadableVersionQuery } from "./production-file-access";
 import { prepareAuditStatement } from "./audit-write";
@@ -827,6 +828,8 @@ export function createDeseretIntegrationService(deps: IntegrationDependencies) {
       responseStatement(db, receiptId, email, projectId, hash, { accepted: true }, at),
       prepareAuditStatement(db, "INSERT INTO audit_logs(action,actor_email,subject,details,created_at) VALUES('project.deseret_action',?,?,?,?)").bind(email, projectId, JSON.stringify({ action: input.action, requestId: input.requestId, sourceRevision: row.source_revision, revision: state.revision }), at),
     ]);
+    // Iteration A (2026-12-10): an accepted book gets its HubSpot Project (S5) in the next sync round; wake it now.
+    if (input.action === "intake.accept") hintHubSpotOutbound();
     return workspace(email, projectId);
   }
   return { handoff, receive, workspace, command };

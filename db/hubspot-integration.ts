@@ -420,6 +420,27 @@ export function operationAllowed(config:HubSpotConfig,conn:RowDataPacket,link:Ro
   if(op==="note") return config.noteEnabled===true && Boolean(config.workbenchOrigin);
   return op==="patch" && (Number(conn.outbound_milestones)&1)===1 && Boolean(link.project_id) && (canCloseHubSpotStage(p.hs_pipeline_stage) || stage==="Completed");
 }
+/** Iteration A (2026-12-10): an AIGC-side write to HubSpot wakes the sync at once instead of waiting for the 60-second poll.
+ * The sync service registers the waker; hints are coalesced and fire after a short delay so the enclosing transaction has
+ * committed (a hint from a rolled-back transaction only costs one ordinary sync round). Kept on globalThis because route
+ * bundles and the server can hold separate copies of this module. */
+export const HUBSPOT_WAKE_DELAY_MS=1500;
+const wakeKey=Symbol.for("lifewood.hubspot.outboundWake");
+type WakeStore={waker?:(()=>unknown)|null;timer?:ReturnType<typeof setTimeout>|null};
+const wakeStore=():WakeStore=>{const g=globalThis as typeof globalThis & {[wakeKey]?:WakeStore};return g[wakeKey] ??= {}};
+export function setHubSpotOutboundWaker(waker:(()=>unknown)|null) {
+  const store=wakeStore();store.waker=waker;
+  if(!waker && store.timer) {clearTimeout(store.timer);store.timer=null}
+}
+export function hintHubSpotOutbound() {
+  const store=wakeStore();
+  if(!store.waker || store.timer) return;
+  store.timer=setTimeout(()=>{
+    store.timer=null;
+    try {void Promise.resolve(store.waker?.()).catch(()=>undefined)} catch {/* a wake failure never affects the business write */}
+  },HUBSPOT_WAKE_DELAY_MS);
+  store.timer.unref?.();
+}
 async function enqueue(c:PoolConnection,conn:RowDataPacket,link:RowDataPacket,config:HubSpotConfig,key:string,operation:string,payload:object) {
   if(!operationAllowed(config,conn,link,operation)) return null;
   const [prior]=await hsRows(c,sql.J02,link.id,key);
@@ -439,6 +460,7 @@ async function enqueue(c:PoolConnection,conn:RowDataPacket,link:RowDataPacket,co
   const job=await hsWrite(c,sql.J01,link.id,key,operation,json,link.revision,await hsNow(c));
   one(job);
   if(link.head_sequence_no==null) one(await hsWrite(c,sql.L11,job.insertId,"outbox_pending",link.id,null));
+  hintHubSpotOutbound();
   return job.insertId;
 }
 export async function enqueueHubSpotCompletion(c:PoolConnection,config:HubSpotConfig,linkId:string,receiptKey:string,proof:HubSpotCompletion) {

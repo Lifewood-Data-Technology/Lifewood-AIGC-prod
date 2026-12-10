@@ -2481,6 +2481,13 @@
           "notNull": true,
           "autoincrement": false,
           "default": 1
+        },
+        "production_start_date": {
+          "name": "production_start_date",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
         }
       },
       "indexes": {
