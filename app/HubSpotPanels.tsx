@@ -392,13 +392,23 @@ export function hubspotQueueView(summary: HubSpotPlatformSummary | null | undefi
   return { staged, dismissed, groups, tickets, waiting, ignored };
 }
 /** The "HubSpot 待补齐" tab of the request queue: what waits for someone, and what a PM set aside. */
-export function HubSpotStagedQueue({ summary, clients, locale, refresh, localize, salesOwners, canCreateCustomer = false, view: givenView, onViewChange }: {
+/** Further pages of the ignored list, and the workspace read they were loaded under. */
+type IgnoredPages = { version: unknown; rows: HubSpotProjectLinkSummary[]; ended?: boolean };
+/** A restored row is known by its link ID and revision: the same Project set aside again is a new row. */
+const restoredKey = (link: HubSpotProjectLinkSummary) => `${link.id}:${link.revision}`;
+export function HubSpotStagedQueue({ summary, clients, locale, refresh, localize, salesOwners, canCreateCustomer = false, view: givenView, onViewChange, restored: givenRestored, onRestored }: {
   summary: HubSpotPlatformSummary | null | undefined; clients: Row[]; locale: HubSpotLocale; refresh: () => void; localize?: Localize;
   /** Plan v3 §2.2: active sales accounts and customer management, for creating a customer while completing a Project. */
   salesOwners?: Row[]; canCreateCustomer?: boolean;
   /** Which list is shown, when the page holds that choice (so the status bar's "to complete" entry can open the waiting list). */
   view?: "waiting" | "ignored"; onViewChange?: (view: "waiting" | "ignored") => void;
+  /** Rows restored on this page (see restoredKey), when the page keeps them so they also outlive leaving the tab. */
+  restored?: ReadonlySet<string>; onRestored?: (key: string) => void;
 }) {
+  const [ownRestored, setOwnRestored] = useState<ReadonlySet<string>>(() => new Set());
+  const restored = givenRestored ?? ownRestored;
+  const markRestored = (key: string) => { setOwnRestored(current => new Set(current).add(key)); onRestored?.(key); };
+  const [pages, setPages] = useState<IgnoredPages>({ version: null, rows: [] });
   const [ownView, setOwnView] = useState<"waiting" | "ignored">("waiting");
   const view = givenView ?? ownView;
   const setView = (next: "waiting" | "ignored") => { setOwnView(next); onViewChange?.(next); };
@@ -420,7 +430,8 @@ export function HubSpotStagedQueue({ summary, clients, locale, refresh, localize
         : pick(locale, "只是不在 AIGC 处理，HubSpot 里的项目不受影响。", "Set aside in AIGC only; the projects in HubSpot are untouched.")}</small>
     </div>}
     {notice && <p className="hs-status" role="status">{notice}</p>}
-    {shown === "ignored" ? <HubSpotDismissedProjects links={queue.dismissed} total={queue.ignored} version={summary} locale={locale} localize={localize} onDone={text => { setNotice(text); refresh(); }} />
+    {shown === "ignored" ? <HubSpotDismissedProjects links={queue.dismissed} total={queue.ignored} version={summary} pages={pages} onPages={setPages} restored={restored} onRestored={markRestored}
+      locale={locale} localize={localize} onDone={text => { setNotice(text); refresh(); }} />
     : <>
       {queue.staged.length > 0 && <HubSpotStagedProjects links={queue.staged} total={summary.stagedCounts?.waiting ?? queue.staged.length} context={context} today={summary.serverBusinessDate || businessToday()}
         clientName={clientName} locale={locale} localize={localize} onDone={text => { setNotice(text); refresh(); }} onStart={() => setNotice("")} />}
@@ -591,15 +602,18 @@ function HubSpotStagedProjects({ links, total, context, today, clientName, local
   </section>;
 }
 /** Projects a PM set aside ("not handled in AIGC"), with the reason, and the way back. */
-function HubSpotDismissedProjects({ links: first, total, version, locale, localize, onDone }: {
+function HubSpotDismissedProjects({ links: first, total, version, pages: more, onPages: setMore, restored, onRestored, locale, localize, onDone }: {
   links: HubSpotProjectLinkSummary[]; total: number;
   /** The workspace summary these rows came from; a new one means the list may have changed. */
-  version: unknown; locale: HubSpotLocale; localize?: Localize; onDone: (text: string) => void;
+  version: unknown;
+  /** Kept by the queue, so pages already loaded and "the end was reached" survive a look at the other view. */
+  pages: IgnoredPages; onPages: (pages: IgnoredPages) => void;
+  restored: ReadonlySet<string>; onRestored: (key: string) => void;
+  locale: HubSpotLocale; localize?: Localize; onDone: (text: string) => void;
 }) {
   // The workspace carries the first 200; "Load more" reads the next 200 after the last row shown, one request a click.
   // Rows loaded that way belong to the workspace read they were loaded under: when the workspace is read anew (someone
   // restored or set aside a Project) they are dropped, never shown stale, and the button is there to load them again.
-  const [more, setMore] = useState<{ version: unknown; rows: HubSpotProjectLinkSummary[]; ended?: boolean }>({ version, rows: [] });
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState<{ version: unknown; text: string } | null>(null);
   const shownVersion = useRef(version);
@@ -630,7 +644,8 @@ function HubSpotDismissedProjects({ links: first, total, version, locale, locali
       <td data-label={pick(locale, "HubSpot 公司", "HubSpot company")}>{hubspotCompanyLabel(link, locale)}</td>
       <td data-label={pick(locale, "原因", "Reason")}><span className="hs-queue-text">{hubspotSanitizeText(link.dismissed?.reason || "—", locale)}</span>
         <small>{[link.dismissed?.by, hubspotDate(link.dismissed?.at)].filter(Boolean).join(" · ")}</small></td>
-      <td data-label={pick(locale, "处理", "Action")} className="hs-queue-actions"><HubSpotRestoreDismissed link={link} locale={locale} localize={localize} onDone={onDone} /></td>
+      <td data-label={pick(locale, "处理", "Action")} className="hs-queue-actions"><HubSpotRestoreDismissed link={link} restored={restored.has(restoredKey(link))} onRestored={() => onRestored(restoredKey(link))}
+        locale={locale} localize={localize} onDone={onDone} /></td>
     </tr>)}</tbody></table></div>
     {ended && total > links.length && <p className="hs-muted">{pick(locale, `已显示全部 ${links.length} 项。`, `All ${links.length} are shown.`)}</p>}
     {((total > links.length && !ended) || error) && <p className="hs-muted hs-more">{pick(locale, `已显示 ${links.length} 项，共 ${total} 项。`, `Showing ${links.length} of ${total}.`)}
@@ -669,18 +684,21 @@ function HubSpotDismissDialog({ link, locale, localize, onClose, onDone }: { lin
   </Dialog>;
 }
 /** Restoring reads this one Project from HubSpot first (a read only), so the row comes back as it is now. */
-function HubSpotRestoreDismissed({ link, locale, localize, onDone }: { link: HubSpotProjectLinkSummary; locale: HubSpotLocale; localize?: Localize; onDone: (text: string) => void }) {
+function HubSpotRestoreDismissed({ link, restored, onRestored, locale, localize, onDone }: {
+  link: HubSpotProjectLinkSummary;
+  /** This row (this link at this revision) was restored on this page: it is on its way out and stays inert wherever it is
+   * shown again, until the workspace is read anew and replaces it. The same Project set aside again has a new revision. */
+  restored: boolean; onRestored: () => void;
+  locale: HubSpotLocale; localize?: Localize; onDone: (text: string) => void;
+}) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  // Once restored, this row is on its way out: it stays inert until the workspace is read anew and replaces it, so a
-  // refresh that fails cannot leave a second "restore" to press.
-  const [restored, setRestored] = useState(false);
   const run = async () => {
     if (busy || restored) return;
     setBusy(true); setError("");
     const result = await hubspotRequest<{ listed?: boolean }>(`/api/integrations/hubspot/project-links/${encodeURIComponent(link.id)}/restore`, { revision: link.revision });
     setBusy(false);
-    if (result.ok) setRestored(true);
+    if (result.ok) onRestored();
     if (!result.ok) {
       setError(result.status === 503 ? pick(locale, "暂时读不到 HubSpot，没有恢复。请稍后再试。", "HubSpot could not be read, so nothing was restored. Try again shortly.") : hubspotIntakeErrorText(locale, result, localize));
       return;

@@ -5504,6 +5504,8 @@ export function ProjectRequestsPage({
     ? { id: "hubspot", zh: "HubSpot 待补齐", en: "HubSpot to complete", count: hubspotQueue.waiting } : null;
   const hubspotOpen = tab === "hubspot" && Boolean(hubspotTab);
   const [hubspotView, setHubspotView] = useState<"waiting" | "ignored">("waiting");
+  // Rows restored from the ignored list on this page (link ID and revision): kept here so they stay inert across the tabs.
+  const [hubspotRestored, setHubspotRestored] = useState<ReadonlySet<string>>(() => new Set());
   // The status bar's "N to complete" always lands on the waiting list, and moves the keyboard there.
   const openHubspotQueue = () => {
     setTab("hubspot"); setHubspotView("waiting");
@@ -5573,6 +5575,7 @@ export function ProjectRequestsPage({
           ))}
         </div>
         {hubspotOpen ? <HubSpotStagedQueue summary={platform.hubspot} clients={platform.clients} locale={locale} refresh={refresh} localize={message => localizedError(message, locale)} view={hubspotView} onViewChange={setHubspotView}
+          restored={hubspotRestored} onRestored={key => setHubspotRestored(current => new Set(current).add(key))}
           salesOwners={platform.team.filter(account => account.access_group === "client" && account.status === "active")} canCreateCustomer={platform.account.access === "project" && Boolean(platform.permissions["customers.manage"])} /> : <>
         <div className="crm-toolbar request-toolbar filter-group">
           <FilterGroupHeading locale={locale} />

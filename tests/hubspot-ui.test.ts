@@ -1428,9 +1428,20 @@ describe("plan v3 · completing staged Projects, company review and company sett
     // A page that brings nothing new ends the list for this read of the workspace: no further request for the same place.
     calls = [];
     routes["GET /api/integrations/hubspot/project-links/dismissed"] = () => ({ status: 200, body: { links: [] } });
-    await React.act(async () => root.render(again({ ...summary, stagedCounts: { waiting: 1, dismissed: 9 } })));
+    const atEnd = { ...summary, stagedCounts: { waiting: 1, dismissed: 9 } };
+    await React.act(async () => root.render(again(atEnd)));
     await flush();
     await click("加载更多");
+    assert.equal(button("加载更多"), undefined);
+    assert.match(text(), /已显示全部 2 项。/);
+    assert.equal(calls.length, 1);
+    // The end that was reached is remembered across a look at the other view: no second request for the same place.
+    const shownAs = (view: "waiting" | "ignored") => React.createElement(P.HubSpotStagedQueue, { summary: atEnd as never, clients, locale: "zh", refresh: () => {}, view, onViewChange: () => {} });
+    await React.act(async () => root.render(shownAs("waiting")));
+    await flush();
+    assert.ok(button("补齐项目资料"));
+    await React.act(async () => root.render(shownAs("ignored")));
+    await flush();
     assert.equal(button("加载更多"), undefined);
     assert.match(text(), /已显示全部 2 项。/);
     assert.equal(calls.length, 1);
@@ -1477,6 +1488,17 @@ describe("plan v3 · completing staged Projects, company review and company sett
     await flush();
     assert.equal(calls.filter(call => call.method === "POST").length, posts, "no second restore");
     assert.equal(button("恢复到待补齐"), undefined);
+    // Looking at the other view and coming back does not bring the button back either.
+    await click(/^待补齐/);
+    await click(/^已忽略/);
+    assert.equal(button("已恢复")?.disabled, true);
+    assert.equal(button("恢复到待补齐"), undefined);
+    // The same Project set aside again (a new revision, a new reason) is a new row: it can be restored.
+    const again = staged({ name: "旧片", syncState: "history_only", revision: 6, flags: ["dismissed_in_aigc"], intake: undefined, dismissed: { reason: "又忽略了", by: "pm2@example.test", at: "2026-12-11T04:00:00.000Z" } });
+    await React.act(async () => root.render(panel([again], { refresh: () => { refreshed += 1; } })));
+    await flush();
+    assert.match(text(), /又忽略了/);
+    assert.equal(button("恢复到待补齐")?.disabled, false);
   });
 
   it("the dismiss dialog keeps the revision it was opened with, so a row that changed meanwhile is refused", async () => {
