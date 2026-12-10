@@ -152,7 +152,10 @@ async function legacyTicketIntake(c:PoolConnection,connectionId:string,ticketIds
 /** Review reasons that stay until a person resolves them; stage and admission flags are recomputed on every read. */
 const stickyFlags=new Set(["legacy_ticket_intake","remote_changed_after_acceptance","remote_changed_after_planning","ownership_changed","external_stage_changed","local_request_missing","task_added_after_completion"]);
 /** One short transaction per Project (spec §3.1 item 1, §9.3). Never reads the network. */
-export async function ingestHubSpotProject(db:HubSpotDatabase,config:HubSpotConfig,owner:string,project:HubSpotProject):Promise<ProjectIngestResult> {
+/** `seen` is the link revision the poll saw before it read the Project from HubSpot (null = no link yet). If a person set the
+ * Project aside, restored or completed it while that read was in flight, the link has moved on and the read is dropped;
+ * the next run reads it again (2026-12-11). */
+export async function ingestHubSpotProject(db:HubSpotDatabase,config:HubSpotConfig,owner:string,project:HubSpotProject,seen?:{revision:number|null}):Promise<ProjectIngestResult> {
   if(project.portalId!==config.portalId) throw Error("Unexpected HubSpot portal");
   if(!validHubSpotId(project.id) || project.ticketIds.length>1000 || !project.ticketIds.every(validHubSpotId)) throw Error("Invalid HubSpot Project identity");
   const mtime=dateInstant(project.properties.hs_lastmodifieddate);
@@ -161,6 +164,7 @@ export async function ingestHubSpotProject(db:HubSpotDatabase,config:HubSpotConf
   return db.transaction(async c=>{
     const {conn,now}=await ownedConnection(c,config,owner),time=new Date(now).toISOString();
     const [link]=await hsRows(c,psql.P01,conn.id,project.id);
+    if(seen && (link ? Number(link.revision) : null)!==seen.revision) return "ignored_scope";
     if(link && (Number(link.remote_modified_ms)>mtime || link.sync_state==="history_only")) return "ignored_scope";
     // A deleted business record keeps only its external ID (a tombstone); a recycled one resumes once its request is live again.
     // Round-3 review #10: resume only when the request or project is live again and its customer is active.
@@ -187,6 +191,11 @@ export async function ingestHubSpotProject(db:HubSpotDatabase,config:HubSpotConf
     const prior=JSON.parse(link.raw_snapshot_json) as HubSpotProject;
     // 2026-12-11: archiving is not part of the hash and may leave the modification time alone, so it is compared by itself.
     const archiveUnchanged=Boolean(prior.archived)===project.archived;
+    // The display name of an unmapped company is not in the hash either. A name this read brought and the snapshot lacks is
+    // stored; a read that brought none (the name could not be read) keeps the one stored for the same company.
+    const nameGained=typeof project.primaryCompanyName==="string" && project.primaryCompanyName!==(prior.primaryCompanyName ?? null);
+    const snapshot=project.primaryCompanyName==null && prior.primaryCompanyName && prior.primaryCompanyId===project.primaryCompanyId
+      ? JSON.stringify({...raw,primaryCompanyName:prior.primaryCompanyName}) : json;
     if(!["staging","paused_recycled","pending_review"].includes(String(link.sync_state)) && archiveUnchanged && link.inbound_sync_hash && Buffer.from(link.inbound_sync_hash).equals(hash) && Number(link.remote_modified_ms)===mtime) return "ignored_echo";
     const [request]=link.request_id ? await hsRows(c,sql.B01,link.request_id) : [];
     let requestId:string|null=link.request_id ?? null,state=link.sync_state==="paused_recycled" ? (link.conflict_snapshot_json ? "pending_review" : "synced") : String(link.sync_state);
@@ -238,10 +247,10 @@ export async function ingestHubSpotProject(db:HubSpotDatabase,config:HubSpotConf
     if(state==="pending_review" && !f.flags.some(flag=>stickyFlags.has(flag)) && (link.project_id || (requestId && f.scope==="intake"))) {state="synced";conflict=null}
     const flagsJson=JSON.stringify([...new Set(f.flags)]);
     // Nothing changed (a reviewed or staged link re-evaluated to the same result): no write, no revision churn.
-    if(state===link.sync_state && archiveUnchanged && flagsJson===link.intake_flags_json && client===(link.client_id??null) && requestId===(link.request_id??null) &&
+    if(state===link.sync_state && archiveUnchanged && !nameGained && flagsJson===link.intake_flags_json && client===(link.client_id??null) && requestId===(link.request_id??null) &&
       Number(link.remote_modified_ms)===mtime && link.inbound_sync_hash && Buffer.from(link.inbound_sync_hash).equals(hash) &&
       baseRevision===(link.base_request_revision??null) && basePlan===(link.base_plan_version??null)) return "ignored_echo";
-    one(await hsWrite(c,psql.P03,client,requestId,state,json,conflict?JSON.stringify(conflict):null,flagsJson,hash,mtime,baseRevision,basePlan,link.id,link.revision));
+    one(await hsWrite(c,psql.P03,client,requestId,state,snapshot,conflict?JSON.stringify(conflict):null,flagsJson,hash,mtime,baseRevision,basePlan,link.id,link.revision));
     if(requestId && !link.request_id && !link.confirmed_company_id && project.primaryCompanyId) one(await hsWrite(c,psql.P56,project.primaryCompanyId,link.id));
     return state==="pending_review" ? "conflict" : state==="staging" ? "staged" : "applied";
   });

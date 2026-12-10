@@ -3,6 +3,7 @@ import { consumeRateLimit, PublicError, readBoundedJson } from "../../../../lib/
 import { bindTicket } from "../../../../db/hubspot-api-bind";
 import { acknowledgeProjectReview, dismissStagedProject, releaseExistingTickets, restoreDismissedProject } from "../../../../db/hubspot-api-project";
 import { completeProjectIntake } from "../../../../db/hubspot-api-intake";
+import { dismissedProjectPage } from "../../../../db/hubspot-platform";
 import { resolveCompanyChange } from "../../../../db/hubspot-api-review";
 import { diffTicket, resolveTicket, uncertainJobs } from "../../../../db/hubspot-api-diff";
 import { actorFor, invalidField, localId, recheck, syncScope, visibleLink } from "../../../../db/hubspot-api-access";
@@ -10,17 +11,17 @@ import { env } from "../../../../runtime/node-environment";
 import { adjudicateHubSpotNonApplication, readHubSpotApproverKeys } from "../../../../db/hubspot-policy";
 import { getHubSpotConfig, readHubSpotProjectLive, reconcileHubSpotLink, refreshStoredCompanyClients, requestHubSpotSync, setHubSpotProjectPrimaryCompany } from "../../../../runtime/hubspot-sync";
 
-type Operation="sync"|"diff"|"resolve"|"lookup"|"confirm"|"uncertain"|"reconcile"|"adjudicate"|"release"|"acknowledge"|"complete"|"review"|"dismiss"|"restore";
+type Operation="sync"|"diff"|"resolve"|"lookup"|"confirm"|"uncertain"|"reconcile"|"adjudicate"|"release"|"acknowledge"|"complete"|"review"|"dismiss"|"restore"|"dismissed";
 const validFields:Record<Operation,readonly string[]>={
   sync:[],diff:[],uncertain:[],reconcile:[],adjudicate:["proposal","approvals"],release:["revision"],acknowledge:["revision"],
-  complete:["revision","client","plannedDueDate","scope"],review:["revision","action","client"],dismiss:["revision","reason"],restore:["revision"],
+  complete:["revision","client","plannedDueDate","scope"],review:["revision","action","client"],dismiss:["revision","reason"],restore:["revision"],dismissed:[],
   lookup:["projectId","languageProjectId","ticketId","tombstoneOverrideReason"],confirm:["projectId","languageProjectId","ticketId","confirmationTicket","tombstoneOverrideReason"],
   resolve:["decision","receiptId","baseHash","remoteHash","expectedRevision","expectedPlanVersion","linkRevision"],
 };
 export async function hubspotEndpoint(request:Request,op:Operation,linkId?:string) {
   try {
     const email=authenticatedEmail(request);
-    const reads=op==="diff" || op==="uncertain";
+    const reads=op==="diff" || op==="uncertain" || op==="dismissed";
     if(!reads && request.headers.get("origin")!==new URL(request.url).origin) throw new PublicError("Same-origin request required.",403);
     let input:Record<string,unknown>={};
     if(!reads) {
@@ -74,6 +75,12 @@ export async function hubspotEndpoint(request:Request,op:Operation,linkId?:strin
         break;
       // 2026-12-10: a staged Project is set aside in AIGC only, or put back in the staged list. Neither writes HubSpot nor
       // starts a sync run (a run also sends queued writes); restoring reads that one Project.
+      // The next page of the ignored list (a read): ?after=<link id>.
+      case "dismissed": {
+        const after=new URL(request.url).searchParams.get("after") ?? "";
+        result=await dismissedProjectPage(env.DB,actor,after===""?"":localId(after));
+        break;
+      }
       case "dismiss": result=await dismissStagedProject(actor,localId(linkId),input,{db:env.DB,config:getHubSpotConfig()});break;
       case "restore": result=await restoreDismissedProject(actor,localId(linkId),input,{db:env.DB,config:getHubSpotConfig(),readProject:readHubSpotProjectLive});break;
       case "lookup":

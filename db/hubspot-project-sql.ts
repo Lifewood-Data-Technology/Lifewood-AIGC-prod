@@ -1,8 +1,8 @@
 /** Fixed statement texts for Project links. Kept apart from the 0014 registry, whose coverage is asserted statement by statement. */
 /** An unlinked Project with nothing left to do in AIGC: cancelled or completed in HubSpot, archived, or gone (the Project
  * itself answered "not found"). The link is kept; it is only left out of the queue. Mirrors stagedProjectClosed(). */
-const closedUnlinked = "request_id IS NULL AND project_id IS NULL AND (JSON_CONTAINS(intake_flags_json,'\"external_cancelled\"') OR JSON_CONTAINS(intake_flags_json,'\"external_completed\"') OR JSON_CONTAINS(intake_flags_json,'\"remote_project_missing\"') OR IFNULL(JSON_CONTAINS(raw_snapshot_json,'true','$.archived'),0)=1)";
-const waitingQueue = "connection_id=? AND client_id IS NULL AND sync_state IN ('staging','pending_review') AND NOT (" + closedUnlinked + ")";
+const closedInHubSpot = "(JSON_CONTAINS(intake_flags_json,'\"external_cancelled\"') OR JSON_CONTAINS(intake_flags_json,'\"external_completed\"') OR JSON_CONTAINS(intake_flags_json,'\"remote_project_missing\"') OR IFNULL(JSON_CONTAINS(raw_snapshot_json,'true','$.archived'),0)=1)";
+const waitingQueue = "connection_id=? AND client_id IS NULL AND request_id IS NULL AND project_id IS NULL AND sync_state IN ('staging','pending_review') AND NOT " + closedInHubSpot;
 const dismissedQueue = "connection_id=? AND client_id IS NULL AND request_id IS NULL AND project_id IS NULL AND sync_state='history_only' AND JSON_CONTAINS(intake_flags_json,'\"dismissed_in_aigc\"')";
 export const hubspotProjectSql = {
   P01: "SELECT * FROM hubspot_project_links WHERE __uq_external=UNHEX(SHA2(CAST(JSON_ARRAY(?,?) AS CHAR CHARACTER SET utf8mb4),256)) FOR UPDATE",
@@ -20,6 +20,8 @@ export const hubspotProjectSql = {
   P11: "SELECT * FROM hubspot_project_links WHERE " + waitingQueue + " ORDER BY id LIMIT 200",
   /** Projects a PM set aside ("not handled in AIGC"), read and counted apart from the waiting queue. */
   P66: "SELECT * FROM hubspot_project_links WHERE " + dismissedQueue + " ORDER BY id LIMIT 200",
+  /** The next page of the ignored list (after an ID), so every Project that was set aside can be reached and restored. */
+  P68: "SELECT * FROM hubspot_project_links WHERE " + dismissedQueue + " AND id>? ORDER BY id LIMIT 200",
   P67: "SELECT (SELECT COUNT(*) FROM hubspot_project_links WHERE " + waitingQueue + ") AS waiting,(SELECT COUNT(*) FROM hubspot_project_links WHERE " + dismissedQueue + ") AS dismissed",
   // D-SYNC-1 §9.11 (S2–S5)
   P12: "INSERT INTO hubspot_project_links(id,connection_id,external_project_id,origin,client_id,request_id,project_id,sync_state,raw_snapshot_json,intake_flags_json,op,op_state,op_payload_json,op_next_ms) VALUES(?,?,NULL,'aigc_origin',?,NULL,?,'outbox_pending','{}','[]','project_create','pending',?,?)",

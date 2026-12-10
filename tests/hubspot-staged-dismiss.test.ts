@@ -10,7 +10,7 @@ import {hubspotSql as sql} from "../db/hubspot-sql.ts";
 import {projectTakenIn,type HubSpotConfig} from "../db/hubspot-integration.ts";
 import {hubspotProjectSql as psql,ingestHubSpotProject,type HubSpotProject} from "../db/hubspot-project.ts";
 import {dismissStagedProject,dismissedProjectFlag,restoreDismissedProject} from "../db/hubspot-api-project.ts";
-import {hubSpotPlatformSummary,stagedProjectClosed} from "../db/hubspot-platform.ts";
+import {dismissedProjectPage,hubSpotPlatformSummary,stagedProjectClosed} from "../db/hubspot-platform.ts";
 import {pollProjects} from "../runtime/hubspot-sync.ts";
 import {createHubSpotTransport} from "../runtime/hubspot-transport.ts";
 import {hubspotProjectPipelineId,hubspotProjectStageIds} from "../lib/hubspot-contract.ts";
@@ -32,7 +32,7 @@ const closedRow=(l:Row)=>l.request_id==null && l.project_id==null && (flagsIn(l)
   JSON.parse(String(l.raw_snapshot_json)).archived===true);
 /** In-memory Project links. Unknown statements fail loudly, so a write to anything else is noticed. */
 function fakeDb(opts:{mode?:string}={}) {
-  const links:Row[]=[],writes:string[]=[],audits:unknown[][]=[],state={mode:opts.mode ?? "controlled_bidirectional"};
+  const links:Row[]=[],requests:Row[]=[],writes:string[]=[],audits:unknown[][]=[],state={mode:opts.mode ?? "controlled_bidirectional"};
   let cursor="{}";
   const waiting=()=>links.filter(l=>l.client_id==null && ["staging","pending_review"].includes(String(l.sync_state)) && !closedRow(l));
   const dismissed=()=>links.filter(l=>l.client_id==null && l.request_id==null && l.project_id==null && l.sync_state==="history_only" && flagsIn(l).includes("dismissed_in_aigc"));
@@ -48,11 +48,13 @@ function fakeDb(opts:{mode?:string}={}) {
       if(statement===psql.P11) return [waiting().slice(0,200)];
       if(statement===psql.P66) return [dismissed().slice(0,200)];
       if(statement===psql.P67) return [[{waiting:waiting().length,dismissed:dismissed().length}]];
+      if(statement===psql.P68) return [dismissed().filter(l=>String(l.id)>String(args[1])).sort((a,b)=>String(a.id).localeCompare(String(b.id))).slice(0,200)];
       if(statement===psql.P31 || statement===psql.P51) return [[]];
       if(statement===sql.B06) return [["deseret","client"].includes(String(args[0])) ? [{id:args[0],owner_email:"sales"}] : []];
       if(statement.startsWith("SELECT id,owner_email FROM clients")) return [["deseret","client"].includes(String(args[0])) ? [{id:args[0],owner_email:"sales"}] : []];
       if(statement.startsWith("SELECT email FROM accounts")) return [[{email:args[0]}]];
       if(statement.startsWith("SELECT account.email")) return [[{email:"pm-a"}]];
+      if(statement===sql.B01) return [requests.filter(r=>r.id===args[0])];
       if(statement.startsWith("SELECT 1 AS locked") || statement.startsWith("SELECT 1 FROM business_deletion_locks")) return [[]];
       if(statement.startsWith("SELECT id,external_project_id FROM hubspot_project_links")) return [links.filter(l=>String(l.id)>String(args[1]) && l.sync_state!=="paused_recycled").map(l=>({id:l.id,external_project_id:l.external_project_id}))];
       if(statement.startsWith("SELECT")) throw Error("Unexpected read: "+statement);
@@ -73,6 +75,8 @@ function fakeDb(opts:{mode?:string}={}) {
         if(!l) return [{affectedRows:0}];
         Object.assign(l,{intake_flags_json:args[0],sync_state:args[1],revision:Number(l.revision)+1});
       } else if(statement===psql.P04) cursor=String(args[0]);
+      else if(statement===sql.B02) requests.push({id:args[0],client_id:args[1],sales_email:args[2],title:args[3],status:"submitted",project_id:null,revision:1,plan_version:0});
+      else if(statement===psql.B10 || statement===psql.P56 || statement.includes("INTO notifications")) {/* request revision, confirmed company, PM notice */}
       else if(statement.includes("INTO audit_logs")) audits.push(args);
       else throw Error("Unexpected write: "+statement);
       return [{affectedRows:1}];
@@ -82,7 +86,7 @@ function fakeDb(opts:{mode?:string}={}) {
   const reads:string[]=[];
   /** What the restore reads: this one Project, or the failure the test sets. */
   const deps=(live?:HubSpotProject|Error)=>({db,config,readProject:async(id:string)=>{reads.push(id);if(!live || live instanceof Error) throw live ?? Error("unset");return live}});
-  return {db,c,links,writes,audits,state,reads,deps};
+  return {db,c,links,requests,writes,audits,state,reads,deps,cursor:()=>cursor};
 }
 async function staged(f:ReturnType<typeof fakeDb>,p:HubSpotProject=project()) {
   assert.equal(await ingestHubSpotProject(f.db,config,"lease",p),"staged");
@@ -164,14 +168,15 @@ test("restoring reads that one Project (never a sync run) and lists it as HubSpo
 
 test("a Project HubSpot closed while it was ignored is restored but not listed; an unreadable HubSpot restores nothing",async()=>{
   for(const [label,live,flag] of [
-    ["cancelled",project({hs_pipeline_stage:hubspotProjectStageIds.Cancelled}),"external_cancelled"],
-    ["completed",project({hs_pipeline_stage:hubspotProjectStageIds.Completed}),"external_completed"],
-    ["archived",project({},{archived:true}),null],
-    ["deleted",gone(),"remote_project_missing"],
+    ["cancelled",()=>project({hs_pipeline_stage:hubspotProjectStageIds.Cancelled}),"external_cancelled"],
+    ["completed",()=>project({hs_pipeline_stage:hubspotProjectStageIds.Completed}),"external_completed"],
+    ["archived",()=>project({},{archived:true}),null],
+    ["deleted",gone,"remote_project_missing"],
   ] as const) {
     const f=fakeDb(),link=await staged(f);
     await dismiss(f,link);
-    const result=await restoreDismissedProject(pm,String(link.id),{revision:link.revision},f.deps(live as never));
+    // What HubSpot answers now, after the Project was staged and set aside.
+    const result=await restoreDismissedProject(pm,String(link.id),{revision:link.revision},f.deps(live() as never));
     assert.deepEqual([result.syncState,result.listed,link.sync_state],["staging",false,"staging"],label);
     if(flag) assert.ok(flagsIn(link).includes(flag),label);
     assert.equal(flagsIn(link).includes(dismissedProjectFlag),false,label);
@@ -318,4 +323,112 @@ test("restoring never starts a sync run, and both actions need the HubSpot link 
   assert.match(operations,/dismiss:\["revision","reason"\],restore:\["revision"\]/);
   // Every operation but sync, diff and resolve is authorised as "bind": a PM with integrations.hubspot.bind.
   assert.match(operations,/actorFor\(email,op==="sync" \|\| op==="diff"\?"read":op==="resolve"\?"manage":"bind"/);
+});
+
+test("a HubSpot answer that was in flight while a person restored the Project is dropped, not applied over their action",async()=>{
+  // The Project waits (company 77 has no customer) and is set aside. A poll then reads it: HubSpot answers with a snapshot
+  // that would be taken in at once (company 22 is a customer). Before that answer is stored, the PM restores the Project,
+  // and HubSpot tells the restore that the Project is gone.
+  const f=fakeDb(),link=await staged(f,project({},{primaryCompanyId:"77",primaryCompanyName:"Harbor Dental"}));
+  await dismiss(f,link);
+  const stale=project({hs_name:"Stale but admissible"},{primaryCompanyId:"22"});
+  let restored:unknown;
+  const transport={async page(){throw Error("unused")},async read(){throw Error("unused")},async complete(){throw Error("read-only")},
+    async projectPage() {return {ids:[],after:null}},
+    async readProject() {restored=await restoreDismissedProject(pm,String(link.id),{revision:link.revision},f.deps(gone()));return stale}};
+  await pollProjects({opts:{db:f.db,config,transport}} as never,"lease",()=>{});
+  assert.deepEqual((restored as {listed:boolean}).listed,false);
+  assert.equal(f.requests.length,0,"no request for a Project the PM was just told is gone");
+  assert.deepEqual([link.sync_state,flagsIn(link).includes("remote_project_missing"),link.revision,link.request_id],["staging",true,3,null]);
+  assert.equal(JSON.parse(f.cursor()).phase,"idle","the run itself went on");
+  // Without a person in between the same answer is applied, as before.
+  const g=fakeDb(),plain=await staged(g,project({},{primaryCompanyId:"77"}));
+  const direct={...transport,async readProject() {return project({hs_name:"Admissible"},{primaryCompanyId:"22"})}};
+  await pollProjects({opts:{db:g.db,config,transport:direct}} as never,"lease",()=>{});
+  assert.deepEqual([plain.sync_state,g.requests.length],["synced",1]);
+  // The other direction: the poll's read ends in "gone" while the PM restored the Project from a live answer meanwhile.
+  const h=fakeDb(),other=await staged(h);
+  await dismiss(h,other);
+  const late={...transport,async readProject() {await restoreDismissedProject(pm,String(other.id),{revision:other.revision},h.deps(project({hs_name:"Alive"})));throw gone()}};
+  await pollProjects({opts:{db:h.db,config,transport:late}} as never,"lease",()=>{});
+  assert.equal(flagsIn(other).includes("remote_project_missing"),false,"not marked missing over the PM's newer read");
+  assert.equal(JSON.parse(String(other.raw_snapshot_json)).properties.hs_name,"Alive");
+  // A direct ingest with a stale revision is dropped too; with the current one it is applied.
+  assert.equal(await ingestHubSpotProject(h.db,config,"lease",project({hs_name:"Newer"}),{revision:1}),"ignored_scope");
+  assert.equal(await ingestHubSpotProject(h.db,config,"lease",project({hs_name:"Newer"}),{revision:Number(other.revision)}),"staged");
+  assert.equal(await ingestHubSpotProject(h.db,config,"lease",project({},{id:"5777",primaryCompanyId:"77"}),{revision:3}),"ignored_scope","a link was expected, none exists");
+});
+
+test("one Project whose company list keeps answering 404 does not hold up the others, the cursor or the next run",async()=>{
+  // The real transport against a scripted HubSpot: Project 5001 exists but its company association list answers 404 every time.
+  const f=fakeDb(),a=await staged(f,project({hs_name:"A"},{id:"5001",primaryCompanyId:"77"})),b=await staged(f,project({hs_name:"B"},{id:"5002",primaryCompanyId:"77"}));
+  const json=(body:unknown,status=200)=>new Response(JSON.stringify(body),{status,headers:{"content-type":"application/json"}});
+  const modified=later(),calls:string[]=[];
+  const send=(async(url:string|URL,init?:RequestInit)=>{
+    const path=String(url).replace("https://api.hubapi.com","");calls.push((init?.method ?? "GET")+" "+path.split("?")[0]);
+    if(path==="/account-info/v3/details") return json({portalId:700});
+    if(path==="/crm/v3/objects/0-970/search") return json({results:[]});
+    const object=/^\/crm\/v3\/objects\/0-970\/(\d+)\?/.exec(path);
+    if(object) return json({id:object[1],properties:{hs_name:"Renamed "+object[1],hs_pipeline:hubspotProjectPipelineId,hs_pipeline_stage:hubspotProjectStageIds.Planning,
+      hs_target_due_date:"2026-12-31",hs_description:"d",language:"English",business_line:"AIGC",hs_lastmodifieddate:modified}});
+    if(path.startsWith("/crm/v4/objects/0-970/5001/associations/companies")) return json({category:"OBJECT_NOT_FOUND"},404);
+    if(/associations\/companies/.test(path)) return json({results:[{toObjectId:77,associationTypes:[{category:"HUBSPOT_DEFINED",typeId:1299,label:"Primary"}]}]});
+    if(/associations\/(deals|tickets)/.test(path)) return json({results:[]});
+    if(path.startsWith("/crm/v3/objects/companies/77")) return json({id:"77",properties:{name:"Harbor Dental"}});
+    throw Error("Unexpected "+path);
+  }) as typeof fetch;
+  const transport=createHubSpotTransport(config,"token",send);
+  const warnings:unknown[]=[],warn=console.warn;
+  console.warn=(...args:unknown[])=>{warnings.push(args)};
+  try {
+    for(let run=1;run<=2;run++) {
+      await pollProjects({opts:{db:f.db,config,transport}} as never,"lease",()=>{});
+      assert.equal(JSON.parse(f.cursor()).phase,"idle","run "+run+" finished and saved its cursor");
+    }
+  } finally {console.warn=warn;}
+  assert.equal(JSON.parse(String(b.raw_snapshot_json)).properties.hs_name,"Renamed 5002","the Project after it was read and stored");
+  assert.deepEqual([a.revision,flagsIn(a).includes("remote_project_missing"),JSON.parse(String(a.raw_snapshot_json)).properties.hs_name],[1,false,"A"],"the unreadable one is left as it was");
+  assert.equal(warnings.length,2,"said once per run");
+  assert.ok(calls.every(call=>call.startsWith("GET ") || call==="POST /crm/v3/objects/0-970/search"),"reads only");
+});
+
+test("restore never moves a Project back in time, and keeps a company name the read could not bring",async()=>{
+  const f=fakeDb(),first=project({},{primaryCompanyId:"77",primaryCompanyName:"Harbor Dental"}),link=await staged(f,first);
+  await dismiss(f,link);
+  const frozen={...link};
+  const older={...first,properties:{...first.properties,hs_name:"Older",hs_lastmodifieddate:new Date(Date.parse(String(first.properties.hs_lastmodifieddate))-60_000).toISOString()}};
+  await assert.rejects(()=>restoreDismissedProject(pm,String(link.id),{revision:link.revision},f.deps(older)),rejects(409));
+  assert.deepEqual(link,frozen,"still set aside, nothing written");
+  // The name read failed this time (null): the stored name of the same company stays.
+  const unnamed={...first,primaryCompanyName:null,properties:{...first.properties,hs_lastmodifieddate:later()}};
+  await restoreDismissedProject(pm,String(link.id),{revision:link.revision},f.deps(unnamed));
+  assert.equal(JSON.parse(String(link.raw_snapshot_json)).primaryCompanyName,"Harbor Dental");
+  // In the sync as well: a read without the name keeps it, and a name that arrives later is stored although nothing else changed.
+  const g=fakeDb(),bare=project({},{primaryCompanyId:"77",primaryCompanyName:null}),row=await staged(g,bare);
+  assert.equal(JSON.parse(String(row.raw_snapshot_json)).primaryCompanyName,null);
+  assert.equal(await ingestHubSpotProject(g.db,config,"lease",{...bare,primaryCompanyName:"Harbor Dental",properties:{...bare.properties}}),"staged");
+  assert.deepEqual([JSON.parse(String(row.raw_snapshot_json)).primaryCompanyName,row.revision],["Harbor Dental",2]);
+  assert.equal(await ingestHubSpotProject(g.db,config,"lease",{...bare,properties:{...bare.properties}}),"ignored_echo","a later read without the name changes nothing");
+  assert.equal(await ingestHubSpotProject(g.db,config,"lease",{...bare,properties:{...bare.properties,hs_name:"Renamed",hs_lastmodifieddate:later()}}),"staged");
+  assert.deepEqual([JSON.parse(String(row.raw_snapshot_json)).properties.hs_name,JSON.parse(String(row.raw_snapshot_json)).primaryCompanyName],["Renamed","Harbor Dental"]);
+});
+
+test("every ignored Project can be reached: the list continues after an ID, for a PM on a live connection only",async()=>{
+  const f=fakeDb();
+  for(let i=0;i<5;i++) await dismiss(f,await staged(f,project({hs_name:"P"+i},{id:String(6001+i)})),"r"+i);
+  const ids=f.links.map(l=>String(l.id)).sort();
+  const page=await dismissedProjectPage(f.db as never,pm,ids[1]);
+  assert.deepEqual(page.links.map(l=>l.id),ids.slice(2));
+  assert.deepEqual(Object.keys(page.links[0]).sort().join(),Object.keys((await summary(f)).projectLinks!.find(l=>l.dismissed)!).sort().join(),"the same shape as in the workspace");
+  assert.deepEqual([page.links[0].dismissed?.by,page.links[0].syncState,page.links[0].requestId],["pm@lifewood.com","history_only",null]);
+  assert.deepEqual((await dismissedProjectPage(f.db as never,pm,"")).links.length,5);
+  assert.deepEqual((await dismissedProjectPage(f.db as never,pm,ids[4])).links,[]);
+  await assert.rejects(()=>dismissedProjectPage(f.db as never,{...(pm as object),role:"client"} as never,""),rejects(403));
+  f.state.mode="off";
+  assert.deepEqual((await dismissedProjectPage(f.db as never,pm,"")).links,[]);
+  const {readFile}=await import("node:fs/promises");
+  const operations=await readFile(new URL("../app/api/integrations/hubspot/_operations.ts",import.meta.url),"utf8");
+  assert.match(operations,/const reads=op==="diff" \|\| op==="uncertain" \|\| op==="dismissed";/);
+  assert.match(operations,/result=await dismissedProjectPage\(env\.DB,actor,after===""\?"":localId\(after\)\);/);
+  assert.match(psql.P68,/sync_state='history_only' AND JSON_CONTAINS\(intake_flags_json,'"dismissed_in_aigc"'\) AND id>\? ORDER BY id LIMIT 200$/);
 });

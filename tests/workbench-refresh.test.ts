@@ -28,9 +28,10 @@ const modules = await Promise.all(["../lib/upload-policy.ts", "../db/business-vi
 async function fixture() {
   const f = await businessFixture();
   f.sqlite.function("CRC32", value => crc32(value as string));
-  const roles = { client: email, project: "pm@fixture.example.test", binder: "pm-bind@fixture.example.test", production: "editor@fixture.example.test", quality: "qc@fixture.example.test" };
+  // Three PMs: one with the HubSpot link permission, one without it, and one who holds it but may not manage projects.
+  const roles = { client: email, project: "pm@fixture.example.test", binder: "pm-bind@fixture.example.test", unmanaged: "pm-unmanaged@fixture.example.test", production: "editor@fixture.example.test", quality: "qc@fixture.example.test" };
   for (const [key, address] of Object.entries(roles)) if (key !== "client")
-    await f.seed("accounts", { id: key, email: address, access_group: key === "binder" ? "project" : key, name: key, status: "active", must_change_password: 0, management_revision: 1 });
+    await f.seed("accounts", { id: key, email: address, access_group: key === "binder" || key === "unmanaged" ? "project" : key, name: key, status: "active", must_change_password: 0, management_revision: 1 });
   const getAccount = async (address: string) => {
     const row = await f.db.prepare("SELECT * FROM accounts WHERE email=?").bind(address).first() as { name: string; access_group: string } | null;
     return row ? { email: address, name: row.name, access: row.access_group, mustChangePassword: false } : null;
@@ -38,7 +39,8 @@ async function fixture() {
   const deps: Record<string, unknown> = { ...(await import("../db/asset-browser.ts")), ...(await import("../db/customer-access.ts")), ...(await import("../db/deseret-brief-projection.ts")),
     ...(await import("../db/deseret-video-aspect.ts")), ...Object.assign({}, ...modules), ...lifecycle, database: () => f.db, workflowSubmissionDatabase: () => f.db, getAccount,
     // Only one of the two PMs holds the HubSpot link permission.
-    accountCapabilities: async (account: { email: string }) => ({ "customers.manage": true, "projects.manage": true, ...(account.email === roles.binder ? { "integrations.hubspot.bind": true } : {}) }),
+    accountCapabilities: async (account: { email: string }) => ({ "customers.manage": true, ...(account.email === roles.unmanaged ? {} : { "projects.manage": true }),
+      ...(account.email === roles.binder || account.email === roles.unmanaged ? { "integrations.hubspot.bind": true } : {}) }),
     requireCapability: async () => {}, getManagedAccounts: async () => [], storageLocation: () => ({ provider: "local-fixture" }), zhipuRuntime: () => ({ models: [] }) };
   const api = new Function(...Object.keys(deps), code + "\nreturn {getWorkspaceSyncState};")(...Object.values(deps)) as Api;
   const versions = async () => {
@@ -70,9 +72,12 @@ test("a change to a HubSpot Project without a customer refreshes the open page o
   for (const address of others) assert.equal(last[address].coreToken, before[address].coreToken, address);
   // Only the data version moves: the scope (what the account may see) is untouched.
   for (const address of Object.values(f.roles)) assert.equal(last[address].scopeToken, before[address].scopeToken, address);
-  // A connection that is switched off counts nothing.
+  // Switching the connection off reaches every PM and Sales page (their HubSpot bar and tab go away), and nobody else's.
   await f.db.prepare("UPDATE hubspot_connections SET mode='off' WHERE id='conn'").run();
   const off = await f.versions();
+  for (const address of [binder, f.roles.project, f.roles.client]) assert.notEqual(off[address].coreToken, last[address].coreToken, address);
+  for (const address of [f.roles.production, f.roles.quality]) assert.equal(off[address].coreToken, last[address].coreToken, address);
+  // A connection that is off counts nothing.
   await f.db.prepare("UPDATE hubspot_project_links SET revision=revision+1 WHERE id='staged'").run();
   assert.equal((await f.versions())[binder].coreToken, off[binder].coreToken);
 });
@@ -116,6 +121,11 @@ test("the PM request page opens on the requests: HubSpot is a status line above 
   const source = await readFile(new URL("../app/WorkbenchClient.tsx", import.meta.url), "utf8");
   assert.match(source, /: \[submittedTab, \.\.\.\(hubspotTab \? \[hubspotTab\] : \[\]\), supplementTab, acceptedTab, allTab\];/);
   assert.match(source, /const hubspotQueue = sales \? null : hubspotQueueView\(platform\.hubspot\);/);
-  assert.match(source, /<HubSpotIntakePanel summary=\{platform\.hubspot\} locale=\{locale\} refresh=\{refresh\} localize=\{message => localizedError\(message, locale\)\}\s*queue=\{hubspotTab \? \{ waiting: hubspotTab\.count, onOpen: \(\) => setTab\("hubspot"\) \} : undefined\} \/>/);
-  assert.match(source, /\{hubspotOpen \? <HubSpotStagedQueue summary=\{platform\.hubspot\}/);
+  assert.match(source, /<HubSpotIntakePanel summary=\{platform\.hubspot\} locale=\{locale\} refresh=\{refresh\} localize=\{message => localizedError\(message, locale\)\}\s*queue=\{hubspotTab \? \{ waiting: hubspotTab\.count, onOpen: openHubspotQueue \} : undefined\} \/>/);
+  // The entry in the status bar always lands on the waiting list, also from the ignored view, and moves the keyboard there.
+  assert.match(source, /const openHubspotQueue = \(\) => \{\s*setTab\("hubspot"\); setHubspotView\("waiting"\);\s*window\.setTimeout\(\(\) => document\.querySelector<HTMLElement>\("\.hs-queue"\)\?\.focus\(\), 0\);\s*\};/);
+  assert.match(source, /\{hubspotOpen \? <HubSpotStagedQueue summary=\{platform\.hubspot\}[^\n]*view=\{hubspotView\} onViewChange=\{setHubspotView\}/);
+  // Sales never get the tab or the reminder; a tab that is gone falls back to the pending requests.
+  assert.match(source, /const hubspotOpen = tab === "hubspot" && Boolean\(hubspotTab\);/);
+  assert.match(source, /\(\(tab === "submitted" \|\| tab === "hubspot"\) && item\.status === "submitted"\)/);
 });

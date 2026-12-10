@@ -158,29 +158,42 @@ async function rehearsal({c,assertOwned,loopback,nativeDump,nativeImport}) {
   await c.beginTransaction();
   try {
     const [[conn]]=await c.query('SELECT id FROM hubspot_connections LIMIT 1');
-    let external=7000;
-    const add=(id,state,flags,raw={},extra={})=>c.query('INSERT INTO hubspot_project_links SET ?',{id,connection_id:conn.id,external_project_id:String(++external),origin:'hubspot',
-      sync_state:state,raw_snapshot_json:JSON.stringify({id:String(external),archived:false,...raw}),intake_flags_json:JSON.stringify(flags),...extra});
-    const n=i=>String(i).padStart(3,'0');
+    const n=i=>String(i).padStart(3,'0'),rows=[];
+    const add=(id,state,flags,raw={},extra={})=>rows.push({id,connection_id:conn.id,external_project_id:String(7001+rows.length),origin:'hubspot',
+      sync_state:state,raw_snapshot_json:JSON.stringify({id:String(7001+rows.length),archived:false,...raw}),intake_flags_json:JSON.stringify(flags),...extra});
     // 210 closed rows sort before everything else: cancelled, completed, gone and archived, staged or under legacy review.
-    for(let i=0;i<210;i++) await add('q-a-closed-'+n(i),i%5===4?'pending_review':'staging',
+    for(let i=0;i<210;i++) add('q-a-closed-'+n(i),i%5===4?'pending_review':'staging',
       [['external_cancelled'],['external_completed'],['remote_project_missing'],[],['legacy_ticket_intake','external_cancelled']][i%5],i%5===3?{archived:true}:{});
-    for(let i=0;i<205;i++) await add('q-b-wait-'+n(i),'staging',i%2?['missing_company']:['missing_due_date','default_region_assumed']);
-    await add('q-c-review','pending_review',['legacy_ticket_intake']);
-    for(let i=0;i<203;i++) await add('q-d-aside-'+n(i),'history_only',['missing_company','dismissed_in_aigc'],{},{conflict_snapshot_json:JSON.stringify({dismissed:{reason:'r'+i,by:'pm@example.test',at:'2026-12-11T00:00:00Z'}})});
-    await add('q-e-legacy-history','history_only',[]);
-    await add('q-f-recycled','paused_recycled',[]);
+    for(let i=0;i<205;i++) add('q-b-wait-'+n(i),'staging',i%2?['missing_company']:['missing_due_date','default_region_assumed']);
+    // An open legacy review sorts into the middle of the waiting rows; a closed one right next to it does not count.
+    add('q-b-wait-050-review','pending_review',['legacy_ticket_intake']);
+    add('q-b-wait-050-review-closed','pending_review',['legacy_ticket_intake','external_completed']);
+    for(let i=0;i<203;i++) add('q-d-aside-'+n(i),'history_only',['missing_company','dismissed_in_aigc'],{},{conflict_snapshot_json:JSON.stringify({dismissed:{reason:'r'+i,by:'pm@example.test',at:'2026-12-11T00:00:00Z'}})});
+    add('q-e-legacy-history','history_only',[]);
+    add('q-f-recycled','paused_recycled',[]);
+    // Stored in an order unrelated to the IDs, so the order of the result is the statement's doing.
+    const stored=rows.map((row,i)=>[row,(i*7919)%rows.length]).sort((a,b)=>a[1]-b[1]).map(([row])=>row);
+    assert.notDeepEqual(stored.map(row=>row.id),rows.map(row=>row.id));
+    for(const row of stored) await c.query('INSERT INTO hubspot_project_links SET ?',row);
+    const expected=[...Array.from({length:205},(_,i)=>'q-b-wait-'+n(i)),'q-b-wait-050-review'].sort();
     const [waiting]=await c.execute(projectSql.P11,[conn.id]);
     assert.equal(waiting.length,200);
-    assert.deepEqual(waiting.map(row=>row.id),Array.from({length:200},(_,i)=>'q-b-wait-'+n(i)),'the first 200 that wait, in ID order; no closed row uses a slot');
+    assert.deepEqual(waiting.map(row=>row.id),expected.slice(0,200),'the first 200 that wait, in ID order, the open review among them; no closed row uses a slot');
+    assert.equal(waiting[51].id,'q-b-wait-050-review');
     const [aside]=await c.execute(projectSql.P66,[conn.id]);
     assert.deepEqual(aside.map(row=>row.id),Array.from({length:200},(_,i)=>'q-d-aside-'+n(i)));
+    // The ignored list continues after the last ID of a page, so the 201st to 203rd are reachable too.
+    const [next]=await c.execute(projectSql.P68,[conn.id,aside.at(-1).id]);
+    assert.deepEqual(next.map(row=>row.id),['q-d-aside-200','q-d-aside-201','q-d-aside-202']);
+    assert.deepEqual((await c.execute(projectSql.P68,[conn.id,'q-d-aside-202']))[0],[]);
     const [[counts]]=await c.execute(projectSql.P67,[conn.id,conn.id]);
     assert.deepEqual([Number(counts.waiting),Number(counts.dismissed)],[206,203],'full counts: 205 staged + 1 open legacy review; 203 set aside');
-    // A row with a customer, a request or a project is never in either list, whatever its flags say.
+    // A row with a customer, a request or a project is in neither list nor count, whatever its state and flags say.
     await c.query("UPDATE hubspot_project_links SET sync_state='staging',intake_flags_json='[]' WHERE id='q-e-legacy-history'");
     const [[after]]=await c.execute(projectSql.P67,[conn.id,conn.id]);
     assert.equal(Number(after.waiting),207);
+    await c.query("UPDATE hubspot_project_links SET sync_state='pending_review',request_id='some-request' WHERE id='q-e-legacy-history'");
+    assert.equal(Number((await c.execute(projectSql.P67,[conn.id,conn.id]))[0][0].waiting),206,'a review that has a request is not part of the unlinked queue');
     const [[other]]=await c.execute(projectSql.P67,['no-such-connection','no-such-connection']);
     assert.deepEqual([Number(other.waiting),Number(other.dismissed)],[0,0]);
   } finally {await c.rollback();}

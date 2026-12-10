@@ -391,12 +391,16 @@ export function hubspotQueueView(summary: HubSpotPlatformSummary | null | undefi
   return { staged, dismissed, groups, tickets, waiting, ignored };
 }
 /** The "HubSpot 待补齐" tab of the request queue: what waits for someone, and what a PM set aside. */
-export function HubSpotStagedQueue({ summary, clients, locale, refresh, localize, salesOwners, canCreateCustomer = false }: {
+export function HubSpotStagedQueue({ summary, clients, locale, refresh, localize, salesOwners, canCreateCustomer = false, view: givenView, onViewChange }: {
   summary: HubSpotPlatformSummary | null | undefined; clients: Row[]; locale: HubSpotLocale; refresh: () => void; localize?: Localize;
   /** Plan v3 §2.2: active sales accounts and customer management, for creating a customer while completing a Project. */
   salesOwners?: Row[]; canCreateCustomer?: boolean;
+  /** Which list is shown, when the page holds that choice (so the status bar's "to complete" entry can open the waiting list). */
+  view?: "waiting" | "ignored"; onViewChange?: (view: "waiting" | "ignored") => void;
 }) {
-  const [view, setView] = useState<"waiting" | "ignored">("waiting");
+  const [ownView, setOwnView] = useState<"waiting" | "ignored">("waiting");
+  const view = givenView ?? ownView;
+  const setView = (next: "waiting" | "ignored") => { setOwnView(next); onViewChange?.(next); };
   const [notice, setNotice] = useState("");
   const queue = hubspotQueueView(summary);
   if (!queue || !summary) return null;
@@ -406,7 +410,7 @@ export function HubSpotStagedQueue({ summary, clients, locale, refresh, localize
   const context = { clients, salesOwners, canCreateCustomer };
   const tab = (id: "waiting" | "ignored", label: string, count: number) => <button type="button" className={shown === id ? "active" : ""} aria-pressed={shown === id}
     onClick={() => { setView(id); setNotice(""); }}>{label} <b className="hs-num">{count}</b></button>;
-  return <section className="hs-queue" aria-label={pick(locale, "HubSpot 待补齐", "HubSpot items to complete")}>
+  return <section className="hs-queue" tabIndex={-1} aria-label={pick(locale, "HubSpot 待补齐", "HubSpot items to complete")}>
     {projectMode && <div className="hs-queue-head">
       <div className="segmented hs-segmented" role="group" aria-label={pick(locale, "列表", "List")}>
         {tab("waiting", pick(locale, "待补齐", "To complete"), queue.waiting)}{tab("ignored", pick(locale, "已忽略", "Ignored"), queue.ignored)}
@@ -415,7 +419,7 @@ export function HubSpotStagedQueue({ summary, clients, locale, refresh, localize
         : pick(locale, "只是不在 AIGC 处理，HubSpot 里的项目不受影响。", "Set aside in AIGC only; the projects in HubSpot are untouched.")}</small>
     </div>}
     {notice && <p className="hs-status" role="status">{notice}</p>}
-    {shown === "ignored" ? <HubSpotDismissedProjects links={queue.dismissed} total={queue.ignored} locale={locale} localize={localize} onDone={text => { setNotice(text); refresh(); }} />
+    {shown === "ignored" ? <HubSpotDismissedProjects key={`${queue.ignored}:${queue.dismissed.length}:${queue.dismissed.at(-1)?.id ?? ""}`} links={queue.dismissed} total={queue.ignored} locale={locale} localize={localize} onDone={text => { setNotice(text); refresh(); }} />
     : <>
       {queue.staged.length > 0 && <HubSpotStagedProjects links={queue.staged} total={summary.stagedCounts?.waiting ?? queue.staged.length} context={context} today={summary.serverBusinessDate || businessToday()}
         clientName={clientName} locale={locale} localize={localize} onDone={text => { setNotice(text); refresh(); }} onStart={() => setNotice("")} />}
@@ -586,7 +590,20 @@ function HubSpotStagedProjects({ links, total, context, today, clientName, local
   </section>;
 }
 /** Projects a PM set aside ("not handled in AIGC"), with the reason, and the way back. */
-function HubSpotDismissedProjects({ links, total, locale, localize, onDone }: { links: HubSpotProjectLinkSummary[]; total: number; locale: HubSpotLocale; localize?: Localize; onDone: (text: string) => void }) {
+function HubSpotDismissedProjects({ links: first, total, locale, localize, onDone }: { links: HubSpotProjectLinkSummary[]; total: number; locale: HubSpotLocale; localize?: Localize; onDone: (text: string) => void }) {
+  // The workspace carries the first 200; the rest is read page by page (by link ID), so none is out of reach.
+  const [more, setMore] = useState<HubSpotProjectLinkSummary[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState("");
+  const links = [...first, ...more.filter(link => !first.some(item => item.id === link.id))];
+  const loadMore = async () => {
+    if (loading || !links.length) return;
+    setLoading(true); setFailed("");
+    const result = await hubspotRequest<{ links?: HubSpotProjectLinkSummary[] }>(`/api/integrations/hubspot/project-links/dismissed?after=${encodeURIComponent(links[links.length - 1].id)}`);
+    setLoading(false);
+    if (!result.ok) { setFailed(hubspotIntakeErrorText(locale, result, localize)); return; }
+    setMore(current => [...current, ...(result.data.links ?? []).filter(link => !current.some(item => item.id === link.id))]);
+  };
   if (!links.length) return <p className="hs-empty">{pick(locale, "没有已忽略的项目。", "No project was set aside.")}</p>;
   return <section className="hs-staging"><div className="hs-table-wrap"><table className="hs-table hs-queue-table">
     <thead><tr><th scope="col">{pick(locale, "项目", "Project")}</th><th scope="col">{pick(locale, "HubSpot 公司", "HubSpot company")}</th>
@@ -598,7 +615,9 @@ function HubSpotDismissedProjects({ links, total, locale, localize, onDone }: { 
         <small>{[link.dismissed?.by, hubspotDate(link.dismissed?.at)].filter(Boolean).join(" · ")}</small></td>
       <td data-label={pick(locale, "处理", "Action")} className="hs-queue-actions"><HubSpotRestoreDismissed link={link} locale={locale} localize={localize} onDone={onDone} /></td>
     </tr>)}</tbody></table></div>
-    {total > links.length && <p className="hs-muted">{pick(locale, `这里显示前 ${links.length} 项，共 ${total} 项。`, `Showing the first ${links.length} of ${total}.`)}</p>}
+    {total > links.length && <p className="hs-muted hs-more">{pick(locale, `已显示 ${links.length} 项，共 ${total} 项。`, `Showing ${links.length} of ${total}.`)}
+      <button type="button" className="secondary-button hs-compact-button" aria-busy={loading || undefined} disabled={loading} onClick={() => void loadMore()}>{loading ? pick(locale, "正在加载…", "Loading…") : pick(locale, "加载更多", "Load more")}</button>
+      {failed && <small className="bad" role="alert">{failed}</small>}</p>}
   </section>;
 }
 /** 2026-12-10: set a staged Project aside. Only the AIGC list changes; a short reason is required and kept. The request
@@ -1653,8 +1672,8 @@ export function HubSpotProjectLinks({ summary, project, languages, locale, refre
   clients?: Row[];
 }) {
   const [open, setOpen] = useState(false);
-  // null = follow the state: closed while all is in order, open when something needs a person.
-  const [expanded, setExpanded] = useState<boolean | null>(null);
+  // A person's own open/close holds for the situation they saw; a new or different problem opens the section again.
+  const [chosen, setChosen] = useState<{ open: boolean; seen: string } | null>(null);
   const bodyId = useId();
   if (!hubspotActive(summary)) return null;
   const links = summary.links.filter(link => link.projectId === s(project.id));
@@ -1672,9 +1691,15 @@ export function HubSpotProjectLinks({ summary, project, languages, locale, refre
   };
   // 2026-12-11: a review, a paused or failed sync, a write to verify, existing Tickets not yet released, or a delivered task
   // whose Ticket is still open.
-  const attention = links.some(link => ["pending_review", "error"].includes(link.syncState) || link.syncState.startsWith("paused_") || link.actions.length > 0 || link.flags.includes("ownership_changed") || deliveredOpen(link))
-    || Boolean(projectLink && (["pending_review", "error"].includes(projectLink.syncState) || projectLink.pendingTicketIds.length > 0 || ["blocked", "uncertain"].includes(projectLink.outbound?.state ?? "")));
-  const shown = expanded ?? attention;
+  const needsPerson = (link: HubSpotLinkSummary) => ["pending_review", "error"].includes(link.syncState) || link.syncState.startsWith("paused_") || link.actions.length > 0 || link.flags.includes("ownership_changed") || deliveredOpen(link);
+  const projectNeedsPerson = Boolean(projectLink && (["pending_review", "error"].includes(projectLink.syncState) || projectLink.pendingTicketIds.length > 0 || ["blocked", "uncertain"].includes(projectLink.outbound?.state ?? "")));
+  // What needs a person, as a signature: it changes when a problem is added, replaced or resolved.
+  const problems = [...links.filter(needsPerson).map(link => `${link.id}:${link.syncState}:${link.actions.join("+")}`),
+    ...(projectLink && projectNeedsPerson ? [`project:${projectLink.syncState}:${projectLink.outbound?.state ?? ""}:${projectLink.pendingTicketIds.join("+")}`] : [])].sort().join("|");
+  const attention = problems !== "";
+  const shown = chosen && chosen.seen === problems ? chosen.open : attention;
+  // On an accepted project the language notes of intake say nothing any more (the PM chose the languages at acceptance).
+  const withoutIntakeNotes = (link: HubSpotLinkSummary): HubSpotLinkSummary => ({ ...link, flags: link.flags.filter(flag => flag !== "missing_language" && flag !== "default_region_assumed") });
   return <section className="hs-project" aria-label={pick(locale, "HubSpot 工单关联", "HubSpot ticket links")}>
     <div className="hs-project-bar"><h3>{pick(locale, "HubSpot 工单关联", "HubSpot ticket links")}</h3>
       <span className="hs-chips hs-project-facts">
@@ -1684,13 +1709,13 @@ export function HubSpotProjectLinks({ summary, project, languages, locale, refre
         {attention && <span className="hs-pill warn">{pick(locale, "需要处理", "Needs attention")}</span>}
       </span>
       <span className="hs-project-tools">
-        <button type="button" className="secondary-button hs-compact-button" aria-expanded={shown} aria-controls={bodyId} onClick={() => setExpanded(!shown)}>{shown ? pick(locale, "收起", "Collapse") : pick(locale, "展开工单", "Show tickets")}</button>
+        <button type="button" className="secondary-button hs-compact-button" aria-expanded={shown} aria-controls={shown ? bodyId : undefined} onClick={() => setChosen({ open: !shown, seen: problems })}>{shown ? pick(locale, "收起", "Collapse") : pick(locale, "展开工单", "Show tickets")}</button>
         {canBind && <button type="button" className="secondary-button hs-compact-button" onClick={() => setOpen(true)}>{pick(locale, "补绑历史 HubSpot 工单", "Link historical HubSpot ticket")}</button>}
       </span></div>
     {shown && <div className="hs-project-body" id={bodyId}>
       {projectLink && <HubSpotProjectSource link={projectLink} clients={clients} canRelease={canBind} unlinked={projectLink.pendingTicketIds.length} locale={locale} refresh={refresh} localize={localize} />}
       {links.length ? <ul className="hs-link-list">{links.map(link => <li key={link.id}><span><strong className="hs-num">HubSpot #{s(link.ticketId)}</strong><small>{taskName(link.languageProjectId)}{link.subject ? ` · ${hubspotSanitizeText(link.subject, locale)}` : ""}</small>{deliveredOpen(link) && <small className="hs-warn-text">{pick(locale, "该语言任务已交付，请在 HubSpot 把这张工单改为已完成。", "This task is delivered; complete this ticket in HubSpot.")}</small>}{link.flags.includes("ownership_changed") && <small className="hs-warn-text">{pick(locale, "该工单在 HubSpot 已移到其他项目或公司，内容已隐藏。请在 HubSpot 更正归属后等待同步。", "This ticket moved to another project or company in HubSpot, so its content is hidden. Correct it in HubSpot and wait for sync.")}</small>}</span>
-        <HubSpotLinkActions link={link} locale={locale} refresh={refresh} localize={localize} badges /></li>)}</ul>
+        <HubSpotLinkActions link={withoutIntakeNotes(link)} locale={locale} refresh={refresh} localize={localize} badges /></li>)}</ul>
         : <p className="hs-empty">{pick(locale, "尚未关联 HubSpot 工单。", "No HubSpot ticket is linked yet.")}</p>}
     </div>}
     {open && <HubSpotBindDialog summary={summary} project={project} languages={languages} locale={locale} localize={localize} onReload={refresh}

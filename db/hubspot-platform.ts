@@ -87,6 +87,27 @@ function dismissedProject(row:RowDataPacket,flags:string[]):HubSpotProjectLinkSu
   return {reason:textValue(note.reason) ?? "",by:textValue(note.by),at:textValue(note.at)};
 }
 
+/** A Project that was set aside, as the ignored list shows it. */
+function dismissedLinkSummary(row:RowDataPacket):HubSpotProjectLinkSummary {
+  const flags:string[]=JSON.parse(row.intake_flags_json),raw=JSON.parse(row.raw_snapshot_json),props=raw.properties ?? {};
+  return {id:row.id,externalProjectId:row.external_project_id,requestId:null,projectId:null,clientId:null,name:textValue(props.hs_name),
+    stage:hubspotProjectStageName(props.hs_pipeline_stage),syncState:row.sync_state,flags,externalDueDate:textValue(props.hs_target_due_date),languages:textValue(props.language),
+    ticketCount:Array.isArray(raw.ticketIds)?raw.ticketIds.length:0,revision:Number(row.revision),ticketIds:[],pendingTicketIds:[],outbound:null,
+    companyId:textValue(raw.primaryCompanyId),companyName:textValue(raw.primaryCompanyName),plannedDueDate:null,clientSource:null,dismissed:dismissedProject(row,flags)};
+}
+/** 2026-12-11: the ignored Projects after a given link ID (200 a page), for a PM with the HubSpot link permission, so every
+ * Project that was set aside can be reached and restored however many there are. */
+export async function dismissedProjectPage(db:HubSpotDatabase,actor:Actor,after:string):Promise<{links:HubSpotProjectLinkSummary[]}> {
+  if(actor.role!=="project") throw new PublicError("This action requires business authorization.",403,"HUBSPOT_FORBIDDEN");
+  return db.transaction(async c=>{
+    await recheck(c,actor);
+    const [conn]=(await c.execute<RowDataPacket[]>(sql.C01))[0];
+    if(!conn || conn.mode==="off") return {links:[]};
+    const [rows]=await c.execute<RowDataPacket[]>(psql.P68,[conn.id,after]);
+    return {links:rows.map(dismissedLinkSummary)};
+  });
+}
+
 /** Read-only projection for the sign-off (delivery) scope: only what the delivery close card and
  * its blocking reasons need. No request link, ticket content or intake fields; never any action. */
 function deliveryLinkSummary(row:RowDataPacket):HubSpotLinkSummary {

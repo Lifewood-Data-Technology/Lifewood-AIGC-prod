@@ -5503,6 +5503,12 @@ export function ProjectRequestsPage({
   const hubspotTab = hubspotQueue && (platform.hubspot?.stagedCounts || hubspotQueue.staged.length + hubspotQueue.dismissed.length + hubspotQueue.tickets > 0)
     ? { id: "hubspot", zh: "HubSpot 待补齐", en: "HubSpot to complete", count: hubspotQueue.waiting } : null;
   const hubspotOpen = tab === "hubspot" && Boolean(hubspotTab);
+  const [hubspotView, setHubspotView] = useState<"waiting" | "ignored">("waiting");
+  // The status bar's "N to complete" always lands on the waiting list, and moves the keyboard there.
+  const openHubspotQueue = () => {
+    setTab("hubspot"); setHubspotView("waiting");
+    window.setTimeout(() => document.querySelector<HTMLElement>(".hs-queue")?.focus(), 0);
+  };
   const tabs = sales
     ? [allTab, submittedTab, supplementTab, acceptedTab]
     : [submittedTab, ...(hubspotTab ? [hubspotTab] : []), supplementTab, acceptedTab, allTab];
@@ -5532,7 +5538,7 @@ export function ProjectRequestsPage({
           return true;
         }} />}
       <HubSpotIntakePanel summary={platform.hubspot} locale={locale} refresh={refresh} localize={message => localizedError(message, locale)}
-        queue={hubspotTab ? { waiting: hubspotTab.count, onOpen: () => setTab("hubspot") } : undefined} />
+        queue={hubspotTab ? { waiting: hubspotTab.count, onOpen: openHubspotQueue } : undefined} />
       <section className="request-summary-grid">
         {summaryCards.map(card => (
           <article key={card.id}>
@@ -5566,7 +5572,7 @@ export function ProjectRequestsPage({
             </button>
           ))}
         </div>
-        {hubspotOpen ? <HubSpotStagedQueue summary={platform.hubspot} clients={platform.clients} locale={locale} refresh={refresh} localize={message => localizedError(message, locale)}
+        {hubspotOpen ? <HubSpotStagedQueue summary={platform.hubspot} clients={platform.clients} locale={locale} refresh={refresh} localize={message => localizedError(message, locale)} view={hubspotView} onViewChange={setHubspotView}
           salesOwners={platform.team.filter(account => account.access_group === "client" && account.status === "active")} canCreateCustomer={platform.account.access === "project" && Boolean(platform.permissions["customers.manage"])} /> : <>
         <div className="crm-toolbar request-toolbar filter-group">
           <FilterGroupHeading locale={locale} />

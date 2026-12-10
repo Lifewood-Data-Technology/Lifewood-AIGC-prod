@@ -3528,6 +3528,7 @@ async function readWorkspaceSyncState(
         ? { sql: "sales_email = ?", values: [account.email] }
         : { sql: "0 = 1", values: [] as string[] };
   const libraryAccess = ["project", "production"].includes(account.access) ? 1 : 0;
+  const hubspotQueueVisible = account.access === "project" && capabilities["projects.manage"] === true && capabilities["integrations.hubspot.bind"] === true;
   const fileScope = `(${scopedLanguages.sql}) OR (? = 1 AND afile.source = 'internal')`;
   const fileJoins = "LEFT JOIN language_projects lp ON lp.id=afile.language_project_id LEFT JOIN projects p ON p.id=lp.project_id";
   const folderScope = `(${scope.sql}) OR (? = 1 AND folder.node_type LIKE 'library%')`;
@@ -3639,11 +3640,14 @@ async function readWorkspaceSyncState(
     // UAT S2: HubSpot sync changes (new Project members, review flags, releases) reach open pages without a manual reload.
     // Scoped to visible customers; only counts and revision sums enter the hashed token.
     db.prepare(`SELECT COALESCE(SUM(h.kind = 'p'), 0) AS project_links, COALESCE(SUM(CASE WHEN h.kind = 'p' THEN h.revision ELSE 0 END), 0) AS project_revisions, COALESCE(SUM(h.kind = 't'), 0) AS ticket_links, COALESCE(SUM(CASE WHEN h.kind = 't' THEN h.revision ELSE 0 END), 0) AS ticket_revisions FROM (SELECT 'p' AS kind, client_id, revision FROM hubspot_project_links UNION ALL SELECT 't' AS kind, client_id, revision FROM hubspot_object_links) h JOIN clients c ON c.id = h.client_id WHERE ${clients.sql}`).bind(...clients.values),
-    // 2026-12-10: HubSpot Projects with no customer yet (staged, or set aside by a PM) are the intake queue of PMs with the
-    // HubSpot link permission. A change the sync makes to them (cancelled, deleted, reopened, newly staged) refreshes their
-    // open page by itself; nobody else's version moves, and a connection switched off counts nothing.
-    db.prepare("SELECT COUNT(*) AS staged_links, COALESCE(SUM(l.revision), 0) AS staged_revisions FROM hubspot_project_links l JOIN hubspot_connections k ON k.id = l.connection_id AND k.mode <> 'off' WHERE l.client_id IS NULL AND ? = 1")
-      .bind(account.access === "project" && capabilities["integrations.hubspot.bind"] === true ? 1 : 0),
+    // 2026-12-10/11: HubSpot Projects with no customer yet (staged, or set aside by a PM) are the intake queue of PMs who
+    // manage projects and hold the HubSpot link permission. A change the sync makes to them (cancelled, deleted, reopened,
+    // newly staged) refreshes their open page by itself; nobody else's version moves. The connection mode is part of the
+    // version for every PM and Sales account, so switching HubSpot off or on reaches open pages as well.
+    db.prepare(`SELECT (SELECT COUNT(*) FROM hubspot_project_links l JOIN hubspot_connections k ON k.id = l.connection_id AND k.mode <> 'off' WHERE l.client_id IS NULL AND ? = 1) AS staged_links,
+                       (SELECT COALESCE(SUM(l.revision), 0) FROM hubspot_project_links l JOIN hubspot_connections k ON k.id = l.connection_id AND k.mode <> 'off' WHERE l.client_id IS NULL AND ? = 1) AS staged_revisions,
+                       (SELECT MAX(k.mode) FROM hubspot_connections k WHERE ? = 1) AS connection_mode`)
+      .bind(...[hubspotQueueVisible, hubspotQueueVisible, account.access === "project" || account.access === "client"].map(Number)),
     // project_files supplies the core workflow/quality rows as well as the status of each detail version.
     db.prepare(`SELECT COUNT(*) AS item_count,
                        COALESCE(SUM(CRC32(pf.id || ':' || pf.status || ':' || pf.directory)), 0) AS file_changes

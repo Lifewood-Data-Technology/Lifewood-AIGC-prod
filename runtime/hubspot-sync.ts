@@ -71,6 +71,10 @@ export async function pollProjects(state:{opts:HubSpotWorkerOptions},owner:strin
     previous=text;cursor=next;
   };
   if(JSON.stringify(cursor)!==previous) await save(cursor);
+  // 2026-12-11: the link revision as it is before a Project is read from HubSpot. The ingest drops the read if a person
+  // changed the link meanwhile (set aside, restored, completed), instead of applying an answer that is older than their action.
+  const seenLink=(externalId:string)=>db.transaction(async c=>{const {conn}=await ownedConnection(c,config,owner);
+    const [row]=await hsRows(c,hubspotProjectSql.P01,conn.id,externalId);return {revision:row ? Number(row.revision) : null}});
   // Spec §9.17: an allowlisted Project not taken in yet is read by ID each run, so adding it to the list needs no edit in HubSpot.
   for(const id of config.intakeProjectAllowlist ?? []) {
     check();
@@ -79,7 +83,7 @@ export async function pollProjects(state:{opts:HubSpotWorkerOptions},owner:strin
     let project:HubSpotProject;
     try {project=await transport.readProject(id,AbortSignal.timeout(10000))} catch(err) {if(isNotFoundError(err)) continue; throw err}
     if(project.id!==id) throw Error("HubSpot read returned another Project");
-    await ingestHubSpotProject(db,config,owner,await withCompanyName(transport,config,project));
+    await ingestHubSpotProject(db,config,owner,await withCompanyName(transport,config,project),{revision:null});
   }
   const offsets=new Set<string>();
   while(cursor.phase==="search") {
@@ -95,12 +99,13 @@ export async function pollProjects(state:{opts:HubSpotWorkerOptions},owner:strin
       // Under an allowlist a Project neither listed nor already linked is never read: its faults cannot hold up the page.
       if(config.intakeProjectAllowlist?.length && !config.intakeProjectAllowlist.includes(id) &&
         !(await db.transaction(async c=>{const {conn}=await ownedConnection(c,config,owner);return (await hsRows(c,hubspotProjectSql.P01,conn.id,id)).length>0}))) continue;
+      const seen=await seenLink(id);
       let project:HubSpotProject;
       try {project=await transport.readProject(id,AbortSignal.timeout(10000))}
       catch(err) {if(isNotFoundError(err)) continue; throw err}
       if(project.id!==id) throw Error("HubSpot read returned another Project");
       check();
-      await ingestHubSpotProject(db,config,owner,await withCompanyName(transport,config,project));
+      await ingestHubSpotProject(db,config,owner,await withCompanyName(transport,config,project),seen);
       times.add(dateInstant(project.properties.hs_lastmodifieddate));readable++;
     }
     if(page.after!==null && readable>=50 && times.size===1) throw Error("HubSpot Project timestamp page requires ID slicing");
@@ -113,24 +118,30 @@ export async function pollProjects(state:{opts:HubSpotWorkerOptions},owner:strin
       return hsRows(c,"SELECT id,external_project_id FROM hubspot_project_links WHERE connection_id=? AND id>? AND external_project_id IS NOT NULL AND (sync_state<>'paused_recycled' OR request_id IS NOT NULL OR project_id IS NOT NULL) ORDER BY id LIMIT 50",conn.id,cursor.boundAfter)});
     for(const link of links) {
       check();
+      const seen=await seenLink(String(link.external_project_id));
       try {
         const project=await transport.readProject(String(link.external_project_id),AbortSignal.timeout(10000));
         if(project.id!==String(link.external_project_id)) throw Error("HubSpot read returned another Project");
-        await ingestHubSpotProject(db,config,owner,await withCompanyName(transport,config,project));
+        await ingestHubSpotProject(db,config,owner,await withCompanyName(transport,config,project),seen);
       } catch(err) {
-        if(!isNotFoundError(err)) throw err;
-        // A 404 from something read with the Project (a company, a Ticket) is not proof the Project is gone: skip it this round.
-        if((err as {projectMissing?:boolean}).projectMissing===true) await markMissingProject(db,config,owner,String(link.id));
-        else console.warn("HubSpot Project read incomplete",{linkId:String(link.id)});
+        // Only the Project itself answering 404 proves it is gone. A known Project whose company, Deal or Ticket list answers
+        // 404 (the transport reports that as an unavailable read), or anything else read with it, is left for the next round:
+        // one Project must not hold up the others, the cursor or the Ticket poll.
+        const failure=err as {projectMissing?:boolean;associationMissing?:boolean};
+        if(failure.projectMissing===true) await markMissingProject(db,config,owner,String(link.id),seen.revision);
+        else if(failure.associationMissing===true || isNotFoundError(err)) console.warn("HubSpot Project read incomplete",{linkId:String(link.id)});
+        else throw err;
       }
     }
     await save(links.length===50 ? {...cursor,boundAfter:String(links.at(-1)!.id)} : {...cursor,watermark:cursor.upper,phase:"idle",after:null,boundAfter:""});
   }
 }
-async function markMissingProject(db:HubSpotDatabase,config:HubSpotConfig,owner:string,linkId:string) {
+async function markMissingProject(db:HubSpotDatabase,config:HubSpotConfig,owner:string,linkId:string,seenRevision:number|null) {
   await db.transaction(async c=>{
     const {now}=await ownedConnection(c,config,owner);
     const [link]=await hsRows(c,"SELECT * FROM hubspot_project_links WHERE id=? FOR UPDATE",linkId);
+    // A person changed the link while HubSpot was being read: their action is newer than this answer.
+    if(link && Number(link.revision)!==seenRevision) return;
     // A history-only link (a legacy intake kept as history, or a Project a PM set aside) has nothing waiting on HubSpot.
     if(!link || link.sync_state==="paused_recycled" || link.sync_state==="history_only") return;
     const flags:string[]=JSON.parse(link.intake_flags_json);

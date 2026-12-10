@@ -598,6 +598,7 @@ describe("touchpoint D · historical binding", () => {
     assert.doesNotMatch(text(), /HubSpot #970000102|需要处理/);
     const toggle = button("展开工单")!;
     assert.equal(toggle.getAttribute("aria-expanded"), "false");
+    assert.equal(toggle.hasAttribute("aria-controls"), false, "nothing to point at while the tickets are not rendered");
     await click("展开工单");
     assert.match(text(), /HubSpot #970000102.*Winter catalogue · English/);
     assert.equal(button("收起")!.getAttribute("aria-expanded"), "true");
@@ -608,15 +609,22 @@ describe("touchpoint D · historical binding", () => {
     type PL = import("../lib/hubspot-contract.ts").HubSpotProjectLinkSummary;
     const source = (patch: Partial<PL> = {}) => ({ id: "pl1", externalProjectId: "9007", requestId: "r1", projectId: "p1", clientId: "c1", name: "Winter", stage: "Execution", syncState: "synced",
       flags: ["default_region_assumed", "missing_language"], externalDueDate: null, languages: null, ticketCount: 1, revision: 2, ticketIds: ["970000102"], pendingTicketIds: [], outbound: null, ...patch }) as PL;
-    const show = (projectLinks: PL[], links = [link({ projectId: "p1", languageProjectId: "lp-1" })]) => render(React.createElement(P.HubSpotProjectLinks, {
-      summary: { ...summary({ actions: ["sync", "bind"], links }), projectLinks }, project, languages: tasks, locale: "zh", refresh: noop, accountEmail: "pm@example.test" }));
-    await show([source()]);
+    const element = (projectLinks: PL[], links = [link({ projectId: "p1", languageProjectId: "lp-1" })]) => React.createElement(P.HubSpotProjectLinks, {
+      summary: { ...summary({ actions: ["sync", "bind"], links }), projectLinks }, project, languages: tasks, locale: "zh", refresh: noop, accountEmail: "pm@example.test" });
+    const show = (projectLinks: PL[], links?: ReturnType<typeof link>[]) => render(element(projectLinks, links));
+    // Both the Project and its Ticket still carry the language notes of intake.
+    const noted = [link({ projectId: "p1", languageProjectId: "lp-1", flags: ["default_region_assumed", "missing_language"] })];
+    await show([source()], noted);
     assert.match(text(), /项目 #9007.*执行中.*1 张工单/);
     assert.equal(button("展开工单")!.getAttribute("aria-expanded"), "false");
     assert.ok(button("补绑历史 HubSpot 工单"), "linking stays one click away while collapsed");
     await click("展开工单");
-    assert.doesNotMatch(text(), /语种未映射|缺少语种|默认|待核定语种/, "no intake language notes on an accepted project");
+    assert.match(text(), /HubSpot #970000102/);
+    assert.equal(document.querySelectorAll(".hs-project .hs-pill.warn").length, 0, "no intake language notes on an accepted project, on the Project or on its Tickets");
+    assert.doesNotMatch(text(), /默认地区|缺少语种|语种待/);
     assert.equal(document.querySelector(".hs-project-source p"), null, "no empty chip line");
+    // The same notes are shown where they still matter: the flag labels exist.
+    assert.notEqual(P.hubspotFlagLabel("default_region_assumed", "zh"), "default_region_assumed");
     // Existing tickets not yet released, a review, or a paused ticket open the section without a click.
     for (const [label, projectLinks, links] of [
       ["pending existing tickets", [source({ pendingTicketIds: ["970000999"], ticketCount: 2, flags: ["existing_tickets_pending"] })], undefined],
@@ -632,6 +640,14 @@ describe("touchpoint D · historical binding", () => {
     assert.match(text(), /尚未关联：#970000999/);
     await click("收起");
     assert.doesNotMatch(text(), /尚未关联：#970000999/, "a person may still collapse it");
+    // The same problem, refreshed: it stays closed. A new problem opens it again.
+    await React.act(async () => root.render(element([source({ pendingTicketIds: ["970000999"], ticketCount: 2, revision: 3 })])));
+    await flush();
+    assert.equal(button("展开工单")?.getAttribute("aria-expanded"), "false", "the same situation stays as the person left it");
+    await React.act(async () => root.render(element([source({ pendingTicketIds: ["970000999", "970001000"], ticketCount: 3, revision: 4 })])));
+    await flush();
+    assert.equal(button("收起")?.getAttribute("aria-expanded"), "true", "a new unlinked ticket opens it again");
+    assert.match(text(), /尚未关联：#970000999、#970001000/);
   });
   it("looks up before confirming, resets on change and sends the confirmation ticket", async () => {
     routes["POST /api/integrations/hubspot/bind/lookup"] = () => ({ status: 200, body: lookupBody });
@@ -1331,6 +1347,31 @@ describe("plan v3 · completing staged Projects, company review and company sett
     assert.deepEqual(calls.map(call => [call.method, call.url, call.body]), [["POST", "/api/integrations/hubspot/project-links/pl1/restore", { revision: 4 }]]);
     assert.equal(refreshed, 2);
     assert.match(text(), /“额外宣传片”已恢复到待补齐。/);
+  });
+
+  it("the page can choose the view (the status-bar entry opens the waiting list) and further ignored Projects load on demand", async () => {
+    const ignoredRow = (n: number) => staged({ id: "ig" + n, externalProjectId: "9312000" + n, name: "旧片 " + n, syncState: "history_only", revision: 2, flags: ["dismissed_in_aigc"], intake: undefined,
+      dismissed: { reason: "原因 " + n, by: "pm@example.test", at: "2026-12-10T04:00:00.000Z" } });
+    const summary = { ...panelSummary([staged({ id: "w1" }), ignoredRow(1), ignoredRow(2)]), stagedCounts: { waiting: 1, dismissed: 4 } };
+    const changes: string[] = [];
+    const queue = (view: "waiting" | "ignored") => React.createElement(P.HubSpotStagedQueue, { summary, clients, locale: "zh", refresh: () => {}, view, onViewChange: (next: string) => { changes.push(next); } });
+    await render(queue("ignored"));
+    assert.match(text(), /旧片 1.*旧片 2/);
+    assert.match(text(), /已显示 2 项，共 4 项。/);
+    routes["GET /api/integrations/hubspot/project-links/dismissed"] = () => ({ status: 200, body: { links: [ignoredRow(3), ignoredRow(4)] } });
+    await click("加载更多");
+    assert.deepEqual(calls.map(call => [call.method, call.url]), [["GET", "/api/integrations/hubspot/project-links/dismissed"]]);
+    assert.deepEqual([...document.querySelectorAll(".hs-queue-table tbody tr strong")].map(item => item.textContent), ["旧片 1", "旧片 2", "旧片 3", "旧片 4"]);
+    assert.equal(button("加载更多"), undefined, "all four are listed, each with its way back");
+    assert.equal(document.querySelectorAll(".hs-queue-table tbody tr button").length, 4);
+    // The page moves the view (as the status-bar entry does); the queue follows, and reports a click on its own control.
+    await React.act(async () => root.render(queue("waiting")));
+    await flush();
+    assert.deepEqual([...document.querySelectorAll(".hs-queue-head .hs-segmented button")].map(item => item.getAttribute("aria-pressed")), ["true", "false"]);
+    assert.ok(button("补齐项目资料"));
+    await click(/^已忽略/);
+    assert.deepEqual(changes, ["ignored"]);
+    assert.equal(document.querySelector(".hs-queue")!.getAttribute("tabindex"), "-1", "the page can move the keyboard to the queue");
   });
 
   it("says so when a restored Project is closed in HubSpot, and when HubSpot cannot be read", async () => {

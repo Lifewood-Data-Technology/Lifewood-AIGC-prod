@@ -155,7 +155,7 @@ export function createHubSpotTransport(config:HubSpotConfig, token:string, send:
       let page:Page<Association>;
       try {page=await request("/crm/v4/objects/"+fromType+"/"+decimal(id)+"/associations/"+toType+"?limit=100"+(after===undefined?"":"&after="+encodeURIComponent(after)),signal)}
       // Only the object itself proves absence; a 404 on an association list is an unavailable read (status 502).
-      catch(error) {if((error as {status?:number}).status===404 && toType!=="0-970") throw Object.assign(Error("HubSpot association unavailable"),{status:502}); throw error}
+      catch(error) {if((error as {status?:number}).status===404 && toType!=="0-970") throw Object.assign(Error("HubSpot association unavailable"),{status:502,associationMissing:true}); throw error}
       rows.push(...page.results);
       after=page.paging?.next?.after;
       if(after!==undefined && visited.has(String(after))) throw Error("Repeated association cursor");

@@ -107,10 +107,16 @@ export async function restoreDismissedProject(actor:Actor,linkId:string,input:Re
     let flags:string[],archived=false;
     if(live) {
       const mtime=dateInstant(live.properties.hs_lastmodifieddate);
-      if(!Number.isFinite(mtime)) throw conflict();
+      // As in the sync and in completing a Project: an answer older than what is stored is refused, nothing changes.
+      if(!Number.isFinite(mtime) || mtime<Number(link.remote_modified_ms ?? 0)) throw conflict();
       const fresh=await verifiedProjectIntake(c,live,config,await hsNow(c));
       flags=[...new Set(fresh.flags)];archived=live.archived;
-      one((await c.execute<ResultSetHeader>(psql.P03,[null,null,"staging",JSON.stringify(safeProject(live)),null,JSON.stringify(flags),await hashHubSpotProject(live),mtime,null,null,link.id,link.revision]))[0]);
+      // The name of an unmapped company is read apart and may fail; the one stored for the same company is kept then.
+      let prior:{primaryCompanyId?:unknown;primaryCompanyName?:unknown}={};
+      try {prior=JSON.parse(String(link.raw_snapshot_json))} catch {/* no usable snapshot */}
+      const named=live.primaryCompanyName==null && typeof prior.primaryCompanyName==="string" && prior.primaryCompanyName && prior.primaryCompanyId===live.primaryCompanyId
+        ? {...live,primaryCompanyName:prior.primaryCompanyName} : live;
+      one((await c.execute<ResultSetHeader>(psql.P03,[null,null,"staging",JSON.stringify(safeProject(named)),null,JSON.stringify(flags),await hashHubSpotProject(live),mtime,null,null,link.id,link.revision]))[0]);
     } else {
       flags=[...new Set([...flags0(link).filter(flag=>flag!==dismissedProjectFlag),"remote_project_missing"])];
       one((await c.execute<ResultSetHeader>(psql.P13,[JSON.stringify(flags),"staging",null,link.id,link.revision]))[0]);
