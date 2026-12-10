@@ -311,18 +311,46 @@ fieldset.hs-step { gap: 10px; }
 /* Iteration A: one line on what happens in HubSpot after acceptance. */
 .hs-accept > p.hs-auto-tickets { margin: 0; padding: 9px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--text); font-size: 13px; line-height: 1.55; }
 .hs-accept > p.hs-field-note { margin: 0; }
-/* Iteration A: the production start date in the assignment dialog. */
-/* A full-width row above the two role cards: the date on the left, what it does on the right. */
-.pm-modal .pm-assignment-roles > .pm-start-date { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(11rem, 14rem) minmax(0, 1fr); gap: .5rem 1.25rem; align-items: start; padding: .75rem 1rem; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2); }
-/* The full-width row adds a third grid track under auto-fit; keep the two role cards at half width each. */
-.pm-modal .pm-assignment-roles:has(> .pm-start-date, > .pm-start-record) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.pm-modal .pm-assignment-roles > .pm-start-record { grid-column: 1 / -1; }
-.pm-start-record p { margin: 0; }
-.pm-start-date > label { display: grid; gap: 4px; margin: 0; }
-.pm-start-date input[type="date"] { width: 100%; }
-.pm-start-notes { display: grid; gap: 4px; padding-top: 1.35rem; }
-.pm-start-notes small { display: block; margin: 0; font-size: 12.5px; font-weight: 400; line-height: 1.5; }
-@media (max-width: 640px) { .pm-modal .pm-assignment-roles:has(> .pm-start-date, > .pm-start-record), .pm-modal .pm-assignment-roles > .pm-start-date { grid-template-columns: 1fr; } .pm-start-notes { padding-top: 0; } }
+/* ---- Assignment dialog (2026-12-10 UI pass): an aligned task table, then one row of cards — editor, reviewer, start date. ---- */
+.pm-modal .pm-targets { margin: .9rem 0 1.1rem; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); overflow: hidden; }
+.pm-modal .pm-targets > .pm-target-head,
+.pm-modal .pm-targets > .pm-target-row { display: grid; grid-template-columns: minmax(0, 2.2fr) minmax(0, 1.4fr) minmax(0, 1.4fr) 9.5rem; align-items: center; justify-content: stretch; gap: .25rem 1.25rem; padding: .7rem 1rem; }
+.pm-modal .pm-targets > .pm-target-head { padding-block: .55rem; border-bottom: 1px solid var(--line); background: var(--surface-2); color: var(--muted); font-size: .8125rem; font-weight: 700; }
+.pm-target-head > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.pm-target-head i { font-style: normal; font-weight: 500; color: var(--muted); }
+.pm-modal .pm-targets > .pm-target-row { border-bottom: 1px solid var(--line-soft); }
+.pm-modal .pm-targets > .pm-target-row:last-child { border-bottom: 0; }
+.pm-target-name { min-width: 0; display: grid; gap: 2px; }
+.pm-target-name b { font-size: .9375rem; font-weight: 650; line-height: 1.4; overflow-wrap: anywhere; }
+.pm-target-name small { color: var(--muted); font-size: .8125rem; line-height: 1.45; overflow-wrap: anywhere; }
+.pm-target-role { min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: .15rem .45rem; font-size: .9rem; line-height: 1.4; }
+.pm-target-arrow { color: var(--muted); }
+.pm-target-new { padding: .1rem .55rem; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-weight: 650; overflow-wrap: anywhere; }
+.pm-target-progress { justify-self: end; }
+/* Cards: the two role fieldsets and the start date share one look; the legend sits inside the card as its title. */
+.pm-modal form.pm-assignment-roles { gap: 1rem; align-items: stretch; }
+.pm-modal form.pm-assignment-roles > fieldset,
+.pm-modal form.pm-assignment-roles > .pm-start-date { min-width: 0; margin: 0; padding: 1rem 1.1rem 1.1rem; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.pm-modal form.pm-assignment-roles > fieldset > legend,
+.pm-modal form.pm-assignment-roles .pm-card-title { float: left; width: 100%; display: block; margin: 0 0 .55rem; padding: 0; color: var(--text); font-size: 1rem; font-weight: 700; line-height: 1.4; }
+.pm-modal form.pm-assignment-roles > fieldset > legend::before,
+.pm-modal form.pm-assignment-roles .pm-card-title::before { content: ""; display: inline-block; width: 3px; height: 1em; margin-right: .55rem; border-radius: 2px; background: var(--accent); vertical-align: -.14em; }
+/* The card body stacks its fields with one gap (shared form rules zero the labels' own margins). */
+.pm-modal form.pm-assignment-roles .pm-card-body { clear: both; min-width: 0; display: grid; gap: .8rem; align-content: start; }
+.pm-modal form.pm-assignment-roles .pm-card-body > * { min-width: 0; margin-block: 0; }
+.pm-modal form.pm-assignment-roles .pm-card-body > p.pm-muted { margin-top: -.25rem; font-size: .8125rem; line-height: 1.5; }
+.pm-start-date small.pm-danger { display: block; margin-top: -.4rem; font-size: .8125rem; }
+/* Confirm step: the summary is the card's content, not a card inside the card. */
+.pm-modal form.pm-assignment-roles .pm-card-body > .pm-record { margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent; }
+.pm-modal form.pm-assignment-roles .pm-record > h3 { margin: 0 0 .45rem; font-size: 1.0625rem; font-weight: 650; }
+.pm-modal form.pm-assignment-roles .pm-record > p { margin: .25rem 0 0; }
+@media (max-width: 760px) {
+  .pm-modal .pm-targets > .pm-target-head { display: block; }
+  .pm-target-head > span:not(:first-child) { display: none; }
+  .pm-modal .pm-targets > .pm-target-row { grid-template-columns: minmax(0, 1fr); }
+  .pm-target-role::before { content: attr(data-label); flex: 0 0 4.5em; color: var(--muted); font-size: .8125rem; }
+  .pm-target-progress { justify-self: start; }
+}
 .hs-warn-text { color: var(--warn) !important; font-weight: 600; }
 .row-action.danger { color: var(--bad); }
 .hs-compact-button { min-height: 32px; padding: 4px 12px; font-size: 13px; white-space: nowrap; }

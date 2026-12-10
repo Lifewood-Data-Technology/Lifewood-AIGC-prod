@@ -46,7 +46,7 @@ type Platform = {
   customerFeedback?: Row[];
   projectRequests?: Row[];
   /** Only what the rename hint needs (iteration A): which projects are linked to HubSpot. */
-  hubspot?: { createEnabled?: boolean; projectLinks?: { projectId: string | null; pendingTicketIds?: string[] }[]; links?: { projectId: string | null; languageProjectId?: string | null }[] } | null;
+  hubspot?: { projectLinks?: { projectId: string | null }[]; links?: { projectId: string | null }[] } | null;
 };
 type Mutation = (action: string, payload: Record<string, string>) => Promise<Row | null>;
 
@@ -549,16 +549,18 @@ function ProjectAssignment({ids,data,locale,mutate,onClose,onDone,refreshPlatfor
   const maxUploadLabel=uploadSizeLabel(useUploadLimit());
   const update=(role:AssignmentRole,patch:Partial<RoleDraft>)=>{setDirty(true);setDrafts(old=>({...old,[role]:{...old[role],...patch}}));};
   const selected=assignmentRoles.filter(role=>drafts[role].assignee);
+  // 2026-12-10: the table already shows who is assigned, so a first assignment saves from this step. Replacing someone
+  // (a handover with a reason, notes and files) keeps its separate confirmation.
+  const replacing=selected.some(role=>tasks.some(task=>task[role+"_email"]&&task[role+"_email"]!==drafts[role].assignee));
   const recordedStart=(task:Row)=>/^\d{4}-\d{2}-\d{2}$/.test(str(task.production_start_date))?str(task.production_start_date):"";
   // Not started and no day recorded: the field is shown for these. The day is sent only for those this assignment moves into
   // production (both roles filled once it applies).
   const notStarted=tasks.filter(task=>["待分配","待补充资料"].includes(str(task.status)) && !recordedStart(task));
   const startable=notStarted.filter(task=>Boolean(drafts.editor.assignee||task.editor_email) && Boolean(drafts.reviewer.assignee||task.reviewer_email));
   const startValid=/^\d{4}-\d{2}-\d{2}$/.test(startDate) && startDate>=shiftDay(today,-366) && startDate<=shiftDay(today,366);
-  const hubspotTicketsLater=Boolean(data.hubspot?.createEnabled) && notStarted.some(task=>(data.hubspot?.projectLinks??[]).some(link=>link.projectId===str(task.project_id) && !link.pendingTicketIds?.length)
-    && !(data.hubspot?.links??[]).some(link=>link.projectId===str(task.project_id) && (link.languageProjectId===str(task.id) || link.languageProjectId==null)));
   const person=(email:unknown)=>str(data.team.find(row=>row.email===email)?.name||email)||t("未分配","Unassigned");
   const roleName=(role:AssignmentRole)=>role==="editor"?t("剪辑师","Editor"):t("质检员","Reviewer");
+  const oneProject=new Set(tasks.map(task=>str(task.project_id))).size<=1;
   const pending=data.handovers.some(row=>ids.includes(str(row.language_project_id))&&row.status==="pending");
   const locked=data.languages.some(task=>ids.includes(str(task.id))&&(closed(task)||closed(data.projects.find(row=>row.id===task.project_id)??{})));
   const fileResource = useContext(PlatformFilesContext)?.details;
@@ -625,11 +627,33 @@ function ProjectAssignment({ids,data,locale,mutate,onClose,onDone,refreshPlatfor
     } finally {lock.current=false;if(active.current)setBusy(false);}
   };
   return <ProjectModal wide title={tasks.length>1?t("批量人员安排","Batch personnel assignment"):t("人员安排","Personnel assignment")} onClose={close} busy={busy} footer={done?<button onClick={onDone}>{t("完成","Done")}</button>:<>
-    <button disabled={busy} onClick={confirm?()=>setConfirm(false):close}>{confirm?t("返回修改","Back"):t("取消","Cancel")}</button>
-    {needsRead?<button disabled={busy} onClick={async()=>{if(lock.current)return;lock.current=true;setBusy(true);try{await review();}finally{lock.current=false;setBusy(false);}}}>{t("刷新核对","Refresh and verify")}</button>:confirm?<button className="pm-primary" disabled={blocked} onClick={()=>void save()}>{t("确认分配并生效","Confirm assignment")}</button>:<button className="pm-primary" type="submit" form={formId} disabled={blocked||!selected.length}>{t("下一步：确认安排","Next: confirm assignments")}</button>}
+    <button type="button" disabled={busy} onClick={confirm?()=>setConfirm(false):close}>{confirm?t("返回修改","Back"):t("取消","Cancel")}</button>
+    {/* Each state has its own button element (keys): a click on one must never act as the button that replaces it when
+        the state changes inside the click, e.g. "Refresh and verify" turning into the submit button. */}
+    {needsRead?<button key="refresh" type="button" disabled={busy} onClick={async()=>{if(lock.current)return;lock.current=true;setBusy(true);try{await review();}finally{lock.current=false;setBusy(false);}}}>{t("刷新核对","Refresh and verify")}</button>:confirm?<button key="confirm" type="button" className="pm-primary" disabled={blocked} onClick={()=>void save()}>{t("确认分配并生效","Confirm assignment")}</button>:<button key="submit" className="pm-primary" type="submit" form={formId} aria-busy={busy||undefined} disabled={blocked||!selected.length}>{replacing?t("下一步：确认安排","Next: confirm assignments"):t("确认分配并生效","Confirm assignment")}</button>}
   </>}>
     <p className="pm-info">{t("按语言版本安排人员，确认后立即生效。原日报、成片和制作进度均保留。","Assignments take effect per language version on confirmation. Reports, finals and progress are retained.")}</p>
-    <div className="pm-targets">{tasks.map(task=><div key={str(task.id)}><b>{str(task.project_name)} / {str(task.video_name)} · {languageLabel(task.language_code,task.language,locale)}</b>{assignmentRoles.map(role=><span key={role}>{roleName(role)} · {person(task[role+"_email"])}{drafts[role].assignee?" → "+person(drafts[role].assignee):""}</span>)}{recordedStart(task)&&<span className="pm-muted">{t(`开始制作日期 ${recordedStart(task)}（已记录，不修改）`,`Production started ${recordedStart(task)} (recorded; not changed)`)}</span>}<Progress value={task.production_progress} locale={locale}/></div>)}</div>
+    {/* 2026-12-10 (UI pass): an aligned table — task, each role's current → new assignee, progress. */}
+    <div className="pm-targets" role="table" aria-label={t("本次安排的语言版本","Language versions in this assignment")}>
+      <div className="pm-target-head" role="row">
+        <span role="columnheader">{oneProject?<>{str(tasks[0]?.project_name)}<i>{t(` · ${tasks.length} 项`,` · ${tasks.length} ${tasks.length===1?"task":"tasks"}`)}</i></>:t(`语言版本 · ${tasks.length} 项`,`${tasks.length} language versions`)}</span>
+        {assignmentRoles.map(role=><span key={role} role="columnheader">{roleName(role)}</span>)}
+        <span role="columnheader">{t("制作进度","Progress")}</span>
+      </div>
+      {tasks.map(task=><div className="pm-target-row" role="row" key={str(task.id)}>
+        <div className="pm-target-name" role="cell"><b>{str(task.video_name)} · {languageLabel(task.language_code,task.language,locale)}</b>
+          {!oneProject&&<small>{str(task.project_name)}</small>}
+          {recordedStart(task)&&<small>{t(`开始制作日期 ${recordedStart(task)}（已记录，不修改）`,`Production started ${recordedStart(task)} (recorded; not changed)`)}</small>}</div>
+        {assignmentRoles.map(role=>{
+          const current=str(task[role+"_email"]),next=drafts[role].assignee,changing=Boolean(next)&&next!==current;
+          return <span key={role} className="pm-target-role" role="cell" data-label={roleName(role)}>
+            <span className={current?undefined:"pm-muted"}>{person(current)}</span>
+            {changing&&<><span className="pm-target-arrow" role="img" aria-label={t("改为","changes to")}>→</span><b className="pm-target-new">{person(next)}</b></>}
+          </span>;
+        })}
+        <span role="cell" className="pm-target-progress"><Progress value={task.production_progress} locale={locale}/></span>
+      </div>)}
+    </div>
     {locked&&<p role="alert">{t("任务已关闭，人员安排已锁定。","Closed tasks cannot be reassigned.")}</p>}
     {pending&&<p role="alert">{t("请先处理已有的待确认交接。","Resolve the existing pending handover first.")}</p>}
     {tasks.length>20&&<p role="alert">{t("每次最多选择20项。","Select up to 20 tasks.")}</p>}
@@ -643,17 +667,10 @@ function ProjectAssignment({ids,data,locale,mutate,onClose,onDone,refreshPlatfor
           setError(t("请填写变更原因和交接说明。","Enter a reason and handover notes."));return;
         }
       }
-      setConfirm(true);setError("");
+      setError("");
+      if (replacing) setConfirm(true); else void save();
     }}>
-      {confirm
-        ? startable.length>0 && <div className="pm-record pm-start-record"><p>{t(`开始制作日期：${startDate}（${startable.length} 项进入制作中）`,`Production start: ${startDate} (${startable.length} entering production)`)}</p></div>
-        : notStarted.length>0 && <div className="pm-start-date"><label>{t("开始制作日期","Production start date")}
-          <input type="date" required value={startDate} min={shiftDay(today,-366)} max={shiftDay(today,366)} aria-invalid={startable.length>0&&!startValid} onChange={e=>{setDirty(true);setStartDate(e.target.value);}}/></label>
-          <div className="pm-start-notes">
-          <small className="pm-muted">{t("默认今天，可修改。剪辑师和质检员都安排后任务进入制作中，记录这一天；之后重新分配或返修不会再改。","Defaults to today and can be changed. Recorded when the task enters production with both roles assigned; later reassignment or rework keeps it.")}{tasks.length>1&&t(`（本次 ${notStarted.length} 项未开始制作）`,` (${notStarted.length} not started)`)}</small>
-          {hubspotTicketsLater&&<small className="pm-muted">{t("分配进入制作中后，将自动在 HubSpot 新建工单并写入该开始日期。","Once assigned into production, a HubSpot ticket is created automatically with this start date.")}</small>}
-          {startable.length>0&&!startValid&&<small className="pm-danger" role="alert">{t("请选择一年以内的有效日期。","Choose a valid date within a year.")}</small>}
-          </div></div>}
+
       {assignmentRoles.map(role=>{
         const {assignee,reason,notes,selectedFiles,localFiles,uploaded,uploadTask}=drafts[role];
         if(confirm&&!assignee)return null;
@@ -662,7 +679,7 @@ function ProjectAssignment({ids,data,locale,mutate,onClose,onDone,refreshPlatfor
         const setAssignee=(assignee:string)=>update(role,{assignee}),setReason=(reason:string)=>update(role,{reason}),setNotes=(notes:string)=>update(role,{notes});
         const setSelectedFiles=(selectedFiles:string[])=>update(role,{selectedFiles}),setLocalFiles=(localFiles:File[])=>update(role,{localFiles}),setUploadTask=(uploadTask:string)=>update(role,{uploadTask});
         const replacements = tasks.filter(task=>task[field] && task[field]!==assignee).length;
-        return <fieldset key={role} disabled={busy}><legend>{roleName(role)}</legend>
+        return <fieldset key={role} disabled={busy}><legend>{roleName(role)}</legend><div className="pm-card-body">
           {tasks.length>1 && !confirm && <p className="pm-muted">{t(
             `首次分配 ${tasks.filter(task=>!task[field]).length} 项 · 更换 ${replacements} 项`,
             `${tasks.filter(task=>!task[field]).length} initial · ${replacements} replacements`)}
@@ -670,8 +687,19 @@ function ProjectAssignment({ids,data,locale,mutate,onClose,onDone,refreshPlatfor
           {confirm?<div className="pm-record"><h3>{reassign?t("交接确认","Confirm handover"):t("分配确认","Confirm assignment")}</h3><p>{role==="editor"?t("剪辑师：","Editor: "):t("质检员：","Reviewer: ")}{person(assignee)}</p>{reassign&&<><p>{t("原因：","Reason: ")}{reason}</p><p>{t("交接说明：","Handover notes: ")}{notes}</p><p>{t(`关联附件 ${selectedFiles.length+localFiles.length} 份；原任务文件和历史记录全部保留。`,`${selectedFiles.length+localFiles.length} attachments; all existing files and history are retained.`)}</p><ul>{attachments.filter(file=>selectedFiles.includes(str(file.current_version_id))).map(file=><li key={str(file.current_version_id)}>{str(file.display_name||file.original_name)}</li>)}{localFiles.map((file,index)=><li key={index}>{file.name}</li>)}</ul></>}<p className="pm-muted">{t("操作人：","Confirmed by: ")}{data.account.name} · {t("立即生效","Effective immediately")}</p></div>:<>      <label>{reassign?t("新负责人","New assignee"):t("负责人","Assignee")}<SelectControl locale={locale} value={assignee} onChange={e=>setAssignee(e.target.value)}><option value="">{t("保持不变","Keep current")}</option>{candidates.map(person=><option key={str(person.email)} value={str(person.email)}>{str(person.name)} · {data.languages.filter(task=>(task.editor_email===person.email||task.reviewer_email===person.email)&&!closed(task)&&task.status!=="已暂停").length} {t("项在办","active")}</option>)}</SelectControl></label>
       {!candidates.length&&<p className="pm-danger">{t("没有可用成员，请调整所选任务或角色。","No available assignees. Adjust the tasks or role.")}</p>}
       {assignee&&reassign&&<><label>{t("变更原因","Reason")}<textarea required value={reason} maxLength={2000} placeholder={role==="editor"?t("例如：原剪辑师请假，由新剪辑师接续制作","The editor is on leave; another editor will continue production."):t("例如：原质检员请假，由新质检员继续审核","The reviewer is on leave; another reviewer will continue review.")} onChange={e=>setReason(e.target.value)}/></label><label>{t("交接说明","Handover notes")}<textarea required value={notes} maxLength={10000} placeholder={role==="editor"?t("已完成内容、剩余工作、工程文件位置、注意事项","Completed work, remaining work, project files and important notes"):t("已审核内容、待审核版本、未解决问题、审核注意事项","Reviewed work, pending versions, unresolved issues and review notes")} onChange={e=>setNotes(e.target.value)}/></label><fieldset><legend>{t("关联现有日报 / 任务附件","Link existing report / task files")}</legend><div className="pm-attachment-choices">{attachments.map(file=><label key={str(file.current_version_id)}><input type="checkbox" checked={selectedFiles.includes(str(file.current_version_id))} onChange={e=>setSelectedFiles(e.target.checked?[...selectedFiles,str(file.current_version_id)]:selectedFiles.filter(id=>id!==file.current_version_id))}/>{str(file.display_name||file.original_name)}</label>)}{!attachments.length&&<p className="pm-muted">{t("暂无可关联附件","No files to link")}</p>}</div></fieldset>{tasks.length>1&&<label>{t("补充文件所属任务","Task for supplemental files")}<SelectControl locale={locale} disabled={localFiles.length>0} value={uploadTask} onChange={e=>setUploadTask(e.target.value)}>{tasks.map(task=><option value={str(task.id)} key={str(task.id)}>{str(task.video_name)} · {languageLabel(task.language_code,task.language,locale)}</option>)}</SelectControl></label>}<UploadDropzone locale={locale} multiple disabled={busy} title={t("补充交接文件","Supplemental handover files")} hint={t(`可多选 · 单文件须为 1 B–${maxUploadLabel}`,`Multiple files · 1 B–${maxUploadLabel} per file`)} onFiles={files=>{const sizeError=files.map(file=>uploadSizeError(file,directTransferEnabled(),locale)).find(Boolean);if(sizeError){setError(sizeError);return;}setLocalFiles([...localFiles,...files]);}}/><small>{t("确认时才上传并保存到任务文件；若人员变更失败，已上传文件仍保留，可继续关联。","Files upload on confirmation. If assignment fails, uploaded files remain available in the task.")}</small>{!busy&&<UploadQueue locale={locale} items={localFiles.map((file,index)=>({id:String(index),name:file.name,size:file.size,progress:0,phase:uploaded.some(row=>row.file===file)?"completed":"queued"}))} describe={item=>item.phase==="completed"?t("已上传 · 待人员安排确认","Uploaded · assignment pending"):t("待上传","Ready to upload")} remove={id=>setLocalFiles(localFiles.filter((_,index)=>String(index)!==id))}/>}</>}
-</>}</fieldset>;
+</>}</div></fieldset>;
       })}
+      {/* 2026-12-10 (UI pass): the start date is a third card beside the roles — title, count, field, helper text below it. */}
+      {confirm
+        ? startable.length>0 && <div className="pm-start-date"><span className="pm-card-title">{t("开始制作日期","Production start date")}</span>
+            <div className="pm-card-body"><div className="pm-record"><h3>{startDate}</h3><p className="pm-muted">{t(`${startable.length} 项进入制作中`,`${startable.length} entering production`)}</p></div></div></div>
+        : notStarted.length>0 && <div className="pm-start-date">
+            <span className="pm-card-title">{t("开始制作日期","Production start date")}</span><div className="pm-card-body">
+            {tasks.length>1&&<p className="pm-muted">{t(`本次 ${notStarted.length} 项未开始制作`,`${notStarted.length} not started yet`)}</p>}
+            <label>{t("日期","Date")}
+              <input type="date" required value={startDate} min={shiftDay(today,-366)} max={shiftDay(today,366)} aria-invalid={startable.length>0&&!startValid} onChange={e=>{setDirty(true);setStartDate(e.target.value);}}/></label>
+            {startable.length>0&&!startValid&&<small className="pm-danger" role="alert">{t("请选择一年以内的有效日期。","Choose a valid date within a year.")}</small>}
+          </div></div>}
     </form>}{notice&&<p className="pm-info" role="status">{notice}</p>}{error&&<InlineError message={error}/>}
   </ProjectModal>;
 }

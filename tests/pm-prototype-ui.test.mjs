@@ -272,7 +272,7 @@ test("task detail exposes client review alongside all existing subviews and dail
  await render({selectedProjectId:project.id,platform:{...data,checkpoints:reports}});await click("跟踪进度");assert.deepEqual([...dialog().querySelectorAll('[role=tab]')].map(node=>node.textContent),["概览","客户审片与讨论","制作流程","工作日报","任务文件","人员与交接记录"]);await click("工作日报",dialog());assert.match(dialog().textContent,/Updated work/);assert.match(dialog().querySelector("summary").textContent,/1 次历史修订/);await click("任务文件",dialog());assert.match(dialog().textContent,/日报与交接附件/);await click("人员与交接记录",dialog());assert.match(dialog().textContent,/暂无人员或交接记录/);await click("编辑版本信息",dialog());assert.equal(dialog().querySelector("h2").textContent,"编辑语言版本");assert.equal(dialog().querySelectorAll('input[type=checkbox]').length,0,"Task language identity is not editable");
 });
 test("initial assignment has no handover form and confirms role-specific atomic payload",async()=>{
- await render({selectedProjectId:project.id});await click("分配人员");assert.equal(dialog().querySelectorAll("textarea").length,0);const selects=dialog().querySelectorAll("select");await act(async()=>{selects[0].value="editor@example.test";selects[0].dispatchEvent(new Event("change",{bubbles:true}));});await act(async()=>dialog().querySelector("form").dispatchEvent(new Event("submit",{bubbles:true,cancelable:true})));assert.match(dialog().textContent,/确认分配|分配确认/);await click("确认分配并生效",dialog());assert.equal(mutations[0].action,"project.schedule");assert.equal(JSON.parse(mutations[0].payload.assignments)[0].role,"editor");assert.equal(JSON.parse(mutations[0].payload.assignments)[0].reason??"","");assert.deepEqual(JSON.parse(mutations[0].payload.targets),[{id:task.id,revision:3}]);
+ await render({selectedProjectId:project.id});await click("分配人员");assert.equal(dialog().querySelectorAll("textarea").length,0);const selects=dialog().querySelectorAll("select");await act(async()=>{selects[0].value="editor@example.test";selects[0].dispatchEvent(new Event("change",{bubbles:true}));});assert.equal(button("下一步：确认安排",dialog()),undefined,"a first assignment has no separate confirmation step");await click("确认分配并生效",dialog());assert.equal(mutations.length,1);assert.equal(mutations[0].action,"project.schedule");assert.equal(JSON.parse(mutations[0].payload.assignments)[0].role,"editor");assert.equal(JSON.parse(mutations[0].payload.assignments)[0].reason??"","");assert.deepEqual(JSON.parse(mutations[0].payload.targets),[{id:task.id,revision:3}]);
 });
 test("reassignment requires notes and shows immediate-effect confirmation",async()=>{
  await render({selectedProjectId:project.id,platform:{...data,languages:[{...task,editor_email:"former@example.test"}]}});await click("人员调度");await chooseRole(0,"editor@example.test");assert.equal(dialog().querySelectorAll("textarea[required]").length,2);assert.match(dialog().textContent,/确认后立即生效/);assert.match(dialog().textContent,/关联现有日报/);
@@ -423,8 +423,7 @@ async function openMaintenance(kind) {
  if(kind==='config'){await click('编辑项目');return;}
  if(kind==='assignment'){
   await click('分配人员');
-  const select=dialog().querySelector('select');await act(async()=>{select.value='editor@example.test';select.dispatchEvent(new Event('change',{bubbles:true}));});
-  await act(async()=>dialog().querySelector('form').dispatchEvent(new Event('submit',{bubbles:true,cancelable:true})));return;
+  const select=dialog().querySelector('select');await act(async()=>{select.value='editor@example.test';select.dispatchEvent(new Event('change',{bubbles:true}));});return;
  }
  await click('跟踪进度');await click('暂停 / 终止',dialog());
  const reason=dialog().querySelector('textarea');await act(async()=>{Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(reason,'Synthetic reason');reason.dispatchEvent(new Event('input',{bubbles:true}));});
@@ -600,7 +599,7 @@ test("review tab and dual-role assignment retain the same language task",async()
  const assign=[...dialog().querySelectorAll("button")].find(b=>/分配人员|人员安排|人员调度/.test(b.textContent));
  assert.ok(assign);await act(async()=>assign.click());
  await chooseRole(0,"editor@example.test");await chooseRole(1,"reviewer@example.test");
- await click("下一步：确认安排",dialog());await click("确认分配并生效",dialog());
+ await click("确认分配并生效",dialog());
  assert.deepEqual(JSON.parse(mutations[0].payload.assignments).map(row=>row.role),["editor","reviewer"]);
  assert.deepEqual(JSON.parse(mutations[0].payload.targets),[{id:task.id,revision:3}]);
 });
@@ -614,7 +613,7 @@ test("a 409 after choosing two roles refreshes once and confirms only the remain
    return {ok:true};
  }});
  await click("分配人员");await chooseRole(0,"editor@example.test");await chooseRole(1,"reviewer@example.test");
- await click("下一步：确认安排",dialog());await click("确认分配并生效",dialog());
+ await click("确认分配并生效",dialog());
  assert.equal(reads,1);assert.equal(mutations.length,1);assert.match(dialog().textContent,/已生效/);
  await click("确认分配并生效",dialog());
  assert.deepEqual(JSON.parse(mutations[1].payload.targets),[{id:task.id,revision:4}]);

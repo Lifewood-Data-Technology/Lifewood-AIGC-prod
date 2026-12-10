@@ -41,7 +41,10 @@ try {
       assert.ok(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
       await page.screenshot({path:`output/assignment-browser/${width}-${locale}-${theme}.png`});
     }
-    await dialog.getByRole("button",{name:zh?"下一步：确认安排":"Next: confirm assignments"}).click();
+    // 2026-12-10: only a replacement (the "mixed" case) has the separate confirmation step; a first assignment saves directly.
+    const next=dialog.getByRole("button",{name:zh?"下一步：确认安排":"Next: confirm assignments"});
+    assert.equal(await next.count(),scenario==="mixed"?1:0);
+    if(await next.count())await next.click();
     const save=dialog.getByRole("button",{name:zh?"确认分配并生效":"Confirm assignment",exact:true});
     if(scenario==="unrelated")await save.evaluate(button=>{button.click();button.click();});
     else await save.click();
@@ -55,7 +58,7 @@ try {
     if(scenario==="complete"){await dialog.getByRole("button",{name:"Done",exact:true}).click();return;}
     if(["pending","closed","occupied"].includes(scenario)){
       if(scenario==="occupied"){assert.equal(await dialog.locator("textarea").count(),2);assert.equal(await selects.first().inputValue(),"e");}
-      else assert.ok(await dialog.getByRole("button",{name:"Next: confirm assignments",exact:true}).isDisabled());
+      else assert.ok(await dialog.getByRole("button",{name:/^(Next: confirm assignments|Confirm assignment)$/}).isDisabled());
       return;
     }
     await save.click();
