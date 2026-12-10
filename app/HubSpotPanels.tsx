@@ -560,7 +560,7 @@ function HubSpotStagedProjects({ links, total, context, today, clientName, local
   const active = links.find(link => link.id === open && link.intake?.canComplete);
   const refresh = () => onDone("");
   return <section className="hs-staging"><div className="hs-section-head"><h3>{pick(locale, "资料待补齐的 HubSpot 项目", "HubSpot projects missing details")} <b className="hs-num">{total}</b></h3></div>
-    <div className="hs-table-wrap"><table className="hs-table hs-queue-table">
+    <div className="hs-table-wrap"><table className="hs-table hs-queue-table hs-queue-waiting">
       <thead><tr><th scope="col">{pick(locale, "项目", "Project")}</th><th scope="col">{pick(locale, "HubSpot 公司", "HubSpot company")}</th><th scope="col">{pick(locale, "阶段", "Stage")}</th>
         <th scope="col">{pick(locale, "客户要求交付日", "Customer due date")}</th><th scope="col">{pick(locale, "待补事项", "Missing")}</th><th scope="col" className="hs-queue-actions">{pick(locale, "处理", "Action")}</th></tr></thead>
       <tbody>{links.map(link => {
@@ -599,16 +599,18 @@ function HubSpotDismissedProjects({ links: first, total, version, locale, locali
   // The workspace carries the first 200; "Load more" reads the next 200 after the last row shown, one request a click.
   // Rows loaded that way belong to the workspace read they were loaded under: when the workspace is read anew (someone
   // restored or set aside a Project) they are dropped, never shown stale, and the button is there to load them again.
-  const [more, setMore] = useState<{ version: unknown; rows: HubSpotProjectLinkSummary[] }>({ version, rows: [] });
+  const [more, setMore] = useState<{ version: unknown; rows: HubSpotProjectLinkSummary[]; ended?: boolean }>({ version, rows: [] });
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState<{ version: unknown; text: string } | null>(null);
   const shownVersion = useRef(version);
   useEffect(() => { shownVersion.current = version; }, [version]);
   const extra = more.version === version ? more.rows : [];
+  // A page that brought nothing new: someone restored the rest meanwhile. No further request until the workspace is read anew.
+  const ended = more.version === version && more.ended === true;
   const links = [...first, ...extra.filter(link => !first.some(item => item.id === link.id))];
   const error = failed && failed.version === version ? failed.text : "";
   const loadMore = async () => {
-    if (loading || !links.length) return;
+    if (loading || ended || !links.length) return;
     const asked = version, known = links;
     setLoading(true); setFailed(null);
     const result = await hubspotRequest<{ links?: HubSpotProjectLinkSummary[] }>(`/api/integrations/hubspot/project-links/dismissed?after=${encodeURIComponent(known[known.length - 1].id)}`);
@@ -616,10 +618,11 @@ function HubSpotDismissedProjects({ links: first, total, version, locale, locali
     // The workspace was read anew while this page was on its way: it continues a list that is no longer shown.
     if (shownVersion.current !== asked) return;
     if (!result.ok) { setFailed({ version: asked, text: hubspotIntakeErrorText(locale, result, localize) }); return; }
-    setMore({ version: asked, rows: [...known.slice(first.length), ...(result.data.links ?? []).filter(link => !known.some(item => item.id === link.id))] });
+    const fresh = (result.data.links ?? []).filter(link => !known.some(item => item.id === link.id));
+    setMore({ version: asked, rows: [...known.slice(first.length), ...fresh], ended: fresh.length === 0 });
   };
   if (!links.length) return <p className="hs-empty">{pick(locale, "没有已忽略的项目。", "No project was set aside.")}</p>;
-  return <section className="hs-staging"><div className="hs-table-wrap"><table className="hs-table hs-queue-table">
+  return <section className="hs-staging"><div className="hs-table-wrap"><table className="hs-table hs-queue-table hs-queue-ignored">
     <thead><tr><th scope="col">{pick(locale, "项目", "Project")}</th><th scope="col">{pick(locale, "HubSpot 公司", "HubSpot company")}</th>
       <th scope="col">{pick(locale, "原因", "Reason")}</th><th scope="col" className="hs-queue-actions">{pick(locale, "处理", "Action")}</th></tr></thead>
     <tbody>{links.map(link => <tr key={link.id}>
@@ -629,7 +632,8 @@ function HubSpotDismissedProjects({ links: first, total, version, locale, locali
         <small>{[link.dismissed?.by, hubspotDate(link.dismissed?.at)].filter(Boolean).join(" · ")}</small></td>
       <td data-label={pick(locale, "处理", "Action")} className="hs-queue-actions"><HubSpotRestoreDismissed link={link} locale={locale} localize={localize} onDone={onDone} /></td>
     </tr>)}</tbody></table></div>
-    {(total > links.length || error) && <p className="hs-muted hs-more">{pick(locale, `已显示 ${links.length} 项，共 ${total} 项。`, `Showing ${links.length} of ${total}.`)}
+    {ended && total > links.length && <p className="hs-muted">{pick(locale, `已显示全部 ${links.length} 项。`, `All ${links.length} are shown.`)}</p>}
+    {((total > links.length && !ended) || error) && <p className="hs-muted hs-more">{pick(locale, `已显示 ${links.length} 项，共 ${total} 项。`, `Showing ${links.length} of ${total}.`)}
       <button type="button" className="secondary-button hs-compact-button" aria-busy={loading || undefined} disabled={loading} onClick={() => void loadMore()}>{loading ? pick(locale, "正在加载…", "Loading…") : error ? pick(locale, "重试", "Retry") : pick(locale, "加载更多", "Load more")}</button>
       {error && <small className="bad" role="alert">{error}</small>}</p>}
   </section>;
@@ -668,11 +672,15 @@ function HubSpotDismissDialog({ link, locale, localize, onClose, onDone }: { lin
 function HubSpotRestoreDismissed({ link, locale, localize, onDone }: { link: HubSpotProjectLinkSummary; locale: HubSpotLocale; localize?: Localize; onDone: (text: string) => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  // Once restored, this row is on its way out: it stays inert until the workspace is read anew and replaces it, so a
+  // refresh that fails cannot leave a second "restore" to press.
+  const [restored, setRestored] = useState(false);
   const run = async () => {
-    if (busy) return;
+    if (busy || restored) return;
     setBusy(true); setError("");
     const result = await hubspotRequest<{ listed?: boolean }>(`/api/integrations/hubspot/project-links/${encodeURIComponent(link.id)}/restore`, { revision: link.revision });
     setBusy(false);
+    if (result.ok) setRestored(true);
     if (!result.ok) {
       setError(result.status === 503 ? pick(locale, "暂时读不到 HubSpot，没有恢复。请稍后再试。", "HubSpot could not be read, so nothing was restored. Try again shortly.") : hubspotIntakeErrorText(locale, result, localize));
       return;
@@ -682,8 +690,8 @@ function HubSpotRestoreDismissed({ link, locale, localize, onDone }: { link: Hub
       ? pick(locale, `“${name}”已恢复。它在 HubSpot 已取消、完成或删除，所以不在待补齐显示；HubSpot 重新打开后会自动出现。`, `"${name}" was restored. HubSpot cancelled, completed or deleted it, so it is not listed; it returns when HubSpot reopens it.`)
       : pick(locale, `“${name}”已恢复到待补齐。`, `"${name}" is back in the list.`));
   };
-  return <div className="hs-row-actions"><button type="button" className="secondary-button hs-compact-button" aria-busy={busy || undefined} disabled={busy} onClick={() => void run()}>
-    {busy ? pick(locale, "正在恢复…", "Restoring…") : pick(locale, "恢复到待补齐", "Restore to the list")}</button>
+  return <div className="hs-row-actions"><button type="button" className="secondary-button hs-compact-button" aria-busy={busy || undefined} disabled={busy || restored} onClick={() => void run()}>
+    {busy ? pick(locale, "正在恢复…", "Restoring…") : restored ? pick(locale, "已恢复", "Restored") : pick(locale, "恢复到待补齐", "Restore to the list")}</button>
     {error && <small className="bad" role="alert">{error}</small>}</div>;
 }
 function hubspotCompanyLabel(link: HubSpotProjectLinkSummary, locale: HubSpotLocale) {
@@ -1694,7 +1702,11 @@ export function HubSpotProjectLinks({ summary, project, languages, locale, refre
   const projectLink = (summary.projectLinks ?? []).find(link => link.projectId === s(project.id)) ?? null;
   // The server binds only for the project's own manager; hide the entry for everyone else.
   const canBind = summary.actions.includes("bind") && !["已终止", "已归档"].includes(s(project.status)) && Boolean(accountEmail) && s(project.project_owner_email) === accountEmail;
-  if (!links.length && !canBind && !projectLink) return null;
+  if (!links.length && !canBind && !projectLink) {
+    // Nothing to show: an earlier open/close does not outlive the section.
+    if (chosen) setChosen(null);
+    return null;
+  }
   // D-SYNC-1 §9.12 #11: linked after delivery, so no close-out event will come from AIGC.
   const deliveredOpen = (link: HubSpotLinkSummary) => Boolean(link.languageProjectId) && link.stage !== "Completed" &&
     ["已交付", "已归档"].includes(s(languages.find(item => s(item.id) === link.languageProjectId)?.status));

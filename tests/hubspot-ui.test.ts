@@ -663,6 +663,17 @@ describe("touchpoint D · historical binding", () => {
       reviewChanges: [{ field: "hs_name", before: "A", after: "B" }, { field: "hs_target_due_date", before: "2026-12-20", after: "2026-12-28" }] })])));
     await flush();
     assert.equal(button("收起")?.getAttribute("aria-expanded"), "true", "a further changed field opens it again");
+    // Without the link permission the whole section goes away with its last ticket; the same problem coming back opens it.
+    const reader = (links: ReturnType<typeof link>[]) => React.createElement(P.HubSpotProjectLinks, { summary: summary({ actions: ["sync"], links }), project, languages: tasks, locale: "zh", refresh: noop, accountEmail: "pm@example.test" });
+    const paused = [link({ projectId: "p1", languageProjectId: "lp-1", syncState: "paused_scope_mismatch" })];
+    await render(reader(paused));
+    await click("收起");
+    await React.act(async () => root.render(reader([])));
+    await flush();
+    assert.equal(document.querySelector(".hs-project"), null);
+    await React.act(async () => root.render(reader(paused)));
+    await flush();
+    assert.equal(button("收起")?.getAttribute("aria-expanded"), "true", "reopened after the section had gone");
     // A further reason on the same Project counts as new as well: a content change, collapsed, then the company changes too.
     await show([source({ syncState: "pending_review", flags: ["remote_changed_after_acceptance"] })]);
     await click("收起");
@@ -1414,6 +1425,15 @@ describe("plan v3 · completing staged Projects, company review and company sett
     assert.deepEqual([...document.querySelectorAll(".hs-queue-table tbody tr strong")].map(item => item.textContent), ["旧片 1", "旧片 2", "旧片 4", "旧片 5"]);
     assert.equal(document.querySelector(".hs-more"), null);
     assert.equal(calls.length, 2, "one request a click");
+    // A page that brings nothing new ends the list for this read of the workspace: no further request for the same place.
+    calls = [];
+    routes["GET /api/integrations/hubspot/project-links/dismissed"] = () => ({ status: 200, body: { links: [] } });
+    await React.act(async () => root.render(again({ ...summary, stagedCounts: { waiting: 1, dismissed: 9 } })));
+    await flush();
+    await click("加载更多");
+    assert.equal(button("加载更多"), undefined);
+    assert.match(text(), /已显示全部 2 项。/);
+    assert.equal(calls.length, 1);
     // A page that arrives after the workspace was read anew continues a list that is no longer shown: it is dropped.
     let release!: () => void;
     const larger = { ...summary, stagedCounts: { waiting: 1, dismissed: 6 } };
@@ -1449,6 +1469,14 @@ describe("plan v3 · completing staged Projects, company review and company sett
     await click("恢复到待补齐");
     assert.match(text(), /“旧片”已恢复。它在 HubSpot 已取消、完成或删除，所以不在待补齐显示；HubSpot 重新打开后会自动出现。/);
     assert.equal(refreshed, 1);
+    // The workspace has not been read anew yet (a refresh can fail): the restored row is still there, but inert.
+    const done = button("已恢复")!;
+    assert.equal(done.disabled, true);
+    const posts = calls.filter(call => call.method === "POST").length;
+    await React.act(async () => done.click());
+    await flush();
+    assert.equal(calls.filter(call => call.method === "POST").length, posts, "no second restore");
+    assert.equal(button("恢复到待补齐"), undefined);
   });
 
   it("the dismiss dialog keeps the revision it was opened with, so a row that changed meanwhile is refused", async () => {
