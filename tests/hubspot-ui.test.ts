@@ -1170,7 +1170,9 @@ describe("HubSpot Project intake", () => {
         description: { original: null, text: "", source: "structured_fallback" }, actions: [] }],
     } as unknown as import("../lib/hubspot-contract.ts").HubSpotPlatformSummary;
     await render(intake({ summary, clients: [], locale: "zh", refresh: () => {}, showStaging: true }));
-    assert.match(text(), /资料待补齐的 HubSpot 项目/);
+    // 2026-12-11: no second heading under the switch; the table carries the name for assistive technology.
+    assert.equal(document.querySelector(".hs-queue .hs-section-head h3")?.textContent?.includes("HubSpot 项目") ?? false, false);
+    assert.equal(document.querySelector(".hs-staging[aria-label]")?.getAttribute("aria-label"), "资料待补齐的 HubSpot 项目");
     assert.match(text(), /Synthetic project/);
     assert.match(text(), /缺少客户映射/);
     const waiting = [...document.querySelectorAll("details.hs-staging summary")].find(node => /等待所属项目受理的工单/.test(node.textContent ?? ""));
@@ -1313,8 +1315,9 @@ describe("plan v3 · completing staged Projects, company review and company sett
       calls.length = 0;
       await render(panel([staged({ flags: needsDue ? ["deseret_confirm_required", "missing_due_date"] : ["deseret_confirm_required"], externalDueDate: needsDue ? null : "2026-12-20",
         intake: { situation: "deseret", knownClientId: "c-fitmi", salesEmail: "sunny@example.test", suggestedSalesEmail: null, needsDue, canComplete: true, canRemember: false, shared: false } })]));
-      assert.match(text(), /Deseret 手动建单，请确认非系统已自动推送的书后再提交/);
-      assert.match(text(), /Deseret 手动建单，待确认/);
+      // The list carries the short tag only; the full check is in the confirmation dialog.
+      assert.match(text(), /非系统推送 · 待确认/);
+      assert.doesNotMatch(text(), /请确认非系统已自动推送的书后再提交/);
       assert.doesNotMatch(text(), /缺少客户映射|还没有对应的 AIGC 客户/, "no contradicting customer labels");
       await click("确认归入 Deseret Book");
       assert.equal(dialog()!.querySelector("input[type=search]"), null, "the customer is fixed, never chosen");
@@ -1531,7 +1534,12 @@ describe("plan v3 · completing staged Projects, company review and company sett
     assert.match(text(), /这里显示前 2 项，共 230 项。/);
     const rows = [...document.querySelectorAll(".hs-queue-table tbody tr")];
     assert.deepEqual(rows.map(row => row.querySelectorAll(".hs-row-actions > *").length), [2, 2], "main slot + set aside, in every row");
-    assert.deepEqual(rows.map(row => row.querySelector(".hs-row-main")!.textContent), ["补齐项目资料", "等待处理"]);
+    assert.deepEqual(rows.map(row => row.querySelector(".hs-row-main")!.textContent), ["补齐项目资料", "待 HubSpot 恢复"]);
+    // A row that only waits shows a read-only pill, never bare text; "not handled" is a button in every row.
+    assert.equal(rows[1].querySelector(".hs-row-main > .hs-pill.muted.hs-wait")?.tagName, "SPAN");
+    assert.deepEqual(rows.map(row => row.querySelector<HTMLButtonElement>(".hs-row-actions > button.hs-quiet-button")?.textContent), ["不在 AIGC 处理", "不在 AIGC 处理"]);
+    assert.match(document.querySelector(".hs-queue-head > small")!.textContent ?? "", /^补齐后进入待受理$/);
+    assert.equal(document.querySelector(".hs-queue-head .hs-view-switch")?.getAttribute("role"), "group");
     assert.match(rows[1].querySelector(".hs-queue-reason")!.textContent ?? "", /HubSpot 阶段恢复为规划中或执行中后自动处理/);
     // A staged row that already has a customer is not part of this queue (the counts do not count it, and it could not be
     // set aside): it is neither listed nor counted here.

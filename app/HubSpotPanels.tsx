@@ -48,7 +48,7 @@ const FLAGS: Record<string, [string, string]> = {
   invalid_quantity: ["片数异常", "Invalid quantity"],
   past_due_date: ["历史交期已保留", "Historical due date kept"],
   missing_due_date: ["缺少交期", "Due date missing"],
-  deseret_confirm_required: ["Deseret 手动建单，待确认", "Manual Deseret project, to confirm"],
+  deseret_confirm_required: ["非系统推送 · 待确认", "Manual · to confirm"],
   missing_company: ["缺少客户映射", "Customer not mapped"],
   missing_owner: ["缺少销售归属", "Sales owner missing"],
   missing_language: ["缺少语种", "Language missing"],
@@ -423,11 +423,10 @@ export function HubSpotStagedQueue({ summary, clients, locale, refresh, localize
     onClick={() => { setView(id); setNotice(""); }}>{label} <b className="hs-num">{count}</b></button>;
   return <section className="hs-queue" tabIndex={-1} aria-label={pick(locale, "HubSpot 待补齐", "HubSpot items to complete")}>
     {projectMode && <div className="hs-queue-head">
-      <div className="segmented hs-segmented" role="group" aria-label={pick(locale, "列表", "List")}>
+      <div className="segmented hs-segmented hs-view-switch" role="group" aria-label={pick(locale, "列表", "List")}>
         {tab("waiting", pick(locale, "待补齐", "To complete"), queue.waiting)}{tab("ignored", pick(locale, "已忽略", "Ignored"), queue.ignored)}
       </div>
-      <small>{shown === "waiting" ? pick(locale, "补齐后进入「待受理需求」。HubSpot 已取消、完成或删除的项目不在此列。", "Completed projects move to Pending intake. Projects cancelled, completed or deleted in HubSpot are not listed.")
-        : pick(locale, "只是不在 AIGC 处理，HubSpot 里的项目不受影响。", "Set aside in AIGC only; the projects in HubSpot are untouched.")}</small>
+      <small>{shown === "waiting" ? pick(locale, "补齐后进入待受理", "Moves to Pending intake once completed") : pick(locale, "HubSpot 里的项目不受影响", "The projects in HubSpot are untouched")}</small>
     </div>}
     {notice && <p className="hs-status" role="status">{notice}</p>}
     {shown === "ignored" ? <HubSpotDismissedProjects links={queue.dismissed} total={queue.ignored} version={summary} pages={pages} onPages={setPages} restored={restored} onRestored={markRestored}
@@ -570,7 +569,8 @@ function HubSpotStagedProjects({ links, total, context, today, clientName, local
   const [leaving, setLeaving] = useState<HubSpotProjectLinkSummary | null>(null);
   const active = links.find(link => link.id === open && link.intake?.canComplete);
   const refresh = () => onDone("");
-  return <section className="hs-staging"><div className="hs-section-head"><h3>{pick(locale, "资料待补齐的 HubSpot 项目", "HubSpot projects missing details")} <b className="hs-num">{total}</b></h3></div>
+  // The count is on the switch above; the table follows the toolbar directly and carries its name for assistive technology.
+  return <section className="hs-staging" aria-label={pick(locale, "资料待补齐的 HubSpot 项目", "HubSpot projects missing details")}>
     <div className="hs-table-wrap"><table className="hs-table hs-queue-table hs-queue-waiting">
       <thead><tr><th scope="col">{pick(locale, "项目", "Project")}</th><th scope="col">{pick(locale, "HubSpot 公司", "HubSpot company")}</th><th scope="col">{pick(locale, "阶段", "Stage")}</th>
         <th scope="col">{pick(locale, "客户要求交付日", "Customer due date")}</th><th scope="col">{pick(locale, "待补事项", "Missing")}</th><th scope="col" className="hs-queue-actions">{pick(locale, "处理", "Action")}</th></tr></thead>
@@ -580,8 +580,7 @@ function HubSpotStagedProjects({ links, total, context, today, clientName, local
           <td data-label={pick(locale, "项目", "Project")}><strong>{projectName(link, locale)}</strong><small className="hs-num">HubSpot #{s(link.externalProjectId)}</small></td>
           <td data-label={pick(locale, "HubSpot 公司", "HubSpot company")}>{hubspotCompanyLabel(link, locale)}
             {link.intake?.shared ? <span className="hs-pill shared">{pick(locale, "共用公司（多个个人客户）", "Shared company (several individual customers)")}</span>
-              : link.intake?.knownClientId ? <><small>{pick(locale, "客户：", "Customer: ")}{clientName(link.intake.knownClientId)}</small>
-                {link.intake.situation === "deseret" ? <small className="hs-warn-text">{pick(locale, ...DESERET_MANUAL_NOTE)}</small> : null}</>
+              : link.intake?.knownClientId ? <small>{pick(locale, "客户：", "Customer: ")}{clientName(link.intake.knownClientId)}</small>
               : link.intake && link.companyId && (link.intake.situation === "client" || link.intake.situation === "both") ? <small>{pick(locale, "还没有对应的 AIGC 客户", "No AIGC customer yet")}</small> : null}</td>
           <td data-label={pick(locale, "阶段", "Stage")}><HubSpotProjectStageBadge stage={link.stage} locale={locale} /></td>
           <td data-label={pick(locale, "客户要求交付日", "Customer due date")} className="hs-num">{hubspotDate(link.externalDueDate) || pick(locale, "HubSpot 未提供", "Not in HubSpot")}
@@ -737,9 +736,16 @@ export function hubspotStagedReason(link: HubSpotProjectLinkSummary, locale: Hub
 function HubSpotIntakeAction({ link, locale, onOpen }: { link: HubSpotProjectLinkSummary; locale: HubSpotLocale; onOpen: () => void }) {
   const button = link.intake ? intakeButton(link.intake.situation) : null;
   if (link.intake?.canComplete && button) return <button type="button" className="secondary-button hs-compact-button" onClick={onOpen}>{pick(locale, ...INTAKE_BUTTONS[button])}</button>;
-  // Why it waits is said in the "Missing" column; this slot keeps every row the same height.
-  if (button && !hubspotStagedReason(link, locale)) return <small className="hs-inline-muted">{pick(locale, "由有 HubSpot 关联权限的 PM 补齐", "A PM with HubSpot link permission completes it")}</small>;
-  return <small className="hs-inline-muted">{pick(locale, "等待处理", "Waiting")}</small>;
+  // Why it waits is said in the "Missing" column; here a read-only pill names who it waits for and keeps the row's shape.
+  return <span className="hs-pill muted hs-wait">{hubspotWaitLabel(link, Boolean(button), locale)}</span>;
+}
+/** Who a staged row without an action here waits for, in a few words. */
+function hubspotWaitLabel(link: HubSpotProjectLinkSummary, completable: boolean, locale: HubSpotLocale) {
+  if (link.flags.includes("customer_locked")) return pick(locale, "待客户删除完成", "Customer being deleted");
+  if (link.intake?.situation === "sales") return pick(locale, "待指定负责销售", "Waiting for a sales owner");
+  if (completable && !hubspotStagedReason(link, locale)) return pick(locale, "待有权限的 PM 补齐", "For a PM with link permission");
+  if (link.companyId && link.stage !== "Planning" && link.stage !== "Execution" && !link.flags.includes("legacy_ticket_intake")) return pick(locale, "待 HubSpot 恢复", "Waiting on HubSpot");
+  return pick(locale, "待 HubSpot 处理", "To fix in HubSpot");
 }
 
 /** Plan v3 §2.2 step 1: pick an existing customer (empty search, the choice always shown and dropped when a new search hides
