@@ -75,7 +75,7 @@ const FLAGS: Record<string, [string, string]> = {
   task_added_after_completion: ["结项后新增任务", "Task added after completion"],
   legacy_ticket_intake: ["工单已按旧方式受理", "Tickets already taken in"],
   remote_project_missing: ["HubSpot 项目不存在或无权访问", "HubSpot project missing or inaccessible"],
-  dismissed_in_aigc: ["不在 AIGC 处理", "Not handled in AIGC"],
+  dismissed_in_aigc: ["已忽略", "Ignored"],
   delivered_before_link: ["关联前已交付，请在 HubSpot 结单", "Delivered before linking; close it in HubSpot"],
 };
 const PROJECT_STAGES: Record<HubSpotProjectStage, [string, string, string]> = {
@@ -557,9 +557,36 @@ export function hubspotIntakeErrorText(locale: HubSpotLocale, failure: { status:
   return hubspotErrorText(locale, status, message, localize);
 }
 
+/** 2026-12-11: a queue row names its Project. The HubSpot Project ID is in the hover text and in both dialogs; the row shows
+ * it only where the name alone does not say which Project it is: no name, or the same name twice in this list. */
+function HubSpotQueueProject({ link, twin, locale }: { link: HubSpotProjectLinkSummary; twin: boolean; locale: HubSpotLocale }) {
+  const id = `HubSpot #${s(link.externalProjectId)}`;
+  return <><strong title={id}>{projectName(link, locale)}</strong>{twin || !link.name ? <small className="hs-num">{id}</small> : null}</>;
+}
+/** Which rows share their Project name with another row of the same list. */
+function hubspotNameTwins(links: HubSpotProjectLinkSummary[]) {
+  const seen = new Map<string, number>();
+  for (const link of links) seen.set(fold(link.name), (seen.get(fold(link.name)) ?? 0) + 1);
+  return (link: HubSpotProjectLinkSummary) => (seen.get(fold(link.name)) ?? 0) > 1;
+}
+/** 2026-12-11: who a queue row belongs to, by name: the AIGC customer once one is matched, otherwise the HubSpot company.
+ * The company ID is in the hover text; the row shows it only when there is no name at all. A HubSpot company named
+ * differently from its customer is named beneath, so the match can still be read. */
+function HubSpotQueueParty({ link, clients, locale }: { link: HubSpotProjectLinkSummary; clients?: Row[]; locale: HubSpotLocale }) {
+  if (!link.companyId) return <span>{pick(locale, "HubSpot 未设置主公司", "No primary company in HubSpot")}</span>;
+  const company = link.companyName ? hubspotSanitizeText(link.companyName, locale) : "";
+  const hint = pick(locale, `HubSpot 公司 #${link.companyId}`, `HubSpot company #${link.companyId}`) + (company ? ` · ${company}` : "");
+  const named = company || <span className="hs-num">{pick(locale, `公司 #${link.companyId}`, `Company #${link.companyId}`)}</span>;
+  if (link.intake?.shared) return <span className="hs-party" title={hint}>{named}<span className="hs-pill shared">{pick(locale, "共用公司", "Shared")}</span></span>;
+  const known = link.intake?.knownClientId, customer = known ? s(clients?.find(client => s(client.id) === known)?.name) : "";
+  if (customer) return <><span className="hs-party" title={hint}>{customer}</span>
+    {company && fold(company) !== fold(customer) ? <small>{pick(locale, "HubSpot：", "HubSpot: ")}{company}</small> : null}</>;
+  const unmapped = link.intake?.situation === "client" || link.intake?.situation === "both";
+  return <><span className="hs-party" title={hint}>{named}</span>{unmapped ? <small>{pick(locale, "未关联 AIGC 客户", "Unmapped customer")}</small> : null}</>;
+}
 /** D-SYNC-1 §9.3 and plan v3 §2.1: HubSpot Projects that cannot enter intake yet. Each row says which Project it is, why it
  * waits and what this person can do now; what AIGC can complete is done here, not in HubSpot. Every row has the same
- * action column: the one thing to do (or that it waits), then "not handled in AIGC". */
+ * action column, on one line: the one thing to do (or that it waits), then "ignore". */
 function HubSpotStagedProjects({ links, total, context, today, clientName, locale, localize, onDone, onStart }: {
   links: HubSpotProjectLinkSummary[]; total: number; context: HubSpotCustomerContext; today: string; clientName: (id: string | null) => string;
   locale: HubSpotLocale; localize?: Localize; onDone: (text: string) => void; onStart: () => void;
@@ -568,20 +595,17 @@ function HubSpotStagedProjects({ links, total, context, today, clientName, local
   // 2026-12-11: the dialog keeps the row as it was when opened; if it changed meanwhile the server answers 409.
   const [leaving, setLeaving] = useState<HubSpotProjectLinkSummary | null>(null);
   const active = links.find(link => link.id === open && link.intake?.canComplete);
-  const refresh = () => onDone("");
+  const refresh = () => onDone(""), twin = hubspotNameTwins(links);
   // The count is on the switch above; the table follows the toolbar directly and carries its name for assistive technology.
   return <section className="hs-staging" aria-label={pick(locale, "资料待补齐的 HubSpot 项目", "HubSpot projects missing details")}>
     <div className="hs-table-wrap"><table className="hs-table hs-queue-table hs-queue-waiting">
-      <thead><tr><th scope="col">{pick(locale, "项目", "Project")}</th><th scope="col">{pick(locale, "HubSpot 公司", "HubSpot company")}</th><th scope="col">{pick(locale, "阶段", "Stage")}</th>
+      <thead><tr><th scope="col">{pick(locale, "项目", "Project")}</th><th scope="col">{pick(locale, "客户 / 公司", "Customer / Company")}</th><th scope="col">{pick(locale, "阶段", "Stage")}</th>
         <th scope="col">{pick(locale, "客户要求交付日", "Customer due date")}</th><th scope="col">{pick(locale, "待补事项", "Missing")}</th><th scope="col" className="hs-queue-actions">{pick(locale, "处理", "Action")}</th></tr></thead>
       <tbody>{links.map(link => {
         const waits = link.intake?.canComplete ? null : hubspotStagedReason(link, locale);
         return <tr key={link.id}>
-          <td data-label={pick(locale, "项目", "Project")}><strong>{projectName(link, locale)}</strong><small className="hs-num">HubSpot #{s(link.externalProjectId)}</small></td>
-          <td data-label={pick(locale, "HubSpot 公司", "HubSpot company")}>{hubspotCompanyLabel(link, locale)}
-            {link.intake?.shared ? <span className="hs-pill shared">{pick(locale, "共用公司（多个个人客户）", "Shared company (several individual customers)")}</span>
-              : link.intake?.knownClientId ? <small>{pick(locale, "客户：", "Customer: ")}{clientName(link.intake.knownClientId)}</small>
-              : link.intake && link.companyId && (link.intake.situation === "client" || link.intake.situation === "both") ? <small>{pick(locale, "还没有对应的 AIGC 客户", "No AIGC customer yet")}</small> : null}</td>
+          <td data-label={pick(locale, "项目", "Project")}><HubSpotQueueProject link={link} twin={twin(link)} locale={locale} /></td>
+          <td data-label={pick(locale, "客户 / 公司", "Customer / Company")}><HubSpotQueueParty link={link} clients={context.clients} locale={locale} /></td>
           <td data-label={pick(locale, "阶段", "Stage")}><HubSpotProjectStageBadge stage={link.stage} locale={locale} /></td>
           <td data-label={pick(locale, "客户要求交付日", "Customer due date")} className="hs-num">{hubspotDate(link.externalDueDate) || pick(locale, "HubSpot 未提供", "Not in HubSpot")}
             {link.plannedDueDate ? <small>{pick(locale, "PM 计划交付日：", "PM planned: ")}{hubspotDate(link.plannedDueDate)}</small> : null}</td>
@@ -590,17 +614,17 @@ function HubSpotStagedProjects({ links, total, context, today, clientName, local
           <td data-label={pick(locale, "处理", "Action")} className="hs-queue-actions">{link.syncState === "pending_review"
             ? <HubSpotAcknowledge link={link} context={context} locale={locale} refresh={refresh} localize={localize} />
             : <div className="hs-row-actions"><span className="hs-row-main"><HubSpotIntakeAction link={link} locale={locale} onOpen={() => { onStart(); setOpen(link.id); }} /></span>
-              <button type="button" className="hs-quiet-button" onClick={() => { onStart(); setLeaving(link); }}>{pick(locale, "不在 AIGC 处理", "Not handled in AIGC")}</button></div>}</td>
+              <button type="button" className="hs-quiet-button" onClick={() => { onStart(); setLeaving(link); }}>{pick(locale, "忽略", "Ignore")}</button></div>}</td>
         </tr>;
       })}</tbody></table></div>
     {total > links.length && <p className="hs-muted">{pick(locale, `这里显示前 ${links.length} 项，共 ${total} 项。`, `Showing the first ${links.length} of ${total}.`)}</p>}
     {active && <HubSpotCompleteIntakeDialog link={active} context={context} today={today} clientName={clientName} locale={locale} localize={localize}
       onClose={() => setOpen(null)} onDone={name => { setOpen(null); onDone(pick(locale, `“${name}”已进入 PM 待受理。`, `"${name}" is now in the PM queue.`)); }} />}
     {leaving && <HubSpotDismissDialog link={leaving} locale={locale} localize={localize} onClose={() => setLeaving(null)}
-      onDone={name => { setLeaving(null); onDone(pick(locale, `“${name}”已移出，可在「已忽略」中恢复。`, `"${name}" was set aside. Restore it under Ignored.`)); }} />}
+      onDone={name => { setLeaving(null); onDone(pick(locale, `“${name}”已忽略，可在「已忽略」中恢复。`, `"${name}" was ignored. Restore it under Ignored.`)); }} />}
   </section>;
 }
-/** Projects a PM set aside ("not handled in AIGC"), with the reason, and the way back. */
+/** Projects a PM ignored (set aside in AIGC only), with the reason, and the way back. */
 function HubSpotDismissedProjects({ links: first, total, version, pages: more, onPages: setMore, restored, onRestored, locale, localize, onDone }: {
   links: HubSpotProjectLinkSummary[]; total: number;
   /** The workspace summary these rows came from; a new one means the list may have changed. */
@@ -621,7 +645,7 @@ function HubSpotDismissedProjects({ links: first, total, version, pages: more, o
   // A page that brought nothing new: someone restored the rest meanwhile. No further request until the workspace is read anew.
   const ended = more.version === version && more.ended === true;
   const links = [...first, ...extra.filter(link => !first.some(item => item.id === link.id))];
-  const error = failed && failed.version === version ? failed.text : "";
+  const error = failed && failed.version === version ? failed.text : "", twin = hubspotNameTwins(links);
   const loadMore = async () => {
     if (loading || ended || !links.length) return;
     const asked = version, known = links;
@@ -634,13 +658,13 @@ function HubSpotDismissedProjects({ links: first, total, version, pages: more, o
     const fresh = (result.data.links ?? []).filter(link => !known.some(item => item.id === link.id));
     setMore({ version: asked, rows: [...known.slice(first.length), ...fresh], ended: fresh.length === 0 });
   };
-  if (!links.length) return <p className="hs-empty">{pick(locale, "没有已忽略的项目。", "No project was set aside.")}</p>;
+  if (!links.length) return <p className="hs-empty">{pick(locale, "没有已忽略的项目。", "No ignored projects.")}</p>;
   return <section className="hs-staging"><div className="hs-table-wrap"><table className="hs-table hs-queue-table hs-queue-ignored">
-    <thead><tr><th scope="col">{pick(locale, "项目", "Project")}</th><th scope="col">{pick(locale, "HubSpot 公司", "HubSpot company")}</th>
+    <thead><tr><th scope="col">{pick(locale, "项目", "Project")}</th><th scope="col">{pick(locale, "客户 / 公司", "Customer / Company")}</th>
       <th scope="col">{pick(locale, "原因", "Reason")}</th><th scope="col" className="hs-queue-actions">{pick(locale, "处理", "Action")}</th></tr></thead>
     <tbody>{links.map(link => <tr key={link.id}>
-      <td data-label={pick(locale, "项目", "Project")}><strong>{projectName(link, locale)}</strong><small className="hs-num">HubSpot #{s(link.externalProjectId)}</small></td>
-      <td data-label={pick(locale, "HubSpot 公司", "HubSpot company")}>{hubspotCompanyLabel(link, locale)}</td>
+      <td data-label={pick(locale, "项目", "Project")}><HubSpotQueueProject link={link} twin={twin(link)} locale={locale} /></td>
+      <td data-label={pick(locale, "客户 / 公司", "Customer / Company")}><HubSpotQueueParty link={link} locale={locale} /></td>
       <td data-label={pick(locale, "原因", "Reason")}><span className="hs-queue-text">{hubspotSanitizeText(link.dismissed?.reason || "—", locale)}</span>
         <small>{[link.dismissed?.by, hubspotDate(link.dismissed?.at)].filter(Boolean).join(" · ")}</small></td>
       <td data-label={pick(locale, "处理", "Action")} className="hs-queue-actions"><HubSpotRestoreDismissed link={link} restored={restored.has(restoredKey(link))} onRestored={() => onRestored(restoredKey(link))}
@@ -652,8 +676,8 @@ function HubSpotDismissedProjects({ links: first, total, version, pages: more, o
       {error && <small className="bad" role="alert">{error}</small>}</p>}
   </section>;
 }
-/** 2026-12-10: set a staged Project aside. Only the AIGC list changes; a short reason is required and kept. The request
- * carries the revision the row had when the dialog opened. */
+/** 2026-12-10: ignore a staged Project (set it aside). Only the AIGC list changes; a short reason is required and kept. The
+ * request carries the revision the row had when the dialog opened. The subtitle keeps the HubSpot ID, to check against. */
 function HubSpotDismissDialog({ link, locale, localize, onClose, onDone }: { link: HubSpotProjectLinkSummary; locale: HubSpotLocale; localize?: Localize; onClose: () => void; onDone: (name: string) => void }) {
   const id = useId();
   const [reason, setReason] = useState("");
@@ -669,17 +693,17 @@ function HubSpotDismissDialog({ link, locale, localize, onClose, onDone }: { lin
     if (!result.ok) { setError(hubspotIntakeErrorText(locale, result, localize)); return; }
     onDone(name);
   };
-  return <Dialog locale={locale} title={pick(locale, "不在 AIGC 处理", "Not handled in AIGC")} sub={<>{name} · <span className="hs-num">HubSpot #{s(link.externalProjectId)}</span></>} onClose={onClose} busy={busy} size="small"
+  return <Dialog locale={locale} title={pick(locale, "忽略此项目", "Ignore project")} sub={<>{name} · <span className="hs-num">HubSpot #{s(link.externalProjectId)}</span></>} onClose={onClose} busy={busy} size="small"
     footer={<>{ready ? <small className="hs-foot-note">{pick(locale, "之后可在「已忽略」中恢复。", "You can restore it under Ignored.")}</small>
         : <small className="hs-foot-note pending" id={`${id}-missing`} role="status">{missingText}</small>}
       <button type="button" className="secondary-button" disabled={busy} onClick={onClose}>{pick(locale, "取消", "Cancel")}</button>
       <button type="button" className="primary-button" aria-busy={busy || undefined} aria-describedby={ready ? undefined : `${id}-missing`} title={ready ? undefined : missingText} disabled={busy || !ready} onClick={() => void submit()}>
-        {busy ? pick(locale, "正在提交…", "Submitting…") : pick(locale, "确认移出", "Set aside")}</button></>}>
+        {busy ? pick(locale, "正在提交…", "Submitting…") : pick(locale, "确认忽略", "Ignore")}</button></>}>
     <p className="hs-muted">{pick(locale, "只从 AIGC 待补齐列表移出，不会修改或删除 HubSpot 里的项目。", "This only removes it from the AIGC list. The project in HubSpot is not changed or deleted.")}</p>
     <label className="hs-field"><span>{pick(locale, "原因 *", "Reason *")}</span>
       <textarea name="dismiss-reason" autoComplete="off" value={reason} rows={3} maxLength={200} required disabled={busy} placeholder={pick(locale, "例如：测试项目；已在线下处理…", "For example: a test project; handled offline…")}
         onChange={event => { setReason(event.target.value); setError(""); }} /></label>
-    {error && <Notice tone="bad" alert title={pick(locale, "没有移出", "Not set aside")}>{error}</Notice>}
+    {error && <Notice tone="bad" alert title={pick(locale, "没有忽略", "Not ignored")}>{error}</Notice>}
   </Dialog>;
 }
 /** Restoring reads this one Project from HubSpot first (a read only), so the row comes back as it is now. */
@@ -707,7 +731,7 @@ function HubSpotRestoreDismissed({ link, restored, onRestored, locale, localize,
       ? pick(locale, `“${name}”已恢复。它在 HubSpot 已取消、完成或删除，所以不在待补齐显示；HubSpot 重新打开后会自动出现。`, `"${name}" was restored. HubSpot cancelled, completed or deleted it, so it is not listed; it returns when HubSpot reopens it.`)
       : pick(locale, `“${name}”已恢复到待补齐。`, `"${name}" is back in the list.`));
   };
-  return <div className="hs-row-actions"><button type="button" className="secondary-button hs-compact-button" aria-busy={busy || undefined} disabled={busy || restored} onClick={() => void run()}>
+  return <div className="hs-row-actions stacked"><button type="button" className="secondary-button hs-compact-button" aria-busy={busy || undefined} disabled={busy || restored} onClick={() => void run()}>
     {busy ? pick(locale, "正在恢复…", "Restoring…") : restored ? pick(locale, "已恢复", "Restored") : pick(locale, "恢复到待补齐", "Restore to the list")}</button>
     {error && <small className="bad" role="alert">{error}</small>}</div>;
 }
@@ -719,6 +743,10 @@ function hubspotCompanyLabel(link: HubSpotProjectLinkSummary, locale: HubSpotLoc
 const INTAKE_BUTTONS: Record<"due" | "client" | "both" | "deseret", [string, string]> = { due: ["填写计划交付日", "Enter planned due date"], client: ["确认客户归属", "Confirm customer"], both: ["补齐项目资料", "Complete project details"],
   deseret: ["确认归入 Deseret Book", "Confirm as Deseret Book"] };
 type IntakeButton = keyof typeof INTAKE_BUTTONS;
+/** 2026-12-11: the same actions as a row names them, short enough to stand beside "ignore" on one line; the dialog a row
+ * opens keeps the full title above. */
+const INTAKE_ROW_BUTTONS: Record<IntakeButton, [string, string]> = { due: ["填写计划交付日", "Set due date"], client: ["确认客户归属", "Confirm customer"], both: ["补齐项目资料", "Complete details"],
+  deseret: ["确认归入 Deseret", "Confirm Deseret"] };
 const intakeButton = (situation: string): IntakeButton | null => situation === "due" || situation === "client" || situation === "both" || situation === "deseret" ? situation : null;
 /** 2026-12-09: the warning every manual Deseret project carries, in the list and in the dialog. */
 export const DESERET_MANUAL_NOTE: [string, string] = ["Deseret 手动建单，请确认非系统已自动推送的书后再提交", "A Deseret project made by hand in HubSpot: confirm it is not a book the Deseret system already sent before submitting"];
@@ -735,15 +763,15 @@ export function hubspotStagedReason(link: HubSpotProjectLinkSummary, locale: Hub
 /** Plan v3 §2.1: the button names what the person does now; a situation AIGC cannot complete says who can. */
 function HubSpotIntakeAction({ link, locale, onOpen }: { link: HubSpotProjectLinkSummary; locale: HubSpotLocale; onOpen: () => void }) {
   const button = link.intake ? intakeButton(link.intake.situation) : null;
-  if (link.intake?.canComplete && button) return <button type="button" className="secondary-button hs-compact-button" onClick={onOpen}>{pick(locale, ...INTAKE_BUTTONS[button])}</button>;
+  if (link.intake?.canComplete && button) return <button type="button" className="primary-button hs-compact-button" onClick={onOpen}>{pick(locale, ...INTAKE_ROW_BUTTONS[button])}</button>;
   // Why it waits is said in the "Missing" column; here a read-only pill names who it waits for and keeps the row's shape.
   return <span className="hs-pill muted hs-wait">{hubspotWaitLabel(link, Boolean(button), locale)}</span>;
 }
 /** Who a staged row without an action here waits for, in a few words. */
 function hubspotWaitLabel(link: HubSpotProjectLinkSummary, completable: boolean, locale: HubSpotLocale) {
   if (link.flags.includes("customer_locked")) return pick(locale, "待客户删除完成", "Customer being deleted");
-  if (link.intake?.situation === "sales") return pick(locale, "待指定负责销售", "Waiting for a sales owner");
-  if (completable && !hubspotStagedReason(link, locale)) return pick(locale, "待有权限的 PM 补齐", "For a PM with link permission");
+  if (link.intake?.situation === "sales") return pick(locale, "待指定负责销售", "Needs a sales owner");
+  if (completable && !hubspotStagedReason(link, locale)) return pick(locale, "待有权限的 PM 补齐", "For a PM with access");
   if (link.companyId && link.stage !== "Planning" && link.stage !== "Execution" && !link.flags.includes("legacy_ticket_intake")) return pick(locale, "待 HubSpot 恢复", "Waiting on HubSpot");
   return pick(locale, "待 HubSpot 处理", "To fix in HubSpot");
 }

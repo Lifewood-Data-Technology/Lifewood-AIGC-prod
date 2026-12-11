@@ -1237,7 +1237,7 @@ describe("plan v3 · completing staged Projects, company review and company sett
       companies: [company({ companyId: "24019977001", companyName: "FITMI Pte Ltd", outboundPrimary: true })] } });
     routes["POST /api/integrations/hubspot/project-links/pl1/complete"] = () => ({ status: 409, body: { error: "The HubSpot Project cannot go to the PM pool yet: missing_owner.", code: "HUBSPOT_INTAKE_BLOCKED" } });
     await render(panel([staged()]));
-    assert.match(text(), /还没有对应的 AIGC 客户/);
+    assert.match(text(), /Harbor Dental Group未关联 AIGC 客户/);
     await click("补齐项目资料");
     const search = dialog()!.querySelector<HTMLInputElement>("input[type=search]")!;
     assert.equal(search.value, "", "the search box starts empty");
@@ -1300,7 +1300,8 @@ describe("plan v3 · completing staged Projects, company review and company sett
   it("only asks for the planned date when the customer is already known", async () => {
     routes["POST /api/integrations/hubspot/project-links/pl1/complete"] = () => ({ status: 200, body: { requestId: "r9" } });
     await render(panel([staged({ flags: ["missing_due_date"], intake: { situation: "due", knownClientId: "c-fitmi", salesEmail: "sunny@example.test", suggestedSalesEmail: null, needsDue: true, canComplete: true, canRemember: false, shared: false } })]));
-    assert.match(text(), /客户：FITMI/);
+    // The matched customer names the row; its HubSpot company, named differently, is beneath.
+    assert.equal(document.querySelector(".hs-queue-waiting tbody td:nth-child(2)")!.textContent, "FITMIHubSpot：Harbor Dental Group");
     await click("填写计划交付日");
     assert.equal(dialog()!.querySelector("input[type=search]"), null, "no customer step");
     assert.match(dialog()!.textContent ?? "", /客户FITMI/); assert.match(dialog()!.textContent ?? "", /负责销售Sunny He/);
@@ -1318,8 +1319,10 @@ describe("plan v3 · completing staged Projects, company review and company sett
       // The list carries the short tag only; the full check is in the confirmation dialog.
       assert.match(text(), /非系统推送 · 待确认/);
       assert.doesNotMatch(text(), /请确认非系统已自动推送的书后再提交/);
-      assert.doesNotMatch(text(), /缺少客户映射|还没有对应的 AIGC 客户/, "no contradicting customer labels");
-      await click("确认归入 Deseret Book");
+      assert.doesNotMatch(text(), /缺少客户映射|未关联 AIGC 客户/, "no contradicting customer labels");
+      // The row names the action briefly; the dialog keeps the full title.
+      await click("确认归入 Deseret");
+      assert.match(dialog()!.textContent ?? "", /^确认归入 Deseret Book/);
       assert.equal(dialog()!.querySelector("input[type=search]"), null, "the customer is fixed, never chosen");
       assert.match(dialog()!.textContent ?? "", /Deseret 手动建单，请确认非系统已自动推送的书后再提交/);
       assert.equal(Boolean(dialog()!.querySelector("input[type=date]")), needsDue);
@@ -1345,6 +1348,33 @@ describe("plan v3 · completing staged Projects, company review and company sett
     assert.equal(document.querySelectorAll(".hs-staging tbody button.hs-quiet-button").length, 5);
   });
 
+  it("names each row by customer or company; a HubSpot ID is shown only where a name is missing or repeated", async () => {
+    const both = staged().intake!;
+    const known = { ...both, situation: "due" as const, knownClientId: "c-fitmi", needsDue: true, canRemember: false };
+    await render(panel([
+      staged({ id: "a", externalProjectId: "9001", name: "Spring film", companyId: "22", companyName: null, intake: known }),
+      staged({ id: "b", externalProjectId: "9002", name: "Clinic intro", companyId: "77", companyName: "Harbor Dental Group" }),
+      staged({ id: "c", externalProjectId: "9003", name: "Wedding film", companyId: "3415", companyName: "Individual", intake: { ...both, shared: true, canRemember: false } }),
+      staged({ id: "d", externalProjectId: "9004", name: "Clinic intro", companyId: "88", companyName: null }),
+      staged({ id: "e", externalProjectId: "9005", name: "Brand film", companyId: "23", companyName: "fitmi", intake: known }),
+      staged({ id: "f", externalProjectId: "9006", name: null, stage: "On Hold", flags: ["external_hold"], companyId: "23", companyName: null, intake: { ...both, situation: "other", canComplete: false, canRemember: false } }),
+    ]));
+    assert.deepEqual([...document.querySelectorAll(".hs-queue-waiting thead th")].slice(0, 2).map(item => item.textContent), ["项目", "客户 / 公司"]);
+    const cells = Object.fromEntries([...document.querySelectorAll<HTMLTableRowElement>(".hs-queue-waiting tbody tr")].map(row =>
+      [row.cells[0].querySelector("strong")!.title, [row.cells[0].textContent, row.cells[1].textContent, row.cells[1].querySelector(".hs-party")!.getAttribute("title")]]));
+    assert.deepEqual(cells, {
+      "HubSpot #9001": ["Spring film", "FITMI", "HubSpot 公司 #22"],
+      // The same name twice: only these two rows show their HubSpot IDs.
+      "HubSpot #9002": ["Clinic introHubSpot #9002", "Harbor Dental Group未关联 AIGC 客户", "HubSpot 公司 #77 · Harbor Dental Group"],
+      "HubSpot #9003": ["Wedding film", "Individual共用公司", "HubSpot 公司 #3415 · Individual"],
+      "HubSpot #9004": ["Clinic introHubSpot #9004", "公司 #88未关联 AIGC 客户", "HubSpot 公司 #88"],
+      // The company is named like its customer: said once.
+      "HubSpot #9005": ["Brand film", "FITMI", "HubSpot 公司 #23 · fitmi"],
+      // No name, no customer told, no company name: the IDs are what there is. Nothing claims the customer is unmapped.
+      "HubSpot #9006": ["未命名项目HubSpot #9006", "公司 #23", "HubSpot 公司 #23"],
+    });
+  });
+
   it("sets a staged Project aside with a required reason and restores it from the ignored view", async () => {
     const deseret = staged({ name: "额外宣传片", flags: ["deseret_confirm_required"], externalDueDate: "2026-12-20", companyId: "338487480054", companyName: "Deseret Book",
       intake: { situation: "deseret", knownClientId: "c-fitmi", salesEmail: "sunny@example.test", suggestedSalesEmail: null, needsDue: false, canComplete: true, canRemember: false, shared: false } });
@@ -1353,24 +1383,27 @@ describe("plan v3 · completing staged Projects, company review and company sett
     await render(panel([deseret], { refresh: () => { refreshed += 1; } }));
     const views = () => [...document.querySelectorAll<HTMLButtonElement>(".hs-queue-head .hs-segmented button")].map(item => [item.textContent, item.getAttribute("aria-pressed")]);
     assert.deepEqual(views(), [["待补齐 1", "true"], ["已忽略 0", "false"]]);
-    assert.ok(button("确认归入 Deseret Book"), "the existing action stays");
-    await click("不在 AIGC 处理");
-    assert.match(dialog()!.textContent ?? "", /额外宣传片 · HubSpot #931200000102/);
+    assert.ok(button("确认归入 Deseret"), "the existing action stays");
+    // 2026-12-11: the list names the Project and its customer; the HubSpot IDs are in the hover text and in the dialog.
+    assert.doesNotMatch(document.querySelector(".hs-queue-waiting tbody")!.textContent ?? "", /931200000102|338487480054/);
+    assert.equal(document.querySelector<HTMLElement>(".hs-queue-waiting tbody strong")!.title, "HubSpot #931200000102");
+    await click("忽略");
+    assert.match(dialog()!.textContent ?? "", /^忽略此项目额外宣传片 · HubSpot #931200000102/);
     assert.match(dialog()!.textContent ?? "", /只从 AIGC 待补齐列表移出，不会修改或删除 HubSpot 里的项目。/);
-    const confirm = button("确认移出", dialog()!)!;
+    const confirm = button("确认忽略", dialog()!)!;
     assert.equal(confirm.disabled, true);
     assert.match(dialog()!.textContent ?? "", /还需：填写原因/);
     const reason = dialog()!.querySelector<HTMLTextAreaElement>("textarea")!;
     assert.equal(reason.maxLength, 200);
     await setValue(reason, "   ");
-    assert.equal(button("确认移出", dialog()!)!.disabled, true, "blank text is not a reason");
+    assert.equal(button("确认忽略", dialog()!)!.disabled, true, "blank text is not a reason");
     assert.equal(calls.length, 0);
     await setValue(reason, " 测试项目，线下处理 ");
-    await click("确认移出");
+    await click("确认忽略");
     assert.deepEqual(calls.map(call => [call.method, call.url, call.body]), [["POST", "/api/integrations/hubspot/project-links/pl1/dismiss", { revision: 3, reason: "测试项目，线下处理" }]]);
     assert.equal(dialog(), null);
     assert.equal(refreshed, 1);
-    assert.match(text(), /“额外宣传片”已移出，可在「已忽略」中恢复。/);
+    assert.match(text(), /“额外宣传片”已忽略，可在「已忽略」中恢复。/);
     assertHygiene("dismiss dialog");
 
     // After the refresh the Project is under "已忽略" only, with its reason, and can be put back.
@@ -1381,10 +1414,13 @@ describe("plan v3 · completing staged Projects, company review and company sett
     await render(panel([ignored], { refresh: () => { refreshed += 1; } }));
     assert.deepEqual(views(), [["待补齐 0", "true"], ["已忽略 1", "false"]]);
     assert.match(text(), /没有待补齐的 HubSpot 项目。/);
-    assert.equal(button("不在 AIGC 处理"), undefined, "an ignored Project is not offered again");
+    assert.equal(button("忽略"), undefined, "an ignored Project is not offered again");
     await click(/^已忽略/);
     assert.deepEqual(views().map(view => view[1]), ["false", "true"]);
-    assert.match(text(), /额外宣传片HubSpot #931200000102/);
+    const ignoredRow = document.querySelector<HTMLTableRowElement>(".hs-queue-ignored tbody tr")!;
+    assert.deepEqual([...document.querySelectorAll(".hs-queue-ignored thead th")].map(item => item.textContent), ["项目", "客户 / 公司", "原因", "处理"]);
+    assert.deepEqual([ignoredRow.cells[0].textContent, ignoredRow.cells[1].textContent], ["额外宣传片", "Deseret Book"], "names only: no IDs in the row");
+    assert.deepEqual([ignoredRow.cells[0].querySelector("strong")!.title, ignoredRow.cells[1].querySelector(".hs-party")!.getAttribute("title")], ["HubSpot #931200000102", "HubSpot 公司 #338487480054 · Deseret Book"]);
     assert.match(text(), /测试项目，线下处理pm@example\.test · 2026-12-10/);
     await click("恢复到待补齐");
     assert.deepEqual(calls.map(call => [call.method, call.url, call.body]), [["POST", "/api/integrations/hubspot/project-links/pl1/restore", { revision: 4 }]]);
@@ -1508,13 +1544,13 @@ describe("plan v3 · completing staged Projects, company review and company sett
     let posted: Row | null = null;
     routes["POST /api/integrations/hubspot/project-links/pl1/dismiss"] = call => { posted = call.body; return { status: 409, body: { error: "The Ticket or local record changed. Reload and review.", code: "HUBSPOT_CONFLICT" } }; };
     await render(panel([staged({ revision: 3, name: "Harbor Dental intro" })]));
-    await click("不在 AIGC 处理");
+    await click("忽略");
     // The sync changes the row (new company, new revision) while the PM is still typing.
     await React.act(async () => root.render(panel([staged({ revision: 4, name: "Harbor Dental intro", companyId: "24019977099", companyName: "Another Company" })])));
     await flush();
     assert.ok(dialog(), "the dialog stays open");
     await setValue(dialog()!.querySelector<HTMLTextAreaElement>("textarea")!, "重复");
-    await click("确认移出");
+    await click("确认忽略");
     assert.deepEqual(posted, { revision: 3, reason: "重复" });
     assert.match(dialog()!.textContent ?? "", /HubSpot 或本地资料刚变过，请刷新后再试。/);
   });
@@ -1537,7 +1573,9 @@ describe("plan v3 · completing staged Projects, company review and company sett
     assert.deepEqual(rows.map(row => row.querySelector(".hs-row-main")!.textContent), ["补齐项目资料", "待 HubSpot 恢复"]);
     // A row that only waits shows a read-only pill, never bare text; "not handled" is a button in every row.
     assert.equal(rows[1].querySelector(".hs-row-main > .hs-pill.muted.hs-wait")?.tagName, "SPAN");
-    assert.deepEqual(rows.map(row => row.querySelector<HTMLButtonElement>(".hs-row-actions > button.hs-quiet-button")?.textContent), ["不在 AIGC 处理", "不在 AIGC 处理"]);
+    assert.deepEqual(rows.map(row => row.querySelector<HTMLButtonElement>(".hs-row-actions > button.hs-quiet-button")?.textContent), ["忽略", "忽略"]);
+    // The thing to do is the one solid button of its row.
+    assert.equal(rows[0].querySelector(".hs-row-main > button")!.className, "primary-button hs-compact-button");
     assert.match(document.querySelector(".hs-queue-head > small")!.textContent ?? "", /^补齐后进入待受理$/);
     assert.equal(document.querySelector(".hs-queue-head .hs-view-switch")?.getAttribute("role"), "group");
     assert.match(rows[1].querySelector(".hs-queue-reason")!.textContent ?? "", /HubSpot 阶段恢复为规划中或执行中后自动处理/);
@@ -1555,11 +1593,11 @@ describe("plan v3 · completing staged Projects, company review and company sett
   it("keeps the dismiss dialog open and names the refusal when the Project changed meanwhile", async () => {
     routes["POST /api/integrations/hubspot/project-links/pl1/dismiss"] = () => ({ status: 409, body: { error: "The Ticket or local record changed. Reload and review.", code: "HUBSPOT_CONFLICT" } });
     await render(panel([staged()]));
-    await click("不在 AIGC 处理");
+    await click("忽略");
     await setValue(dialog()!.querySelector<HTMLTextAreaElement>("textarea")!, "重复");
-    await click("确认移出");
+    await click("确认忽略");
     assert.ok(dialog(), "the dialog stays open");
-    assert.match(dialog()!.textContent ?? "", /没有移出/);
+    assert.match(dialog()!.textContent ?? "", /没有忽略/);
     assert.match(dialog()!.textContent ?? "", /HubSpot 或本地资料刚变过，请刷新后再试。/);
   });
 
