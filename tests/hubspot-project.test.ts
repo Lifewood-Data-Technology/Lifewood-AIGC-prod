@@ -291,12 +291,14 @@ test("Project polling ingests each page and advances its own cursor only after t
 // ---- S1 UI + S2 acceptance binding (spec §9.4) ----
 import {acceptedHubSpotScope} from "../db/hubspot-workflow.ts";
 
-function acceptanceDb(link:Row|null,taken=false) {
+function acceptanceDb(link:Row|null,taken=false,bound=false) {
   const writes:unknown[][]=[];
   const c={async execute(statement:string,args:unknown[]=[]) {
     if(statement===sql.L07) return [[]];
     if(statement===psql.P08) return [link && link.request_id===args[0] ? [link] : []];
-    if(statement.startsWith("SELECT id FROM hubspot_project_links WHERE project_id=?")) return [taken ? [{id:"other"}] : []];
+    if(statement===psql.P69 || statement===psql.P70) return [bound?[{connection_id:"conn",project_id:args[0],project_link_id:"many"}]:[]];
+    if(statement===psql.P06) return [[{id:"many",connection_id:"conn",binding_model:"shared",project_id:null}]];
+    if(statement===psql.P14) return [taken ? [{id:"other"}] : []];
     if(statement===psql.P09) {
       writes.push(args);
       if(!link || link.id!==args[1] || link.revision!==args[2] || link.project_id) return [{affectedRows:0}];
@@ -309,6 +311,15 @@ function acceptanceDb(link:Row|null,taken=false) {
 }
 const acceptedLink=(stage:keyof typeof hubspotProjectStageIds="Planning"):Row=>({id:"pl",request_id:"req",project_id:null,sync_state:"synced",revision:3,external_project_id:"5001",
   raw_snapshot_json:JSON.stringify({properties:{hs_pipeline_stage:hubspotProjectStageIds[stage]}})});
+
+test("acceptance refuses exclusive, shared and conflicting scopes as already linked",async()=>{
+  for(const [taken,bound] of [[true,false],[false,true],[true,true]]) {
+    const {c,writes}=acceptanceDb(acceptedLink(),taken,bound);
+    await assert.rejects(acceptedHubSpotScope(c,"req","project-1","hubspot_intake",undefined,undefined,2),
+      {status:409,message:"This project is already linked to a HubSpot Project."});
+    assert.deepEqual(writes,[]);
+  }
+});
 
 test("accepting a Project-sourced request binds the HubSpot Project to the new AIGC project once",async()=>{
   const link=acceptedLink(),{c}=acceptanceDb(link);
@@ -472,6 +483,57 @@ test("§9.17 a new Ticket is taken in only through a live parent Project, never 
   }
 });
 
+function ticketPoll() {
+  const writes:string[]=[],links:Row[]=[];
+  const ticket=(id:string):HubSpotTicket=>({id,portalId:"700",archived:false,primaryCompanyId:"77",projectIds:["5001"],
+    properties:{hs_pipeline:"31",hs_pipeline_stage:hubspotStageIds["In Progress"],hs_lastmodifieddate:modified,service_type:"video_generation"}});
+  const ledger={connection_id:"conn",client_id:"client",confirmed_company_id:"77",external_project_id:"5001"};
+  const shared={...ledger,id:"many",binding_model:"shared",project_id:null,raw_snapshot_json:'{"ticketIds":["9004"]}'};
+  for(const [id,project_id] of [["9001","both"],["9002","shared"],["9003","exclusive"]])
+    links.push({id,project_id,connection_id:"conn",external_object_id:id,client_id:"client",sync_state:"synced",revision:1,
+      intake_flags_json:"[]",raw_snapshot_json:JSON.stringify(ticket(id)),hs_merged_object_ids:"[]",remote_modified_ms:0});
+  const c={async execute(q:string,a:unknown[]=[]) {
+    if(q===sql.C01) return [[{id:"conn",mode:"readonly_poll",portal_id:"700",pipeline_id:"31",lease_owner:"lease",lease_until_ms:now+60000}]];
+    if(q===sql.K01) return [[{now_ms:now}]];
+    if(q===sql.L01) return [links.filter(l=>l.id===a[2]).map(l=>({link_id:l.id}))];
+    if(q===sql.L02) return [links.filter(l=>l.id===a[0])];
+    if(q===sql.B07) return [[{id:a[0],client_id:"client"}]];
+    if(q===psql.P69 || q===psql.P70) return [a[0]==="exclusive"?[]:[{project_id:a[0],project_link_id:"many",connection_id:"conn"}]];
+    if(q===psql.P14) return [a[0]==="shared"?[]:[{...ledger,id:"one",binding_model:"exclusive",project_id:a[0]}]];
+    if(q===psql.P06) return [a[0]==="many"?[shared]:[]];
+    if(q===psql.P27) return [a[0]===shared.connection_id && JSON.parse(shared.raw_snapshot_json).ticketIds.includes(a[1])?[shared]:[]];
+    if(q.startsWith("SELECT")) return [[]];
+    writes.push(q);
+    if(q===sql.L05) links.push({id:a[0],sync_state:a[8],intake_flags_json:a[11],revision:1});
+    if(q===sql.L06) Object.assign(links.find(l=>l.id===a[16])!,{sync_state:a[6],intake_flags_json:a[10]});
+    return [{affectedRows:1}];
+  }} as unknown as PoolConnection;
+  const db={transaction:<T>(fn:(conn:PoolConnection)=>Promise<T>)=>fn(c)};
+  return {c,writes,links,ingest:(id:string,projectIds=["5001"])=>ingestHubSpotTicket(db,config,"lease",{...ticket(id),projectIds})};
+}
+
+test("poll ignores conflicting scope without writes then checks confirmed company and Project in both shapes",async()=>{
+  const {writes,ingest,links}=ticketPoll();
+  assert.equal(await ingest("9001"),"ignored_scope");
+  assert.deepEqual(writes,[]);
+  for(const id of ["9002","9003"]) {
+    assert.equal(await ingest(id),"applied");
+    assert.equal(links.find(l=>l.id===id)!.sync_state,"synced");
+    assert.equal(await ingest(id,["other"]),"conflict");
+    assert.match(String(links.find(l=>l.id===id)!.intake_flags_json),/ownership_changed/);
+  }
+});
+
+test("P27 stages a shared Project Ticket as bind_candidate",async()=>{
+  assert.match(psql.P27,/\(project_id IS NOT NULL OR binding_model='shared'\)/);
+  const {ingest,links}=ticketPoll();
+  assert.equal(await ingest("9004"),"applied");
+  const staged=links.at(-1)!;
+  assert.equal(staged.sync_state,"staging");
+  assert.match(String(staged.intake_flags_json),/bind_candidate/);
+  assert.doesNotMatch(String(staged.intake_flags_json),/awaiting_project/);
+});
+
 test("an unknown Project association keeps an earlier ownership change, so moved content stays hidden",async()=>{
   const link:Record<string,unknown>={id:"tl",connection_id:"conn",external_object_id:"9001",client_id:"client",request_id:null,project_id:"p1",language_project_id:"t-1",
     binding_mode:"manual_bind",sync_state:"pending_review",intake_flags_json:JSON.stringify(["ownership_changed"]),raw_snapshot_json:JSON.stringify({id:"9001",properties:{subject:"Old"}}),
@@ -516,6 +578,36 @@ test("UAT S2: the workspace sync token covers HubSpot links of visible customers
   const body=source.slice(source.indexOf("export async function getWorkspaceSyncState"),source.indexOf("function safePart"));
   assert.match(body,/FROM hubspot_project_links UNION ALL SELECT 't' AS kind, client_id, revision FROM hubspot_object_links\) h JOIN clients c ON c\.id = h\.client_id WHERE \$\{clients\.sql\}`\)\.bind\(\.\.\.clients\.values\)/);
   assert.match(body,/firstRow\(hubspotResult\)/);
+});
+
+test("a recycled shared ticket can prove it moved with the Project but stays hidden until company review",async()=>{
+  const t:HubSpotTicket={id:"9001",portalId:"700",archived:false,primaryCompanyId:"23",projectIds:["5001"],properties:{
+    hs_pipeline:"31",hs_pipeline_stage:hubspotStageIds["In Progress"],hs_lastmodifieddate:modified,hs_merged_object_ids:"",subject:"Moved",service_type:"video_generation"}};
+  const target={id:"pl",connection_id:"conn",client_id:"client",binding_model:"shared",external_project_id:"5001",confirmed_company_id:"22",
+    sync_state:"pending_review",intake_flags_json:'["ownership_changed"]',raw_snapshot_json:'{"primaryCompanyId":"23"}'};
+  const link={id:"tl",connection_id:"conn",external_object_id:"9001",client_id:"client",project_id:"p1",language_project_id:"t-1",sync_state:"paused_recycled",
+    intake_flags_json:"[]",raw_snapshot_json:'{"primaryCompanyId":"22","properties":{}}',revision:3,head_sequence_no:null,remote_modified_ms:0};
+  const tx={async execute(statement:string,args:unknown[]){
+    if(statement===sql.C01)return [[{id:"conn",mode:"readonly_poll",portal_id:"700",pipeline_id:"31",lease_owner:"lease",lease_until_ms:now+60000}]];
+    if(statement===sql.K01)return [[{now_ms:now}]];
+    if(statement===sql.L01)return [[{link_id:"tl",alias_kind:"primary"}]];
+    if(statement===sql.L02)return [[{...link}]];
+    if(statement===sql.B07)return [[{id:"p1",client_id:"client"}]];
+    if(statement===sql.B06)return [[{id:"client",owner_email:"sales"}]];
+    if(statement===psql.P69||statement===psql.P70)return [[{project_link_id:"pl",connection_id:"conn"}]];
+    if(statement===psql.P06)return [[target]];
+    if(statement.startsWith("SELECT"))return [[]];
+    if(statement===sql.L06)Object.assign(link,{sync_state:args[6],raw_snapshot_json:args[8],intake_flags_json:args[10]});
+    return [{affectedRows:1}];
+  }} as unknown as PoolConnection;
+  const ingest=()=>ingestHubSpotTicket({transaction:<T>(fn:(c:PoolConnection)=>Promise<T>)=>fn(tx)},{...config,companyClients:{"23":"client"}},"lease",t);
+  target.sync_state="paused_recycled";
+  assert.equal(await ingest(),"ignored_scope");
+  target.sync_state="pending_review";
+  await ingest();
+  assert.equal(JSON.parse(link.raw_snapshot_json).primaryCompanyId,"23");
+  assert.ok(JSON.parse(link.intake_flags_json).includes("ownership_changed"));
+  assert.notEqual(link.sync_state,"synced");
 });
 
 test("UAT S2-B3: a bind-time delivered_before_link notice survives later reads until the Ticket is Completed in HubSpot",async()=>{

@@ -6,6 +6,18 @@ import {explorerIndexes, verifyExplorerIndexes} from './explorer-indexes.mjs';
 export function schemaForVersion(version=currentSchemaVersion) {
  if (!migrationNames.some(name => name.slice(0, 4) === version)) throw Error('Unknown schema version');
  const schema=structuredClone(snapshot);
+ if (version < '0022') delete schema.tables.hubspot_link_operations;
+ if (version < '0021') {
+  const checks=schema.tables.hubspot_sync_jobs.checkConstraints;
+  delete checks.ck_hs_job_operation;
+  checks.hubspot_sync_jobs_chk_6={name:'hubspot_sync_jobs_chk_6',value:"operation IN ('create','patch','note')"};
+ }
+ if (version < '0020') {
+  delete schema.tables.hubspot_project_bindings;
+  const projects=schema.tables.hubspot_project_links;
+  for (const name of ['binding_model','baseline_ticket_ids','complete_requested_by','complete_request_json']) delete projects.columns[name];
+  for (const name of ['ck_hs_project_baseline','ck_hs_project_close_req','ck_hs_project_model']) delete projects.checkConstraints[name];
+ }
  if (version < '0019') delete schema.tables.language_projects.columns.production_start_date;
  if (version < '0018' && schema.tables.hubspot_project_links) {
   delete schema.tables.hubspot_company_clients;

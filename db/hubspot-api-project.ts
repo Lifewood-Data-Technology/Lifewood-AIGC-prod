@@ -1,32 +1,59 @@
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { env } from "../runtime/node-environment";
 import { hubspotProjectSql as psql } from "./hubspot-project-sql";
-import { dateInstant, hsConnection, hsNow, hsRows, one, type HubSpotConfig, type HubSpotDatabase } from "./hubspot-integration";
+import { dateInstant, hsConnection, hsNow, hsRows, one, validHubSpotId, type HubSpotConfig, type HubSpotDatabase } from "./hubspot-integration";
 import { hubspotSql as sql } from "./hubspot-sql";
-import { hashHubSpotProject, pendingProjectTickets, safeProject, verifiedProjectIntake, type HubSpotProject } from "./hubspot-project";
-import { activeProject, audit, conflict, forbidden, hidden, invalidField, recheck, type Actor } from "./hubspot-api-access";
+import { boundCreates, hashHubSpotProject, pendingProjectTickets, safeProject, ticketOwnership, ticketShown, verifiedProjectIntake, type HubSpotProject } from "./hubspot-project";
+import { activeProject, audit, conflict, forbidden, hidden, invalidField, recheck, sharedProjectPm, type Actor } from "./hubspot-api-access";
 import { PublicError } from "../lib/security-controls";
+import { sharedTicketGroups } from "./hubspot-api-bindings";
+import { hubspotTicketOverflowFlag } from "../lib/hubspot-contract";
 
 /** D-SYNC-1 §9.11 (S2): the project's PM confirms that the remaining existing HubSpot Tickets need no link. Exactly the
- * Tickets pending at that revision are released; a Ticket added later gates creation again. Idempotent. */
+ * Tickets pending at that revision are released; a Ticket added later gates creation again. Idempotent.
+ * Many-to-one Spec §10 (T4.5): on a HubSpot Project shared by several AIGC projects, the PM of any linked project sets aside
+ * the Tickets that appeared after the first link, all of them or the ones named in `ticketIds`. Naming Tickets is for a
+ * shared Project only: a one-to-one link takes the request it always took. While a create of a linked project was sent and
+ * its Ticket is not known yet, nothing is set aside: a Ticket that has just appeared may be that one. */
 export async function releaseExistingTickets(actor:Actor,linkId:string,input:Record<string,unknown>,db:HubSpotDatabase=env.DB) {
   if(actor.role!=="project") throw forbidden();
-  const revision=input.revision;
+  const revision=input.revision,only=input.ticketIds;
   if(typeof revision!=="number" || !Number.isSafeInteger(revision) || revision<1) throw invalidField();
+  if(only!==undefined && (!Array.isArray(only) || !only.length || only.length>100 || !only.every(validHubSpotId) || new Set(only).size!==only.length)) throw invalidField();
   return db.transaction(async c=>{
     await recheck(c,actor);
     const [[link]]=await c.execute<RowDataPacket[]>(psql.P06,[linkId]);
-    if(!link || !link.project_id) throw hidden();
-    await activeProject(c,actor,String(link.project_id),null);
-    const pending:string[]=[];
+    const shared=link?.binding_model==="shared";
+    if(!link || (!shared && !link.project_id)) throw hidden();
+    if(shared) await sharedProjectPm(c,actor,String(link.id));
+    else await activeProject(c,actor,String(link.project_id),null);
+    if(only && !shared) throw invalidField();
+    const waiting:string[]=[];
+    if(shared) {
+      const flags:string[]=JSON.parse(String(link.intake_flags_json || "[]"));
+      if(link.sync_state!=="synced" || flags.includes(hubspotTicketOverflowFlag) || flags.includes("ownership_changed")) throw conflict();
+      const groups=await sharedTicketGroups(c,link);
+      if(groups.unsettled && groups.added.length)
+        throw new PublicError("A Ticket create was sent and its result is not known yet. Try again once it is settled.",409,"HUBSPOT_RELEASE_OPEN_WRITES");
+      waiting.push(...groups.added);
+    }
     // A Ticket an open AIGC create already received is that create's, not a manual Ticket to release.
-    for(const id of await pendingProjectTickets(c,link)) if(!(await hsRows(c,psql.P43,id)).length) pending.push(id);
+    else for(const id of await pendingProjectTickets(c,link)) if(!(await hsRows(c,psql.P43,id)).length) waiting.push(id);
+    // A named Ticket that is not waiting (already linked, set aside, or no longer listed): the page is out of date.
+    if(only && (only as string[]).some(id=>!waiting.includes(id))) throw conflict();
+    const pending=only ? only as string[] : waiting;
     if(!pending.length) return {linkId:link.id,revision:Number(link.revision),released:[] as string[]};
     if(Number(link.revision)!==revision || link.sync_state!=="synced") throw conflict();
     const released=[...new Set([...JSON.parse(String(link.released_ticket_ids||"[]")) as string[],...pending])].sort();
     one((await c.execute<ResultSetHeader>(psql.P34,[JSON.stringify(released),link.id,link.revision]))[0]);
     await audit(c,actor,"hubspot.project.release_tickets",String(link.id),{projectId:link.project_id,externalProjectId:link.external_project_id,released:pending});
-    return {linkId:link.id,revision:Number(link.revision)+1,released:pending};
+    if(shared) return {linkId:link.id,revision:Number(link.revision)+1,released:pending};
+    // Codex review 4 (N02): all of them are released and recorded, and the answer names only what the summary names: a
+    // Ticket of another project linked many-to-one, or one whose owner is not settled, is counted.
+    const ownership=await ticketOwnership(c,String(link.connection_id),pending,await boundCreates(c,String(link.connection_id)));
+    const shown=(as:string)=>pending.filter(id=>ticketShown(ownership,link.project_id,id)===as);
+    const elsewhere=shown("elsewhere").length,unsettled=shown("unsettled").length;
+    return {linkId:link.id,revision:Number(link.revision)+1,released:shown("named"),...(elsewhere ? {releasedElsewhere:elsewhere} : {}),...(unsettled ? {releasedUnsettled:unsettled} : {})};
   });
 }
 
@@ -143,7 +170,10 @@ export async function acknowledgeProjectReview(actor:Actor,linkId:string,input:R
     const [[link]]=await c.execute<RowDataPacket[]>(psql.P06,[linkId]);
     if(!link) throw hidden();
     const [request]=link.request_id ? await hsRows(c,sql.B01,link.request_id) : [];
-    if(link.project_id) await activeProject(c,actor,String(link.project_id),null);
+    // Many-to-one Spec §5: a shared Project is acknowledged by the PM of any linked project, and stays linked.
+    const shared=link.binding_model==="shared";
+    if(shared) await sharedProjectPm(c,actor,String(link.id));
+    else if(link.project_id) await activeProject(c,actor,String(link.project_id),null);
     else if(request) { if(request.pm_email!=null && request.pm_email!==actor.email) throw hidden(); }
     else if(link.request_id) throw hidden();
     if(link.sync_state!=="pending_review") {
@@ -160,7 +190,7 @@ export async function acknowledgeProjectReview(actor:Actor,linkId:string,input:R
     if(flags.includes("ownership_changed") || flags.includes("local_request_missing")) throw conflict();
     if(Number(link.revision)!==revision) throw conflict();
     const remaining=flags.filter(flag=>!acknowledgeable.has(flag));
-    const state=flags.includes("legacy_ticket_intake") && !request && !link.project_id ? "history_only" : request || link.project_id ? "synced" : "staging";
+    const state=shared ? "synced" : flags.includes("legacy_ticket_intake") && !request && !link.project_id ? "history_only" : request || link.project_id ? "synced" : "staging";
     one((await c.execute<ResultSetHeader>(psql.P40,[JSON.stringify(remaining),state,null,request ? Number(request.revision) : link.base_request_revision ?? null,
       request ? Number(request.plan_version) : link.base_plan_version ?? null,link.id,link.revision]))[0]);
     await audit(c,actor,"hubspot.project.acknowledge_review",String(link.id),{cleared:flags.filter(flag=>acknowledgeable.has(flag)),syncState:state});

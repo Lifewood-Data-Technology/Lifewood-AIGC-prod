@@ -21,6 +21,9 @@ export const repo=fileURLToPath(new URL('../../',import.meta.url));
 export const roles={pm:'project',sales:'client',editor:'production',qc:'quality',admin:'system',outsider:'client',courier:'client'};
 export const email=role=>`${role}@example.test`;
 export const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+/** The settings a recovery rehearsal may change on a restart (`h.start(publicIngress,overrides)`): switches only, never a secret. */
+const startOverrideKeys=new Set(['HUBSPOT_SHARED_BINDING_ENABLED','HUBSPOT_SHARED_TICKET_ENABLED','HUBSPOT_TICKET_UPDATE_ENABLED',
+ 'HUBSPOT_PROJECT_INTAKE_MODE','HUBSPOT_INTAKE_UNIT','HUBSPOT_PROJECT_INTAKE_SINCE','HUBSPOT_CREATE_ENABLED','HUBSPOT_NOTE_ENABLED']);
 export async function eventually(check,label,timeout=30000) {
  for(const end=Date.now()+timeout;Date.now()<end;){const value=await check();if(value)return value;await delay(200);}
  throw Error(`Timeout: ${label}`);
@@ -43,8 +46,11 @@ export function reportFailure(label,error) {
  process.exitCode=1;
 }
 
-export async function withHubSpotHarness(run,{expectedChecks}={}) {
+/** `settings` adds or replaces the application's HubSpot settings for one suite (the Project suite turns the Project intake on). */
+export async function withHubSpotHarness(run,{expectedChecks,settings={}}={}) {
  ownedArguments();
+ // A suite may set the application's HubSpot settings only: never the run's isolation, credentials or routing.
+ for(const key of Object.keys(settings))if(!/^HUBSPOT_[A-Z0-9_]+$/.test(key)||['HUBSPOT_ACCESS_TOKEN','HUBSPOT_WEBHOOK_SECRET','HUBSPOT_BIND_HMAC_KEY'].includes(key))throw Error('Suite setting not allowed: '+key);
  const root=join(repo,'tmp','hubspot-owned');
  // skipped counts explicit h.skip() calls; nothing in this suite may be skipped, so PASS requires zero.
  const report={checks:[],skipped:0,skippedChecks:[],currentStep:'harness setup',realHubSpotOutbound:null,egress:null};
@@ -107,20 +113,23 @@ export async function withHubSpotHarness(run,{expectedChecks}={}) {
    HUBSPOT_TIME_ZONE:'Asia/Singapore',HUBSPOT_SOURCE_ID:fixtureIdentity.source,HUBSPOT_ACCESS_TOKEN:'isolated-no-remote-credential',
    HUBSPOT_WEBHOOK_MODE:'v3',HUBSPOT_WEBHOOK_SECRET:webhookSecret,HUBSPOT_BIND_HMAC_KEY:randomBytes(32).toString('hex'),
    HUBSPOT_COMPANY_CLIENTS:JSON.stringify({'22':'hs-client'}),HUBSPOT_OWNER_EMAILS:JSON.stringify({'91':email('sales')}),
-   HUBSPOT_CREATE_ENABLED:'0',HUBSPOT_UNIQUE_REQUEST_ID_VERIFIED:'0',HUBSPOT_NOTE_ENABLED:'0'};
+   HUBSPOT_CREATE_ENABLED:'0',HUBSPOT_UNIQUE_REQUEST_ID_VERIFIED:'0',HUBSPOT_NOTE_ENABLED:'0',...settings};
   const h={db,fake,report,artifacts,password,paths,values,origin:null,publicOrigin:'https://hubspot-isolated.example.test',
    step(name){assertRunning();report.currentStep=name;},
    check(name){assertRunning();report.checks.push(name);console.log('PASS '+name);},
    skip(name){report.skipped++;report.skippedChecks.push(name);console.log('SKIP '+name);},
    async rows(sql,args=[]){assertRunning();return (await db.execute(sql,args))[0];},
-   async start(publicIngress=false){
+   /** `overrides`: HubSpot settings for this start only (a recovery rehearsal restarts the same build with flags off).
+    * Only the switches a rehearsal changes are accepted, so no secret can be passed this way (release review 2026-12-16). */
+   async start(publicIngress=false,overrides={}){
+    for(const key of Object.keys(overrides))if(!startOverrideKeys.has(key))throw Error('Start override not allowed: '+key);
     const port=await freePort([Number(values.MYSQL_PORT)]),server=join(repo,'dist-mysql','launcher','server.mjs');
     assert.ok(existsSync(server),'Build first');
     if(publicIngress)writeFileSync(publicEnv,readFileSync(paths.env,'utf8').trimEnd()+`\nLIFEWOOD_PUBLIC_ORIGIN=${h.publicOrigin}\nLIFEWOOD_PUBLIC_PROXY_TOKEN=${proxy}\n`,{mode:0o600});
     // `--import` takes a module URL: a Windows path such as D:\... would parse as scheme "d:".
     const child=spawn(process.execPath,['--import',new URL('./egress-guard.mjs',import.meta.url).href,
      '--import',new URL('./hubspot-preload.mjs',import.meta.url).href,server],{cwd:repo,windowsHide:true,
-     env:childEnv({...env,PORT:String(port),HUBSPOT_ENABLED:publicIngress?'0':'1',...(publicIngress?{LIFEWOOD_ENV_FILE:publicEnv}:{})},process.env,{test:false}),stdio:['ignore','pipe','pipe']});
+     env:childEnv({...env,...overrides,PORT:String(port),HUBSPOT_ENABLED:publicIngress?'0':'1',...(publicIngress?{LIFEWOOD_ENV_FILE:publicEnv}:{})},process.env,{test:false}),stdio:['ignore','pipe','pipe']});
     children.push(child);let exited=false;child.once('exit',()=>{exited=true;});child.once('error',()=>{exited=true;});
     // Application output stays in the owned run directory (it can contain synthetic identities and
     // signed storage URLs); only a sanitized tail is copied to the artifacts when the run fails.
@@ -130,6 +139,18 @@ export async function withHubSpotHarness(run,{expectedChecks}={}) {
     await eventually(async()=>{assert.ok(!exited,'Built app exited (sanitized log tail kept with the report)');try{return (await fetch(origin+'/api/session',{signal:AbortSignal.timeout(1500)})).status===401||publicIngress&&await fetch(origin,{signal:AbortSignal.timeout(1500)}).then(r=>r.status===400||r.status===403);}catch{return false;}},'built app readiness',60000);
     if(!publicIngress)h.origin=origin;
     return {origin,port};
+   },
+   /** Stops the apps this run started, as teardown does, so the same database can be served again with other settings. */
+   async stopApp(){
+    for(const child of children){
+     if(!child.pid||child.exitCode!==null||child.signalCode!==null)continue;
+     await new Promise((resolve,reject)=>{
+      const done=()=>{clearTimeout(timer);resolve();};
+      const timer=setTimeout(()=>{child.removeListener('exit',done);reject(Error('Owned app did not stop'));},10000);
+      child.once('exit',done);child.kill('SIGTERM');
+     });
+    }
+    h.origin=null;
    },
    async login(role){
     const proof=randomBytes(32).toString('hex'),headers={'content-type':'application/json','x-lifewood-tab':proof,origin:h.origin};
@@ -248,15 +269,17 @@ export async function intake(h) {
  return {actors,request};
 }
 
-export async function accept(h,actors,request) {
- h.step('PM accept whole-project scope');
+export async function accept(h,actors,request,{taskScope=false}={}) {
+ const label=taskScope?'PM accept single-task scope':'PM accept whole-project scope';
+ h.step(label);
  const videos=JSON.stringify([{code:'V1',name:'Aurora film',languages:['en-US'],requirements:'Create the agreed film',dueDate:request.due_date,priority:'standard'}]);
- const payload={requestId:request.id,expectedRevision:request.revision,expectedPlanVersion:request.plan_version,projectDueDate:request.due_date,videos,hubspotScope:'project'};
+ const payload={requestId:request.id,expectedRevision:request.revision,expectedPlanVersion:request.plan_version,projectDueDate:request.due_date,videos,...(taskScope?{}:{hubspotScope:'project'})};
  const denied=await actors.editor.send('/api/workflow',{action:'project.request.accept',payload});assert.ok(denied.status>=400);
  await h.action(actors.pm,'project.request.accept',payload);
- const [link]=await h.rows('SELECT * FROM hubspot_object_links WHERE request_id=?',[request.id]);assert.ok(link.project_id);assert.equal(link.language_project_id,null);
+ const [link]=await h.rows('SELECT * FROM hubspot_object_links WHERE request_id=?',[request.id]);assert.ok(link.project_id);
  const tasks=await h.rows('SELECT * FROM language_projects WHERE project_id=?',[link.project_id]);assert.equal(tasks.length,1);assert.equal(tasks[0].language_code,'en-US');
- h.check('PM accept whole-project scope and create language task');return {link,task:tasks[0]};
+ assert.equal(link.language_project_id,taskScope?tasks[0].id:null);
+ h.check(label+' and create language task');return {link,task:tasks[0]};
 }
 
 export async function uploadFinal(h,actor,task) {
@@ -279,8 +302,7 @@ export async function uploadFinal(h,actor,task) {
  return {id,current_version_id:id};
 }
 
-export async function finishLifecycle(h,actors,scope,{lostResponse=false,readonly=false,deliveryOnly=false}={}) {
- const {task,link}=scope;
+export async function prepareCustomerPreview(h,actors,task) {
  h.step('assign editor and QC');
  await h.action(actors.pm,'project.language.assign',{languageProjectId:task.id,editorEmail:email('editor'),reviewerEmail:email('qc')});h.check('assign editor and QC');
  h.step('direct multipart upload');
@@ -295,6 +317,12 @@ export async function finishLifecycle(h,actors,scope,{lostResponse=false,readonl
  const checklist=JSON.stringify(Object.fromEntries(['content','visual','continuity','audio','copy','brand','technical','compliance'].map(k=>[k,'pass'])));
  await h.action(actors.qc,'quality.review',{fileId:file.current_version_id,result:'approved',comments:'All checks passed',checklist,issues:'[]'});
  const [ready]=await h.rows('SELECT status,revision FROM language_projects WHERE id=?',[task.id]);assert.equal(ready.status,'待客户预览');h.check('production submit and QC approval');
+ return {file,ready};
+}
+
+export async function finishLifecycle(h,actors,scope,{lostResponse=false,readonly=false,deliveryOnly=false,appliedUpdate=null}={}) {
+ const {task,link}=scope;
+ const {file,ready}=await prepareCustomerPreview(h,actors,task);
  await h.setMode(readonly?'readonly_poll':'controlled_bidirectional');
  // The signer is the project's Sales; the delivery-only variant hands this project to a Sales who
  // has delivery.manage but no requests.create while the customer stays owned by another Sales.
@@ -322,7 +350,8 @@ export async function finishLifecycle(h,actors,scope,{lostResponse=false,readonl
  const unchanged=async()=>{
   assert.equal((await h.rows('SELECT status,revision FROM language_projects WHERE id=?',[task.id]))[0].status,'待客户预览');
   assert.equal((await h.rows('SELECT COUNT(*) n FROM deliveries WHERE language_project_id=?',[task.id]))[0].n,0);
-  assert.equal((await h.rows('SELECT COUNT(*) n FROM hubspot_sync_jobs WHERE link_id=?',[link.id]))[0].n,0);
+  const jobs=await h.rows('SELECT sequence_no,operation,state FROM hubspot_sync_jobs WHERE link_id=?',[link.id]);
+  assert.deepEqual(jobs.map(j=>[Number(j.sequence_no),j.operation,j.state]),appliedUpdate===null?[]:[[appliedUpdate,'update','applied']]);
  };
  h.step('customer sign-off acceptance rules');
  const denied=await actors.editor.send('/api/workflow',{action:'project.deliver',payload:{fileId:file.current_version_id,acceptance_status:'Accepted'}});assert.ok(denied.status>=400);
@@ -343,8 +372,13 @@ export async function finishLifecycle(h,actors,scope,{lostResponse=false,readonl
  assert.equal((await h.rows('SELECT status FROM language_projects WHERE id=?',[task.id]))[0].status,'已交付');
  const [delivery]=await h.rows('SELECT id FROM deliveries WHERE language_project_id=?',[task.id]);assert.ok(delivery);
  if(!readonly){
-  const jobs=await h.rows('SELECT idempotency_key FROM hubspot_sync_jobs WHERE link_id=?',[link.id]);
+  const jobs=await h.rows('SELECT sequence_no,idempotency_key,operation,state FROM hubspot_sync_jobs WHERE link_id=? ORDER BY sequence_no',[link.id]);
+  if(appliedUpdate!==null) {
+   const update=jobs.shift();
+   assert.deepEqual([Number(update.sequence_no),update.operation,update.state],[appliedUpdate,'update','applied']);
+  }
   assert.equal(jobs.length,1,'HUBSPOT_CUSTOMER_CONFIRMATION_NO_OUTBOX: ordinary-ticket customer confirmation must enqueue the explicit Accepted completion');
+  assert.equal(jobs[0].operation,'patch');
   h.check('customer confirmation queues one Completed in the delivery transaction');
  }
  h.step(readonly?'readonly worker cycle':'Completed PATCH acknowledgement');

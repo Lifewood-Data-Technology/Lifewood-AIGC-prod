@@ -2,7 +2,7 @@ import {identifier, lex, matching, split} from '../../db/mysql/sql.ts';
 
 // MySQL prints additional grouping, charset introducers and "char charset" in metadata.
 // Preserve the operand tree and exact quoted literals, including the order of each hash tuple.
-function normalizedExpression(source) {
+export function normalizedExpression(source) {
   const input = String(source).replace(/_utf8mb4\\'([^']*)\\'/gi, "'$1'").replace(/\bcharacter\s+set\b/gi, 'charset');
   const tokens = lex(input).filter((token, i, all) =>
     !(token.kind === 'word' && /^_utf8mb4$/i.test(token.text) && all[i+1]?.kind === 'string'));
@@ -129,6 +129,30 @@ export async function verifyHubSpotRelationships(c, version = '0015') {
     ['company mapping references', `SELECT m.company_id id FROM hubspot_company_clients m LEFT JOIN hubspot_connections c ON c.id=m.connection_id
       LEFT JOIN clients k ON k.id=m.client_id WHERE c.id IS NULL OR (m.client_id IS NOT NULL AND k.id IS NULL)`],
     ['outbound primary', `SELECT client_id id FROM hubspot_company_clients WHERE outbound_primary=1 GROUP BY client_id HAVING COUNT(*)>1`]);
+  if (version >= '0020') checks.push(
+    ['binding references', `SELECT b.project_id id FROM hubspot_project_bindings b
+      LEFT JOIN projects p ON p.id=b.project_id LEFT JOIN hubspot_project_links l ON l.id=b.project_link_id
+      LEFT JOIN clients k ON k.id=b.client_id LEFT JOIN hubspot_connections c ON c.id=b.connection_id
+      WHERE p.id IS NULL OR l.id IS NULL OR k.id IS NULL OR c.id IS NULL OR l.binding_model<>'shared'
+      OR b.connection_id<>l.connection_id OR b.client_id<>p.client_id OR b.client_id<>l.client_id`],
+    ['double binding', `SELECT b.project_id id FROM hubspot_project_bindings b
+      JOIN hubspot_project_links l ON l.project_id=b.project_id`],
+    ['shared without binding', `SELECT l.id FROM hubspot_project_links l
+      LEFT JOIN hubspot_project_bindings b ON b.project_link_id=l.id
+      WHERE l.binding_model='shared' AND b.project_id IS NULL`],
+    ['deseret binding', `SELECT b.project_id id FROM hubspot_project_bindings b
+      JOIN deseret_project_links d ON d.id=b.project_id`]);
+  // 0022 (many-to-one design §6.5): an attempt's rows are of projects that exist, agree on everything the attempt is, and an
+  // open attempt has a row for every project it was opened for.
+  if (version >= '0022') checks.push(
+    ['link operation references', `SELECT o.operation_id id FROM hubspot_link_operations o LEFT JOIN projects p ON p.id=o.project_id
+      LEFT JOIN hubspot_connections c ON c.id=o.connection_id WHERE p.id IS NULL OR c.id IS NULL`],
+    ['link operation group', `SELECT operation_id id FROM hubspot_link_operations GROUP BY operation_id
+      HAVING COUNT(DISTINCT actor_email)>1 OR COUNT(DISTINCT project_link_id)>1 OR COUNT(DISTINCT connection_id)>1
+      OR COUNT(DISTINCT opened_ms)>1 OR COUNT(DISTINCT expires_ms)>1 OR COUNT(DISTINCT project_count)>1
+      OR COUNT(DISTINCT projects_digest)>1 OR COUNT(DISTINCT state)>1 OR COUNT(*)>MAX(project_count)`],
+    ['open link operation whole', `SELECT operation_id id FROM hubspot_link_operations WHERE state='open'
+      GROUP BY operation_id HAVING COUNT(*)<>MAX(project_count)`]);
   for (const [name,sql] of checks) {
     const [rows] = await c.query(sql+' LIMIT 10');
     if (rows.length) throw Error('HubSpot invariant '+name+': '+rows.map(row=>row.id).join(', '));

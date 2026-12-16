@@ -4,9 +4,11 @@ import { flushSync } from "react-dom";
 import { useDraftRisk } from "./useLocalDraft";
 
 /** Fields stay mounted between steps: no lost input and one final submission. */
-export default function ProjectFormDialog({ locale, title, basic, requirements, planning, saving, onSubmit, onClose, externalValue, edit = false, submitted = false, showVideoHelp = true }: {
+export default function ProjectFormDialog({ locale, title, basic, requirements, planning, saving, onSubmit, onClose, externalValue, edit = false, submitted = false, showVideoHelp = true, retryLabel }: {
   locale: "zh" | "en"; title: ReactNode; basic: ReactNode; requirements: ReactNode; planning: ReactNode;
   saving: boolean; onSubmit: (event: FormEvent<HTMLFormElement>) => void | Promise<void>; onClose: () => void; externalValue: string; edit?: boolean; submitted?: boolean; showVideoHelp?: boolean;
+  /** What the main button retries once the project exists; failed document uploads when not given. */
+  retryLabel?: string;
 }) {
   const zh = locale === "zh", [step, setStep] = useState(0), [dirty, setDirty] = useState(false);
   const [summary, setSummary] = useState({name:"",dueDate:"",requirements:""});
@@ -42,7 +44,7 @@ export default function ProjectFormDialog({ locale, title, basic, requirements, 
           <section data-form-step="2" hidden={step !== 2} className="modal-grid"><div className="full-field project-form-review"><strong>{summary.name}</strong><span>{zh ? "项目截止日期：" : "Project deadline: "}{summary.dueDate}</span><p>{summary.requirements}</p></div>{planning}{showVideoHelp && !submitted && <p className="full-field project-form-help">{zh ? "请核对视频名称、语言和截止日期。视频未单独指定截止日期时沿用项目日期。" : "Check video names, languages and deadlines. Videos without a separate deadline use the project deadline."}</p>}</section>
         </fieldset>
       </div>
-      <footer><button type="button" className="secondary-button" disabled={saving} onClick={close}>{zh ? "取消" : "Cancel"}</button><div>{step > 0 && !submitted && <button type="button" className="secondary-button" disabled={saving} onClick={() => setStep(step - 1)}>{zh ? "上一步" : "Back"}</button>}<button className="primary-button" type="submit" disabled={saving}>{saving ? zh ? "正在提交…" : "Submitting…" : submitted ? zh ? "重试失败文档" : "Retry failed uploads" : step < 2 ? zh ? "下一步" : "Next" : edit ? zh ? "确认重新提交" : "Confirm resubmission" : zh ? "确认创建项目" : "Create project"}</button></div></footer>
+      <footer><button type="button" className="secondary-button" disabled={saving} onClick={close}>{zh ? "取消" : "Cancel"}</button><div>{step > 0 && !submitted && <button type="button" className="secondary-button" disabled={saving} onClick={() => setStep(step - 1)}>{zh ? "上一步" : "Back"}</button>}<button className="primary-button" type="submit" disabled={saving}>{saving ? zh ? "正在提交…" : "Submitting…" : submitted ? retryLabel ?? (zh ? "重试失败文档" : "Retry failed uploads") : step < 2 ? zh ? "下一步" : "Next" : edit ? zh ? "确认重新提交" : "Confirm resubmission" : zh ? "确认创建项目" : "Create project"}</button></div></footer>
     </form>
   </dialog>;
 }

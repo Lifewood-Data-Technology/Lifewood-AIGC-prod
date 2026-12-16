@@ -222,6 +222,35 @@ describe("touchpoint A · diff and reconcile", () => {
     assert.match(dialog()!.textContent!, /没有待核对的在途写入/);
     assertHygiene("reconcile");
   });
+  it("N02-B (review 7): a create whose Ticket is another project's own: neither its number nor its content, why it cannot be confirmed here, and who resolves it", async () => {
+    const held = /HubSpot 为本次建单返回的工单，已由另一个 AIGC 项目或需求关联/;
+    routes["GET /api/integrations/hubspot/links/link-1/diff"] = () => ({ status: 200, body: diffDto({ base: {}, remote: {}, actions: [], heldElsewhere: "hidden" }) });
+    routes["GET /api/integrations/hubspot/links/link-1/uncertain"] = () => ({ status: 200, body: { heldElsewhere: "hidden",
+      items: [{ sequence: "9", operation: "create", dispatchedMs: 1764900000000, resultCode: "REMOTE_OUTCOME_UNKNOWN", remoteObjectId: null, heldElsewhere: "hidden" }] } });
+    routes["POST /api/integrations/hubspot/links/link-1/uncertain"] = () => ({ status: 200, body: { reconciled: 0 } });
+    await render(React.createElement(P.HubSpotLinkActions, { link: link({ syncState: "pending_review", actions: ["diff", "reconcile"] }), locale: "zh", refresh: noop }));
+    await click("核对差异");
+    assert.match(dialog()!.textContent!, held);
+    assert.match(dialog()!.textContent!, /这里不显示它的号码和内容。本次建单无法在这里确认，也不要重新创建；请联系 HubSpot 管理员处理。/);
+    assert.equal(dialog()!.querySelector("table"), null, "no columns of a Ticket that is not this create's");
+    assert.equal(button("确认裁决", dialog()!), undefined);
+    await click("关闭", dialog()!);
+    await click("核对写入结果");
+    assert.match(dialog()!.textContent!, held);
+    assert.match(dialog()!.textContent!, /外建工单.*已属于另一个项目/);
+    assert.equal(dialog()!.querySelector("details"), null, "no certificate of non-application for a create that HubSpot answered");
+    await click("只读对账", dialog()!);
+    const said = dialog()!.querySelector("[role=alert]")!.textContent!;
+    assert.match(said, /HubSpot 返回的工单已属于另一个项目，本次建单无法通过对账确认，也不能提交未生效证明；请联系 HubSpot 管理员处理。/);
+    assertHygiene("held elsewhere zh");
+    // Where the PM can see the project it belongs to, its content is shown, and it is still not this create's.
+    routes["GET /api/integrations/hubspot/links/link-1/diff"] = () => ({ status: 200, body: diffDto({ actions: [], heldElsewhere: "visible" }) });
+    await click("关闭", dialog()!);
+    await click("核对差异");
+    assert.match(dialog()!.textContent!, held);
+    assert.doesNotMatch(dialog()!.textContent!, /这里不显示/);
+    assert.ok(dialog()!.querySelector("table"));
+  });
 });
 
 describe("request intake list and sales entry", () => {
@@ -688,6 +717,50 @@ describe("touchpoint D · historical binding", () => {
       languages: tasks.map(task => task.id === "lp-1" ? { ...task, status: "已交付" } : task), locale: "zh", refresh: noop, accountEmail: "pm@example.test" })));
     await flush();
     assert.equal(button("收起")?.getAttribute("aria-expanded"), "true", "a delivered task with its ticket still open");
+  });
+  it("N02: waiting Tickets of other AIGC projects are counted and never named, and still ask for a person", async () => {
+    type PL = import("../lib/hubspot-contract.ts").HubSpotProjectLinkSummary;
+    const source = (patch: Partial<PL> = {}) => ({ id: "pl1", externalProjectId: "9007", requestId: "r1", projectId: "p1", clientId: "c1", name: "Winter", stage: "Execution", syncState: "synced",
+      flags: [], externalDueDate: null, languages: null, ticketCount: 4, revision: 2, ticketIds: ["970000102"], pendingTicketIds: [], outbound: null, ...patch }) as PL;
+    const element = (projectLinks: PL[]) => React.createElement(P.HubSpotProjectLinks, {
+      summary: { ...summary({ actions: ["sync", "bind"], links: [link({ projectId: "p1", languageProjectId: "lp-1" })] }), projectLinks }, project, languages: tasks, locale: "zh", refresh: noop, accountEmail: "pm@example.test" });
+    const show = (projectLinks: PL[]) => render(element(projectLinks));
+    // One Ticket can be named; two more wait and belong to projects other people manage.
+    await show([source({ pendingTicketIds: ["970000999"], pendingElsewhere: 2 })]);
+    assert.equal(button("收起")?.getAttribute("aria-expanded"), "true");
+    assert.match(text(), /有 4 张存量工单，其中 3 张尚未关联。/, "what waits is what is named and what is only counted");
+    assert.match(text(), /尚未关联：#970000999。另有 2 张属于其他 AIGC 项目，不在此显示号码。请先用/);
+    // Collapsed, the same situation stays collapsed; one more Ticket waiting opens it again, also when it cannot be named.
+    await click("收起");
+    await React.act(async () => root.render(element([source({ pendingTicketIds: ["970000999"], pendingElsewhere: 2, revision: 3 })])));
+    await flush();
+    assert.equal(button("展开工单")?.getAttribute("aria-expanded"), "false", "the same situation stays as the person left it");
+    await React.act(async () => root.render(element([source({ pendingTicketIds: ["970000999"], pendingElsewhere: 3, ticketCount: 5, revision: 4 })])));
+    await flush();
+    assert.equal(button("收起")?.getAttribute("aria-expanded"), "true", "one more waiting Ticket of another project opens it again");
+    // None of them can be named: the project is still blocked, and the page still says so by itself.
+    await show([source({ pendingElsewhere: 2, ticketCount: 3 })]);
+    assert.equal(button("收起")?.getAttribute("aria-expanded"), "true", "it opens although no Ticket is named");
+    assert.match(text(), /有 3 张存量工单，其中 2 张尚未关联。这 2 张属于其他 AIGC 项目，不在此显示号码。请先用/);
+    assert.doesNotMatch(text(), /尚未关联：/);
+    // Without the count the notice is the one of before.
+    await show([source({ pendingTicketIds: ["970000999"], ticketCount: 2 })]);
+    assert.match(text(), /其中 1 张尚未关联。尚未关联：#970000999。请先用/);
+    assert.doesNotMatch(text(), /其他 AIGC 项目/);
+    // Codex review 4: a Ticket whose owner is not settled yet (a create of a project linked many-to-one was sent and knows
+    // nothing of its Ticket) is counted too, said as such, and still asks for a person.
+    await show([source({ pendingTicketIds: ["970000999"], pendingElsewhere: 1, pendingUnsettled: 2, ticketCount: 5 })]);
+    assert.equal(button("收起")?.getAttribute("aria-expanded"), "true");
+    assert.match(text(), /其中 4 张尚未关联。尚未关联：#970000999。另有 1 张属于其他 AIGC 项目，2 张的归属正在确认（有工单正在创建），不在此显示号码。请先用/);
+    await show([source({ pendingUnsettled: 2, ticketCount: 3 })]);
+    assert.equal(button("收起")?.getAttribute("aria-expanded"), "true", "it opens although no Ticket is named");
+    assert.match(text(), /其中 2 张尚未关联。这 2 张的归属正在确认（有工单正在创建），暂不显示号码。请先用/);
+    await show([source({ pendingElsewhere: 1, pendingUnsettled: 2, ticketCount: 3 })]);
+    assert.match(text(), /其中 3 张尚未关联。其中 1 张属于其他 AIGC 项目，2 张的归属正在确认（有工单正在创建），都不在此显示号码。请先用/);
+    await click("收起");
+    await React.act(async () => root.render(element([source({ pendingElsewhere: 1, pendingUnsettled: 3, ticketCount: 4, revision: 5 })])));
+    await flush();
+    assert.equal(button("收起")?.getAttribute("aria-expanded"), "true", "one more Ticket whose owner is not settled opens it again");
   });
   it("looks up before confirming, resets on change and sends the confirmation ticket", async () => {
     routes["POST /api/integrations/hubspot/bind/lookup"] = () => ({ status: 200, body: lookupBody });
@@ -1553,6 +1626,20 @@ describe("plan v3 · completing staged Projects, company review and company sett
     await click("确认忽略");
     assert.deepEqual(posted, { revision: 3, reason: "重复" });
     assert.match(dialog()!.textContent ?? "", /HubSpot 或本地资料刚变过，请刷新后再试。/);
+  });
+
+  it("keeps synced shared Projects out of both Project queues", () => {
+    const shared = { ...staged({ clientId: "client-1", syncState: "synced", flags: [], intake: undefined }), bindingModel: "shared" as const };
+    const queue = P.hubspotQueueView(panelSummary([shared]))!;
+    assert.deepEqual([queue.staged, queue.dismissed], [[], []]);
+  });
+
+  it("groups bind candidates in staging and Tickets waiting for a Project in awaiting", () => {
+    const candidate = link({ id: "a", syncState: "staging", flags: ["bind_candidate"] });
+    const awaiting = link({ id: "b", syncState: "staging", flags: ["awaiting_project"] });
+    const queue = P.hubspotQueueView({ ...panelSummary([]), links: [candidate, awaiting] })!;
+    assert.deepEqual(queue.groups.staging, [candidate]);
+    assert.deepEqual(queue.groups.awaiting, [awaiting]);
   });
 
   it("shows full counts, the status-bar reminder, and aligned action slots for rows without a main button", async () => {

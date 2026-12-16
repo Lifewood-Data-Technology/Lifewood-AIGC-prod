@@ -3,8 +3,8 @@ import { randomUUID } from "node:crypto";
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { hubspotSql as sql } from "./hubspot-sql.ts";
 import { hubspotProjectSql } from "./hubspot-project-sql.ts";
-import { hubspotProjectBusinessLines, hubspotProjectPropertyNames, hubspotProjectStageName, mapHubSpotProjectLanguage } from "../lib/hubspot-contract.ts";
-import { calendarDay, carryHubSpotDocuments, companyForLink, dateInstant, projectIntakeAllows, hsAudit, hsRows, hsWrite, one, ownedConnection, validHubSpotId, type HubSpotConfig, type HubSpotDatabase, type HubSpotHistoryEntry } from "./hubspot-integration.ts";
+import { hubspotProjectBusinessLines, hubspotProjectPropertyNames, hubspotProjectReviewFlags, hubspotProjectStageName, hubspotTicketOverflowFlag, mapHubSpotProjectLanguage } from "../lib/hubspot-contract.ts";
+import { calendarDay, carryHubSpotDocuments, companyForLink, dateInstant, ledgerIntake, projectIntakeAllows, hsAudit, hsRows, hsWrite, one, ownedConnection, validHubSpotId, type HubSpotConfig, type HubSpotDatabase, type HubSpotHistoryEntry } from "./hubspot-integration.ts";
 
 /** D-SYNC-1 (spec §9.3): a HubSpot Project read with its Primary company and associated Ticket IDs. */
 export interface HubSpotProject {
@@ -150,14 +150,17 @@ async function legacyTicketIntake(c:PoolConnection,connectionId:string,ticketIds
   return false;
 }
 /** Review reasons that stay until a person resolves them; stage and admission flags are recomputed on every read. */
-const stickyFlags=new Set(["legacy_ticket_intake","remote_changed_after_acceptance","remote_changed_after_planning","ownership_changed","external_stage_changed","local_request_missing","task_added_after_completion"]);
+const stickyFlags=hubspotProjectReviewFlags;
+export const ticketOverflowFlag=hubspotTicketOverflowFlag;
 /** One short transaction per Project (spec §3.1 item 1, §9.3). Never reads the network. */
 /** `seen` is the link revision the poll saw before it read the Project from HubSpot (null = no link yet). If a person set the
  * Project aside, restored or completed it while that read was in flight, the link has moved on and the read is dropped;
  * the next run reads it again (2026-12-11). */
 export async function ingestHubSpotProject(db:HubSpotDatabase,config:HubSpotConfig,owner:string,project:HubSpotProject,seen?:{revision:number|null}):Promise<ProjectIngestResult> {
   if(project.portalId!==config.portalId) throw Error("Unexpected HubSpot portal");
-  if(!validHubSpotId(project.id) || project.ticketIds.length>1000 || !project.ticketIds.every(validHubSpotId)) throw Error("Invalid HubSpot Project identity");
+  // An oversized Ticket list is reported the way the transport reports it, so the poll skips this one Project (design §5).
+  if(project.ticketIds.length>1000) throw Object.assign(Error("Too many HubSpot associations"),{associationOverflow:true});
+  if(!validHubSpotId(project.id) || !project.ticketIds.every(validHubSpotId)) throw Error("Invalid HubSpot Project identity");
   const mtime=dateInstant(project.properties.hs_lastmodifieddate);
   if(!Number.isFinite(mtime)) throw Error("Project modification time unavailable");
   const raw=safeProject(project),json=JSON.stringify(raw),hash=await hashHubSpotProject(project);
@@ -165,11 +168,16 @@ export async function ingestHubSpotProject(db:HubSpotDatabase,config:HubSpotConf
     const {conn,now}=await ownedConnection(c,config,owner),time=new Date(now).toISOString();
     const [link]=await hsRows(c,psql.P01,conn.id,project.id);
     if(seen && (link ? Number(link.revision) : null)!==seen.revision) return "ignored_scope";
+    // Many-to-one Spec §5: a Project shared by several AIGC projects is never a request and never loses its customer here;
+    // in ledger mode no Project becomes a request.
+    const shared=link?.binding_model==="shared",ledger=ledgerIntake(config);
     if(link && (Number(link.remote_modified_ms)>mtime || link.sync_state==="history_only")) return "ignored_scope";
     // A deleted business record keeps only its external ID (a tombstone); a recycled one resumes once its request is live again.
     // Round-3 review #10: resume only when the request or project is live again and its customer is active.
     if(link?.sync_state==="paused_recycled") {
-      const live=(link.request_id && (await hsRows(c,sql.B01,link.request_id)).length) || (link.project_id && (await hsRows(c,"SELECT id FROM projects WHERE id=? AND deleted_at IS NULL AND status NOT IN ('已暂停','已终止')",link.project_id)).length);
+      // A shared Project resumes while one of its linked AIGC projects is live.
+      const live=shared ? (await hsRows(c,psql.P75,link.id)).length
+        : (link.request_id && (await hsRows(c,sql.B01,link.request_id)).length) || (link.project_id && (await hsRows(c,"SELECT id FROM projects WHERE id=? AND deleted_at IS NULL AND status NOT IN ('已暂停','已终止')",link.project_id)).length);
       if(!live || !link.client_id || !(await hsRows(c,sql.B06,link.client_id)).length) return "ignored_scope";
     }
     const f=await verifiedProjectIntake(c,project,config,now,link);
@@ -177,9 +185,10 @@ export async function ingestHubSpotProject(db:HubSpotDatabase,config:HubSpotConf
     // Spec §9.17: outside the intake scope a new Project leaves no row at all; a stored link keeps syncing whatever the scope.
     if(!link && !projectIntakeAllows(config,project)) return "ignored_scope";
     if(!link) {
-      const legacy=f.scope==="intake" && await legacyTicketIntake(c,conn.id,project.ticketIds);
+      // Ledger mode records the Project and stops: nothing is created, so an old Ticket intake has nothing to collide with.
+      const legacy=!ledger && f.scope==="intake" && await legacyTicketIntake(c,conn.id,project.ticketIds);
       if(legacy) f.flags.push("legacy_ticket_intake");
-      const requestId=f.scope==="intake" && f.admissible && !legacy ? await createProjectRequest(c,f,time) : null;
+      const requestId=!ledger && f.scope==="intake" && f.admissible && !legacy ? await createProjectRequest(c,f,time) : null;
       const state=requestId ? "synced" : legacy ? "pending_review" : "staging";
       const linkId=randomUUID();
       one(await hsWrite(c,psql.P02,linkId,conn.id,project.id,requestId?f.client:null,requestId,state,json,JSON.stringify(f.flags),hash,mtime,requestId?1:null,requestId?0:null));
@@ -196,13 +205,19 @@ export async function ingestHubSpotProject(db:HubSpotDatabase,config:HubSpotConf
     const nameGained=typeof project.primaryCompanyName==="string" && project.primaryCompanyName!==(prior.primaryCompanyName ?? null);
     const snapshot=project.primaryCompanyName==null && prior.primaryCompanyName && prior.primaryCompanyId===project.primaryCompanyId
       ? JSON.stringify({...raw,primaryCompanyName:prior.primaryCompanyName}) : json;
-    if(!["staging","paused_recycled","pending_review"].includes(String(link.sync_state)) && archiveUnchanged && link.inbound_sync_hash && Buffer.from(link.inbound_sync_hash).equals(hash) && Number(link.remote_modified_ms)===mtime) return "ignored_echo";
+    // A row marked "Ticket list too long" is evaluated again by any complete read, so the mark goes even if nothing else moved.
+    const overflowMarked=(JSON.parse(link.intake_flags_json) as string[]).includes(ticketOverflowFlag);
+    if(!["staging","paused_recycled","pending_review"].includes(String(link.sync_state)) && !overflowMarked && archiveUnchanged && link.inbound_sync_hash && Buffer.from(link.inbound_sync_hash).equals(hash) && Number(link.remote_modified_ms)===mtime) return "ignored_echo";
     const [request]=link.request_id ? await hsRows(c,sql.B01,link.request_id) : [];
     let requestId:string|null=link.request_id ?? null,state=link.sync_state==="paused_recycled" ? (link.conflict_snapshot_json ? "pending_review" : "synced") : String(link.sync_state);
     let conflict=link.conflict_snapshot_json ? JSON.parse(link.conflict_snapshot_json) : null;
     let client=link.client_id ?? null,baseRevision=link.base_request_revision ?? null,basePlan=link.base_plan_version ?? null;
     // A company corrected back to the linked customer releases the ownership review (round-3 #11).
     const companyRestored=Boolean(link.client_id) && companyForLink(config,link,project.primaryCompanyId,link.client_id);
+    // A separate stage review can outlive the ownership hold. Its comparison must
+    // never show the last snapshot taken while another company owned the Project.
+    if(companyRestored && conflict && (JSON.parse(link.intake_flags_json) as string[]).includes("ownership_changed"))
+      conflict={...conflict,remote:raw};
     // Likewise a request that is live again (restored, or repaired) releases the missing-request review (2026-12-09 audit).
     f.flags.push(...(JSON.parse(link.intake_flags_json) as string[]).filter(flag=>stickyFlags.has(flag) &&
       !(flag==="ownership_changed" && companyRestored) && !(flag==="local_request_missing" && request)));
@@ -212,8 +227,17 @@ export async function ingestHubSpotProject(db:HubSpotDatabase,config:HubSpotConf
       conflict={...conflict,base:conflict?.base??prior,remote:raw};
     };
     // Round-3 #1: a new Primary company is an ownership change first, whatever else changed with it.
-    if(link.client_id && project.primaryCompanyId!==prior.primaryCompanyId && !companyForLink(config,link,project.primaryCompanyId,link.client_id)) review("ownership_changed");
-    if(link.project_id) {
+    // A shared Project is held to its confirmed company on every read, not to the previous snapshot: an archived Project is
+    // read without its companies (the transport does not ask for them), so the snapshot of an archived one says nothing
+    // about ownership, then or on the read after it is restored. While archived it is reviewed as archived, below.
+    if(shared ? !project.archived && !companyForLink(config,link,project.primaryCompanyId,link.client_id)
+      : link.client_id && project.primaryCompanyId!==prior.primaryCompanyId && !companyForLink(config,link,project.primaryCompanyId,link.client_id)) review("ownership_changed");
+    if(shared) {
+      // Design §5: a new name, due date or language, and the stages Completed, On Hold and Cancelled, only refresh the
+      // snapshot (the stage flags above say what HubSpot shows). An archived Project, or one moved out of the pipeline,
+      // needs a person; the row stays linked either way.
+      if(project.archived || project.properties.hs_pipeline!==(config.projectPipelineId ?? "")) review("external_stage_changed");
+    } else if(link.project_id) {
       // Accepted (S2): remote changes never overwrite the AIGC project. A state this application wrote itself (Deseret
       // creation, completion) is an echo; a new Primary company, a content change or an inactive stage needs review.
       const ours=Boolean(link.last_outbound_hash && Buffer.from(link.last_outbound_hash).equals(hash));
@@ -223,6 +247,8 @@ export async function ingestHubSpotProject(db:HubSpotDatabase,config:HubSpotConf
         review("external_stage_changed");
     } else if(!requestId) {
       if(state==="pending_review") {/* a legacy Ticket intake waits for a person */}
+      // Ledger mode: an unlinked row only gets its snapshot refreshed (it is linked from an AIGC project, design §6).
+      else if(ledger) {state="staging";client=null}
       else if(f.scope==="intake" && f.admissible) {
         if(await legacyTicketIntake(c,conn.id,project.ticketIds)) review("legacy_ticket_intake");
         else {requestId=await createProjectRequest(c,f,time);state="synced";client=f.client;baseRevision=1;basePlan=0}
@@ -244,7 +270,7 @@ export async function ingestHubSpotProject(db:HubSpotDatabase,config:HubSpotConf
       }
     }
     // A review with no remaining reason (a corrected company, a Project readable again) returns to normal sync.
-    if(state==="pending_review" && !f.flags.some(flag=>stickyFlags.has(flag)) && (link.project_id || (requestId && f.scope==="intake"))) {state="synced";conflict=null}
+    if(state==="pending_review" && !f.flags.some(flag=>stickyFlags.has(flag)) && (shared || link.project_id || (requestId && f.scope==="intake"))) {state="synced";conflict=null}
     const flagsJson=JSON.stringify([...new Set(f.flags)]);
     // Nothing changed (a reviewed or staged link re-evaluated to the same result): no write, no revision churn.
     if(state===link.sync_state && archiveUnchanged && !nameGained && flagsJson===link.intake_flags_json && client===(link.client_id??null) && requestId===(link.request_id??null) &&
@@ -255,9 +281,81 @@ export async function ingestHubSpotProject(db:HubSpotDatabase,config:HubSpotConf
     return state==="pending_review" ? "conflict" : state==="staging" ? "staged" : "applied";
   });
 }
+/** Every Ticket ID a create of ours that is still being confirmed has been told of: the ID HubSpot returned to it and,
+ * where the Ticket was read back and could not be claimed yet, that Ticket's own ID and the IDs merged into it (the
+ * aliases are only stored once the Ticket is claimed). */
+export function createKnownTicketIds(row:Readonly<Record<string,unknown>>):string[] {
+  let read:{id?:unknown;properties?:{hs_merged_object_ids?:unknown}}|undefined;
+  try {read=(JSON.parse(String(row.conflict_snapshot_json || "{}")) as {remote?:typeof read}).remote} catch {read=undefined}
+  const merged=typeof read?.properties?.hs_merged_object_ids==="string" ? read.properties.hs_merged_object_ids.split(";").map(id=>id.trim()) : [];
+  return [...new Set([row.remote_object_id,read?.id,...merged].filter(validHubSpotId))];
+}
+/** Round 7A (Codex reviews 5–6, N02): one Ticket is one Ticket by every ID AIGC recorded for it. For each of these IDs:
+ * the IDs of the Ticket link that holds it as an alias (the link's own and every one merged into it; the ID itself where
+ * no link holds it), and the links found (P115). One read for all of them. `owned`: the IDs held by a Ticket link that is
+ * a project's or a request's. Such a Ticket is theirs, by every ID it has, whatever a create still being confirmed says
+ * of it (decided 2026-12-15): who owns it says how it is told (P112), and it is in no create's claim. */
+export async function ticketAliases(c:NativeReader,connectionId:string,ids:string[]) {
+  const same=new Map<string,Set<string>>(ids.map(id=>[id,new Set([id])])),links=new Set<string>(),owned=new Set<string>();
+  if(ids.length) for(const row of (await c.execute<RowDataPacket[]>(hubspotProjectSql.P115,[JSON.stringify(ids),connectionId]))[0]) {
+    const id=String(row.claimed_id),set=same.get(id);
+    if(!set) continue;
+    if(row.project_id!=null || row.request_id!=null) {owned.add(id);continue;}
+    for(const other of [row.external_object_id,row.alias_id]) if(validHubSpotId(other)) set.add(other);
+    links.add(String(row.link_id));
+  }
+  return {ids:new Map([...same].filter(([id])=>!owned.has(id)).map(([id,set])=>[id,[...set]])),links,owned};
+}
+/** Round 7A (Codex reviews 3–5, N02): the creates of projects linked many-to-one that are still being confirmed (P113).
+ * `claimed`: every ID of the Ticket one of them was told of (by any ID AIGC recorded for it), with its projects; `links`:
+ * the Ticket links that hold one of those IDs. `unknown`: one of them was sent and knows nothing of its Ticket yet, so a
+ * Ticket nobody owns may be that one. */
+export async function boundCreates(c:NativeReader,connectionId:string) {
+  const direct=new Map<string,string[]>();
+  let unknown=false;
+  for(const row of (await c.execute<RowDataPacket[]>(hubspotProjectSql.P113,[connectionId]))[0]) {
+    const ids=createKnownTicketIds(row);
+    if(!ids.length && row.dispatched_ms!=null) unknown=true;
+    for(const id of ids) direct.set(id,[...(direct.get(id) ?? []),String(row.project_id)]);
+  }
+  const same=await ticketAliases(c,connectionId,[...direct.keys()]),claimed=new Map<string,string[]>();
+  for(const [id,projects] of direct) if(!same.owned.has(id))
+    for(const other of same.ids.get(id) ?? [id]) claimed.set(other,[...new Set([...(claimed.get(other) ?? []),...projects])]);
+  return {claimed,unknown,links:same.links};
+}
+/** Every ID of a Ticket that a create of ours, of any project, still being confirmed knows (by what HubSpot returned or
+ * what was read back of it), through every ID AIGC recorded for that Ticket (Codex review 5): never a Ticket to bind by hand. */
+export async function openCreateTickets(c:NativeReader,connectionId:string) {
+  const direct=new Set<string>();
+  for(const row of (await c.execute<RowDataPacket[]>(hubspotProjectSql.P100,[""]))[0]) for(const id of createKnownTicketIds(row)) direct.add(id);
+  return new Set([...(await ticketAliases(c,connectionId,[...direct])).ids.values()].flat());
+}
+export type TicketOwnership={bound:Map<string,string[]>;owned:Set<string>;unknown:boolean};
+/** Who owns the Tickets with these IDs, as far as AIGC can tell: `bound`, each one owned by a project linked many-to-one (by
+ * any ID the Ticket answers to, P112, or known to such a create), with that project; `owned`, the ones any AIGC project or
+ * request owns. One read for all of them. */
+export async function ticketOwnership(c:NativeReader,connectionId:string,ids:string[],creates:{claimed:Map<string,string[]>;unknown:boolean}):Promise<TicketOwnership> {
+  const bound=new Map<string,string[]>(),owned=new Set<string>();
+  const add=(id:string,projectId:string)=>bound.set(id,[...(bound.get(id) ?? []),projectId]);
+  if(ids.length) for(const row of (await c.execute<RowDataPacket[]>(hubspotProjectSql.P112,[JSON.stringify(ids),connectionId]))[0]) {
+    const id=String(row.external_object_id);
+    owned.add(id);
+    if(Number(row.bound)) add(id,String(row.project_id));
+  }
+  for(const [id,projects] of creates.claimed) {owned.add(id);for(const projectId of projects) add(id,projectId);}
+  return {bound,owned,unknown:creates.unknown};
+}
+/** How a Ticket listed on a HubSpot Project that is not shared is told on the row of `projectId` (none: a request, or a
+ * Project nobody is linked to): by its ID; counted as another AIGC project's (one linked many-to-one); or counted as not
+ * settled, while a create of such a project knows nothing of its Ticket and nothing says whose this one is. */
+export function ticketShown(o:TicketOwnership,projectId:unknown,ticketId:string):"named"|"elsewhere"|"unsettled" {
+  if((o.bound.get(ticketId) ?? []).some(owner=>owner!==String(projectId ?? ""))) return "elsewhere";
+  return o.unknown && !o.owned.has(ticketId) ? "unsettled" : "named";
+}
 /** Spec §9.11 (S2): Tickets of the HubSpot Project that are neither linked to this AIGC project nor knowingly released by
  * the PM. While any remain, AIGC creates no Ticket for the project, so a manual Ticket is never duplicated. */
 export async function pendingProjectTickets(c:NativeReader,projectLink:RowDataPacket,liveMembers?:string[]) {
+  if(projectLink.binding_model==="shared") throw Error("pendingProjectTickets cannot evaluate a shared HubSpot Project");
   const members:unknown=liveMembers ?? JSON.parse(String(projectLink.raw_snapshot_json)).ticketIds;
   if(!Array.isArray(members) || !members.length || !projectLink.project_id) return [];
   const linked=new Set([...(await hsRows(c,psql.P32,projectLink.project_id)),...(await hsRows(c,psql.P49,projectLink.project_id))].map(row=>String(row.external_object_id)));

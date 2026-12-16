@@ -3319,11 +3319,12 @@ async function readPlatformData(email: string, view: "full" | "core", db: Databa
     (hubspotRole === "project" && capabilities["projects.manage"]));
   const canReadDelivery = Boolean(hubspotRole === "client" && capabilities["delivery.manage"]);
   const canReadHubspot = canReadIntake || canReadDelivery;
+  const hubspotConfig = canReadHubspot && process.env.HUBSPOT_ENABLED==="1" ? readHubSpotConfig() : null;
   const hubspot = canReadHubspot && (hubspotRole === "client" || hubspotRole === "project") && process.env.HUBSPOT_ENABLED==="1"
     ? await hubSpotPlatformSummary(native ?? env.DB,{email:account.email,role:hubspotRole,guards:[
         ...(canReadIntake ? [await mutationAuthority(db,account,hubspotRole === "client" ? "requests.create" : "projects.manage")] : []),
         ...(canReadDelivery ? [await mutationAuthority(db,account,"delivery.manage")] : [])]},
-      canReadIntake ? clients.map(c=>String(c.id)) : [],capabilities["integrations.hubspot.bind"],readHubSpotConfig(),
+      canReadIntake ? clients.map(c=>String(c.id)) : [],capabilities["integrations.hubspot.bind"],hubspotConfig,
       {intake:canReadIntake,delivery:canReadDelivery,manageCustomers:Boolean(capabilities["customers.manage"])})
     : undefined;
   return {
@@ -3333,7 +3334,8 @@ async function readPlatformData(email: string, view: "full" | "core", db: Databa
       filesToken: observed.state.filesToken,
       scopeToken: await workspaceScopeToken(account, accountRow.management_revision, capabilities, projects, languages, observed.productionFolderScope, observed.businessScope),
     } : {}),
-    ...(hubspot ? {hubspot} : {}),
+    ...(hubspot ? {hubspot: hubspotRole==="project" && hubspot.intakeUnit==="project" && hubspotConfig?.projectIntakeMode==="ledger"
+      ? {...hubspot,ledger:true as const} : hubspot} : {}),
     nameTranslations,
     permissions: {
       ...capabilities,
@@ -5826,6 +5828,14 @@ async function signoffAuthority(db: Database, actor: PublicAccount) {
     authority: {sql: `(${delivery.sql}) AND (${management.sql})`, values: [...delivery.values, ...management.values]},
     scope: {sql: `(${scope.sql}) AND p.project_owner_email = ?`, values: [...scope.values, actor.email]},
   };
+}
+
+// After commit only. The binding primary key makes this one local lookup, independent of the worker.
+async function hintLanguageTickets(db: Database, projectId: string) {
+  try {
+    if (await db.prepare("SELECT 1 FROM hubspot_project_bindings WHERE project_id=? AND auto_ticket=1").bind(projectId).first())
+      hintHubSpotOutbound();
+  } catch { /* The next poll also discovers these tasks. */ }
 }
 
 /** Shared HubSpot close hook for every final-delivery path. It runs inside the delivery
@@ -8854,6 +8864,7 @@ export async function runWorkflowAction(
         updateStatements,
         {after:c=>acceptedHubSpotScope(c,String(request.id),String(existingProject.id),request.creation_mode,payload.hubspotScope,payload.hubspotLanguageProjectId,acceptedVideos.length)},
       );
+      if (taskRows.length) await hintLanguageTickets(db, String(existingProject.id));
       return {
         ok: true,
         projectId: existingProject.id,
@@ -9032,6 +9043,7 @@ export async function runWorkflowAction(
       statements,
       {after:c=>acceptedHubSpotScope(c,String(request.id),projectId,request.creation_mode,payload.hubspotScope,payload.hubspotLanguageProjectId,acceptedVideos.length)},
     );
+    if (taskRows.length) await hintLanguageTickets(db, projectId);
     return { ok: true, projectId };
   }
   if (action === "project.create") {
@@ -9300,6 +9312,7 @@ export async function runWorkflowAction(
       ],
       statements,
     );
+    if (languageIds.length) await hintLanguageTickets(db, projectId);
     return { ok: true, projectId, languageIds, requestId };
   }
   if (action === "project.video.update" || action === "project.language.update") {
@@ -9459,6 +9472,7 @@ export async function runWorkflowAction(
       ],
       statements,
     );
+    if (languageIds.length) await hintLanguageTickets(db, String(project.id));
     return { ok: true, videoId: videoIds[0], videoIds, languageIds };
   }
   if (action === "project.language.add") {
@@ -9552,6 +9566,7 @@ export async function runWorkflowAction(
       ],
       statements,
     );
+    await hintLanguageTickets(db, String(project.id));
     return { ok: true, languageId };
   }
   if (action === "project.update") {
@@ -11840,9 +11855,9 @@ export async function runWorkflowAction(
     const statements: DatabaseStatement[] = [
       db
         .prepare(
-          `UPDATE language_projects SET materials_confirmed_at = ?, materials_confirmed_by = ?, status = ?, updated_at = ?, revision = revision + 1 WHERE id = ? AND status = ?`,
+          `UPDATE language_projects SET materials_confirmed_at = ?, materials_confirmed_by = ?, production_start_date = COALESCE(production_start_date, ?), status = ?, updated_at = ?, revision = revision + 1 WHERE id = ? AND status = ?`,
         )
-        .bind(now, actor.email, nextStatus, now, language.id, language.status),
+        .bind(now, actor.email, nextStatus === "制作中" ? productionBusinessDay() : null, nextStatus, now, language.id, language.status),
       projectSummaryUpdateStatement(db, String(language.project_id)),
       prepareAuditStatement(db, `INSERT INTO audit_logs (action, actor_email, subject, details, created_at) VALUES ('project.materials_confirmed', ?, ?, ?, ?)`)
         .bind(

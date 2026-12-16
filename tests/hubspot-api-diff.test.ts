@@ -2,14 +2,15 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
 import type { PoolConnection } from "mysql2/promise";
-import { diffTicket, resolveTicket } from "../db/hubspot-api-diff";
+import { diffTicket, resolveTicket, uncertainJobs } from "../db/hubspot-api-diff";
 import { dispatchHubSpotHead, type HubSpotWorkerOptions } from "../runtime/hubspot-jobs";
 import type { Actor } from "../db/hubspot-api-access";
 import { hubspotStageIds } from "../lib/hubspot-contract";
 import type { HubSpotTicket } from "../db/hubspot-integration";
 import { hubspotSql as sql } from "../db/hubspot-sql";
+import { hubspotProjectSql as psql } from "../db/hubspot-project-sql";
 
-function scenario(established=false) {
+function scenario(established=false, stagedClaim?:string) {
   const now=Date.now(), actor:Actor={email:"pm@example.test",role:"project",guards:[]};
   const latest:HubSpotTicket={id:"77",portalId:"10",archived:false,primaryCompanyId:"19",properties:{subject:"Remote title",content:"Updated",
     service_type:"video_generation",hs_pipeline:"22",hs_pipeline_stage:"4243065534",hs_lastmodifieddate:String(now),
@@ -22,12 +23,16 @@ function scenario(established=false) {
     sync_state:"pending_review",head_sequence_no:null,hs_merged_object_ids:"[]",remote_modified_ms:now,raw_snapshot_json:JSON.stringify(latest),
     conflict_snapshot_json:JSON.stringify({base,remote:latest}),revision:6,intake_flags_json:"[]"};
   const logs=new Map<string,string>(),calls:string[]=[];
+  if(stagedClaim) Object.assign(link,{request_id:null,sync_state:"staging",conflict_snapshot_json:null});
   const state={readCount:0,changed:false,documentWrites:0,uncertain:false};
   const c={async execute(q:string,args:unknown[]=[]) {
     calls.push(q);
     if(q===sql.C01) return [[{id:link.connection_id,portal_id:"10",pipeline_id:"22",mode:"readonly_poll"}]];
     if(q===sql.K01) return [[{now_ms:now}]];
     if(q===sql.L02 || q===sql.L10) return [[link]];
+    if(q.startsWith("SELECT c.id FROM clients")) return [[{id:"c"}]];
+    if(q===psql.P113) return [stagedClaim ? [{remote_object_id:stagedClaim,project_id:"someone-elses-project",dispatched_ms:now}] : []];
+    if(q===psql.P115 && stagedClaim && stagedClaim!=="99") return [[{claimed_id:stagedClaim,link_id:link.id,external_object_id:"77",alias_id:"88"}]];
     if(q===sql.J10) return [state.uncertain?[{sequence_no:7}]:[]];
     if(q===sql.B01) return [[request]];
     if(q===sql.B06) return [[{id:"c",owner_email:request.sales_email}]];
@@ -47,7 +52,9 @@ function scenario(established=false) {
       return [{affectedRows:1}];
     }
     if(q.startsWith("INSERT INTO audit_logs")) return [{affectedRows:1}];
-    if(q.includes("FROM hubspot_project_links WHERE project_id=?")) return [[]];
+    if(q===psql.P14 || q===psql.P69 || q===psql.P70) return [[]];
+    // Round 7A (Codex review 7): who holds the Ticket's IDs. No other project's or request's link does here.
+    if(q===psql.P115) return [[]];
     throw Error("Unexpected SQL in diff test");
   }} as unknown as PoolConnection;
   const service={db:{transaction:<T>(fn:(c:PoolConnection)=>Promise<T>)=>fn(c)},
@@ -55,8 +62,18 @@ function scenario(established=false) {
     async read(){state.readCount++;return state.changed?{...latest,properties:{...latest.properties,content:"Raced"}}:latest;}};
   const diff=()=>diffTicket(actor,"link",service);
   const resolve=(body:Record<string,unknown>)=>resolveTicket(actor,"link",body,service);
-  return {diff,resolve,link,request,state,calls};
+  return {diff,resolve,link,request,state,calls,jobs:()=>uncertainJobs(actor,"link",service)};
 }
+test("N02: a cached staging link cannot reveal a Ticket claimed by another project's open create, including via an alias",async()=>{
+  for(const id of ["77","88"]) {
+    const {diff,jobs}=scenario(false,id);
+    await assert.rejects(diff(),{status:404,code:"HUBSPOT_NOT_FOUND"});
+    await assert.rejects(jobs(),{status:404,code:"HUBSPOT_NOT_FOUND"});
+  }
+  const other=scenario(false,"99");
+  assert.equal((await other.diff()).remote.content,"Updated");
+  assert.deepEqual((await other.jobs()).items,[]);
+});
 test("unclaimed PM diff is whitelisted; stale resume and changed CRM data preserve local revisions",async()=>{
   const {diff,resolve,request,state}=scenario();const view=await diff();
   assert.equal(view.local?.title,"Local");assert.equal(view.base.content,"Original");assert.equal(view.remote.content,"Updated");

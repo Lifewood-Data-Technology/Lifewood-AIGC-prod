@@ -1,6 +1,6 @@
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { hubspotProjectSql as psql } from "./hubspot-project-sql.ts";
-import { calendarDay, dateInstant, hsConnection, hsNow, hsRows, hsWrite, one, validHubSpotId, type HubSpotConfig, type HubSpotDatabase } from "./hubspot-integration.ts";
+import { calendarDay, dateInstant, hsConnection, hsNow, hsRows, hsWrite, ledgerIntake, one, validHubSpotId, type HubSpotConfig, type HubSpotDatabase } from "./hubspot-integration.ts";
 import { createProjectRequest, hashHubSpotProject, safeProject, verifiedProjectIntake, type HubSpotProject } from "./hubspot-project.ts";
 import { audit, conflict, forbidden, hidden, invalidField, recheck, type Actor } from "./hubspot-api-access.ts";
 import { companyDecision, insertCustomerCompany } from "./hubspot-companies.ts";
@@ -42,6 +42,9 @@ export type IntakeDeps = {db:HubSpotDatabase;config:HubSpotConfig;readProject:(e
 export async function completeProjectIntake(actor:Actor,linkId:string,raw:Record<string,unknown>,deps:IntakeDeps) {
   if(actor.role!=="project") throw forbidden();
   const input=parse(raw),{config}=deps;
+  // Many-to-one Spec §5 (R9.2): in ledger mode a HubSpot Project never becomes a request, whoever calls this and however.
+  // Refused before HubSpot or the database is touched.
+  if(ledgerIntake(config)) throw new PublicError("HubSpot Projects are only recorded here. Create the project in AIGC and link it to the HubSpot Project.",409,"HUBSPOT_LEDGER_MODE");
   if((input.client.mode==="new" || input.scope==="remember") && !deps.canManageCustomers) throw forbidden();
   if(input.client.mode==="new" && !deps.createCustomer) throw new PublicError("Customer creation is unavailable.",503,"HUBSPOT_UNAVAILABLE");
   const staged=(link:RowDataPacket|undefined) => {

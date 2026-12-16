@@ -1,5 +1,5 @@
 import { hubspotAssociationTypes, hubspotProjectPipelineId, hubspotProjectPropertyNames, hubspotPropertyNames } from "../lib/hubspot-contract";
-import type { HubSpotConfig, HubSpotTicket } from "../db/hubspot-integration";
+import { validTicketUpdate, type HubSpotConfig, type HubSpotTicket } from "../db/hubspot-integration";
 import { HubSpotRejectedWrite, type HubSpotTransport } from "./hubspot-sync";
 
 function mappings(raw: string | undefined): Record<string,string> {
@@ -22,6 +22,19 @@ export function readHubSpotConfig(values: Readonly<Record<string,string|undefine
   new Intl.DateTimeFormat("en", {timeZone});
   const intakeUnit = values.HUBSPOT_INTAKE_UNIT || "ticket";
   if (intakeUnit !== "ticket" && intakeUnit !== "project") throw Error("Invalid HubSpot intake unit");
+  // Many-to-one Spec §5: "ledger" records HubSpot Projects without making requests; unset means the earlier behaviour.
+  const projectIntakeMode = values.HUBSPOT_PROJECT_INTAKE_MODE || "request";
+  if (projectIntakeMode !== "request" && projectIntakeMode !== "ledger") throw Error("Invalid HubSpot Project intake mode");
+  if (projectIntakeMode === "ledger" && intakeUnit !== "project") throw Error("HubSpot Project intake mode ledger requires HUBSPOT_INTAKE_UNIT=project");
+  // Many-to-one Spec §12: linking AIGC projects to HubSpot Projects has its own switch, off unless set to "1". It builds
+  // on ledger mode: in request mode a HubSpot Project still becomes a request, and one Project would then play two roles.
+  const rawBinding = values.HUBSPOT_SHARED_BINDING_ENABLED;
+  const rawSharedTicket = values.HUBSPOT_SHARED_TICKET_ENABLED;
+  if (rawSharedTicket !== undefined && rawSharedTicket !== "0" && rawSharedTicket !== "1") throw Error("Invalid HUBSPOT_SHARED_TICKET_ENABLED");
+  const rawUpdate = values.HUBSPOT_TICKET_UPDATE_ENABLED;
+  if (rawUpdate !== undefined && rawUpdate !== "0" && rawUpdate !== "1") throw Error("Invalid HUBSPOT_TICKET_UPDATE_ENABLED");
+  if (rawBinding !== undefined && rawBinding !== "0" && rawBinding !== "1") throw Error("Invalid HUBSPOT_SHARED_BINDING_ENABLED");
+  if (rawBinding === "1" && projectIntakeMode !== "ledger") throw Error("HUBSPOT_SHARED_BINDING_ENABLED requires HUBSPOT_PROJECT_INTAKE_MODE=ledger");
   const projectPipelineId = values.HUBSPOT_PROJECT_PIPELINE_ID || hubspotProjectPipelineId;
   if (!/^[\w-]{1,64}$/.test(projectPipelineId)) throw Error("Invalid HubSpot Project pipeline");
   // UAT guard: comma-separated local AIGC project IDs; when set, only their links are ever written to HubSpot.
@@ -42,6 +55,10 @@ export function readHubSpotConfig(values: Readonly<Record<string,string|undefine
     if (day.getUTCFullYear() !== y || day.getUTCMonth() !== mo - 1 || day.getUTCDate() !== d || hh > 23 || mi > 59) throw Error("Invalid HubSpot Project intake cut-off");
     intakeSince = Date.parse(rawSince);
   }
+  // Many-to-one Spec §5: ledger mode records every Project it is allowed to see, so it must be told which ones (the go-live
+  // cut-off or an allowlist). Without either it would take in every old Project that happens to change.
+  if (projectIntakeMode === "ledger" && !intakeAllowlist.length && intakeSince === undefined)
+    throw Error("HubSpot Project intake mode ledger requires HUBSPOT_PROJECT_INTAKE_SINCE or HUBSPOT_INTAKE_PROJECT_ALLOWLIST");
   // The intake scope is defined on HubSpot Projects: with Ticket intake it would silently do nothing.
   if ((intakeAllowlist.length || intakeSince !== undefined) && intakeUnit !== "project") throw Error("HubSpot intake scope requires HUBSPOT_INTAKE_UNIT=project");
   const sharedCompanies=(values.HUBSPOT_SHARED_COMPANIES ?? "").split(",").map(id=>id.trim()).filter(Boolean);
@@ -50,7 +67,9 @@ export function readHubSpotConfig(values: Readonly<Record<string,string|undefine
   return {portalId,pipelineId,timeZone,companyClients,envCompanyIds:Object.keys(companyClients),...(sharedCompanies.length?{sharedCompanies}:{}),
     ownerEmails:mappings(values.HUBSPOT_OWNER_EMAILS),integrationSourceId:values.HUBSPOT_SOURCE_ID,
     createEnabled:values.HUBSPOT_CREATE_ENABLED === "1",uniqueRequestPropertyVerified:values.HUBSPOT_UNIQUE_REQUEST_ID_VERIFIED === "1",
-    noteEnabled:values.HUBSPOT_NOTE_ENABLED === "1",workbenchOrigin:values.LIFEWOOD_PUBLIC_ORIGIN,intakeUnit,projectPipelineId,
+    ticketUpdateEnabled:rawUpdate === "1",
+    sharedTicketEnabled:rawSharedTicket === "1",
+    noteEnabled:values.HUBSPOT_NOTE_ENABLED === "1",workbenchOrigin:values.LIFEWOOD_PUBLIC_ORIGIN,intakeUnit,projectPipelineId,projectIntakeMode,sharedBindingEnabled:rawBinding === "1",
     projectCompleteEnabled:values.HUBSPOT_PROJECT_COMPLETE_ENABLED === "1",deseretProjectEnabled:values.HUBSPOT_DESERET_PROJECT_ENABLED === "1",
     uniqueProjectPropertyVerified:values.HUBSPOT_UNIQUE_PROJECT_ID_VERIFIED === "1",
     ...(allowlist.length ? {writeProjectAllowlist:allowlist} : {}),
@@ -76,7 +95,7 @@ export function isUniqueValueConflict(status:number,error:{category?:string;mess
 export function createHubSpotTransport(config:HubSpotConfig, token:string, send:typeof fetch=fetch):HubSpotTransport {
   if (!token.trim()) throw Error("Missing HubSpot server credential");
   let verified = false;
-  async function request<T>(path:string, signal:AbortSignal, method="GET", body?:unknown, writing=false):Promise<T> {
+  async function request<T>(path:string, signal:AbortSignal, method="GET", body?:unknown, writing=false, emptyAllowed=false):Promise<T> {
     const response=await send("https://api.hubapi.com"+path,{method,signal,redirect:"error",headers:{
       authorization:"Bearer "+token,"content-type":"application/json"},body:body===undefined?undefined:JSON.stringify(body)});
     if (!response.ok) {
@@ -92,13 +111,23 @@ export function createHubSpotTransport(config:HubSpotConfig, token:string, send:
       }
       throw Object.assign(Error("HubSpot HTTP request failed"),{status:response.status});
     }
+    // A success without a body (204 from the label archive, as HubSpot documents it) carries nothing to parse. Only a call
+    // that expects none accepts it; anywhere else a missing body is a malformed answer, reported as such.
+    const text=await response.text();
+    if(!text.trim()) {
+      if(emptyAllowed) return undefined as T;
+      throw Object.assign(Error("HubSpot answered without a body"),{emptyResponse:true});
+    }
     // The associations API also returns numeric IDs. Preserve their wire tokens.
-    return JSON.parse(await response.text(),(key:string,value:unknown,ctx?:{source?:string})=>
+    return JSON.parse(text,(key:string,value:unknown,ctx?:{source?:string})=>
       ["id","portalId","toObjectId","after"].includes(key) && typeof value==="number" ? ctx?.source : value) as T;
   }
   async function checkIdentity(signal:AbortSignal) {
     if (verified) return;
-    const account=await request<{portalId:number|string}>("/account-info/v3/details",signal);
+    // This call is about the token's account, not about the object being read: its failure says so, so that a 404 here is
+    // never taken for "this Project is gone" or "this Project could be read only in part".
+    const account=await request<{portalId:number|string}>("/account-info/v3/details",signal)
+      .catch(error=>{throw typeof error==="object" && error!==null ? Object.assign(error,{accountUnavailable:true}) : error});
     if(String(account.portalId)!==config.portalId) throw Error("HubSpot token portal mismatch");
     verified=true;
   }
@@ -160,7 +189,8 @@ export function createHubSpotTransport(config:HubSpotConfig, token:string, send:
       after=page.paging?.next?.after;
       if(after!==undefined && visited.has(String(after))) throw Error("Repeated association cursor");
       if(after!==undefined) visited.add(String(after));
-      if(rows.length>1000) throw Error("Too many HubSpot associations");
+      // Marked, so the poll can leave this one object for a person instead of failing the whole run.
+      if(rows.length>1000) throw Object.assign(Error("Too many HubSpot associations"),{associationOverflow:true});
     } while(after!==undefined);
     return rows;
   }
@@ -249,6 +279,12 @@ export function createHubSpotTransport(config:HubSpotConfig, token:string, send:
         sorts:["hs_lastmodifieddate"],properties:["hs_pipeline_stage"],limit:50,...(after===null?{}:{after})});
       return {ids:page.results.map(row=>decimal(row.id)),after:page.paging?.next?String(page.paging.next.after):null};
     },
+    async update(id,properties,signal) {
+      if(config.ticketUpdateEnabled!==true || !validTicketUpdate(properties)) throw Error("Ticket update not allowed");
+      const {aigc_start_date}=properties;
+      await checkIdentity(signal);
+      await request(root+"/"+decimal(id),signal,"PATCH",{properties:{aigc_start_date}},true);
+    },
     async complete(id,properties,signal) {
       await checkIdentity(signal);
       await request(root+"/"+decimal(id),signal,"PATCH",{properties},true);
@@ -303,7 +339,7 @@ export function createHubSpotTransport(config:HubSpotConfig, token:string, send:
         .map(row=>decimal(String(row.toObjectId)));
       const others=(await labelled()).filter(id=>id!==decimal(companyId));
       if(others.length) await request("/crm/v4/associations/0-970/companies/batch/labels/archive",signal,"POST",
-        {inputs:others.map(id=>({types:primary,from:{id:decimal(projectId)},to:{id}}))},true);
+        {inputs:others.map(id=>({types:primary,from:{id:decimal(projectId)},to:{id}}))},true,true);
       const after=await labelled();
       if(after.length!==1 || after[0]!==decimal(companyId)) throw Object.assign(Error("HubSpot Primary company not restored"),{status:502});
     },

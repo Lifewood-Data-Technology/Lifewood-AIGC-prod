@@ -3,10 +3,13 @@ import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { env } from "../runtime/node-environment";
 import { getHubSpotConfig, readHubSpotTicket } from "../runtime/hubspot-sync";
 import { hashHubSpotProperties, hubspotPropertyNames } from "../lib/hubspot-contract";
-import { companyForLink, ticketInLinkScope, dateInstant, hsConnection, hsRows, requestSnapshot, resumeQueuedJobsAfterReview, reviseFromHubSpot, safeTicket, ticketIds, updateHubSpotLink, type HubSpotConfig, type HubSpotDatabase, type HubSpotTicket } from "./hubspot-integration";
+import { companyForLink, ticketInLinkScope, dateInstant, hsConnection, hsRows, requestSnapshot, resumeQueuedJobsAfterReview, reviseFromHubSpot, safeTicket, ticketIds, updateHubSpotLink, validHubSpotId, type HubSpotConfig, type HubSpotDatabase, type HubSpotTicket } from "./hubspot-integration";
 import { hubspotSql as sql } from "./hubspot-sql";
 import { hubspotProjectSql as psql } from "./hubspot-project-sql";
-import { audit, canResolveTicketDiff, connectionFor, conflict, invalidField, priorReceipt, recheck, recordReceipt, visibleLink, type Actor } from "./hubspot-api-access";
+import type { HubSpotHeldElsewhere } from "../lib/hubspot-contract";
+import { hubspotProjectScope } from "./hubspot-project-scope";
+import { audit, canResolveTicketDiff, connectionFor, conflict, hidden, invalidField, priorReceipt, publicScopeConflict, recheck, recordReceipt, visibleLink, type Actor } from "./hubspot-api-access";
+import { boundCreates } from "./hubspot-project";
 
 type Ticket=HubSpotTicket;
 interface DiffService {config:HubSpotConfig;db:HubSpotDatabase;read:(id:string)=>Promise<Ticket>}
@@ -14,23 +17,58 @@ function runtimeService():DiffService { return {config:getHubSpotConfig(),db:env
 const snapshotProperties=(ticket:Ticket|undefined) => Object.fromEntries(hubspotPropertyNames
   .filter(key=>ticket?.properties && Object.hasOwn(ticket.properties,key)).map(key=>[key,ticket!.properties[key]]));
 const localProperties=(request:RowDataPacket|null) => request ? requestSnapshot(request) : {};
+/** The IDs a stored Ticket snapshot answers to: its own and the ones merged into it. */
+function snapshotIds(snapshot:unknown) {
+  const ticket=snapshot as {id?:unknown;properties?:{hs_merged_object_ids?:unknown}}|null|undefined;
+  const merged=typeof ticket?.properties?.hs_merged_object_ids==="string" ? ticket.properties.hs_merged_object_ids.split(";").map(id=>id.trim()) : [];
+  return [ticket?.id,...merged];
+}
+/** Round 7A, Codex review 7 (N02-B): a Ticket that a project's or a request's link holds is theirs, by every ID it has
+ * (decided 2026-12-15), whatever a create of another link received or read back. Its number and content are for those
+ * who can see the link that holds it. Per ID of these: `held`, another such link holds it; `hidden`, and the caller cannot
+ * see that link. One read for all of them (P115). */
+async function heldElsewhere(c:PoolConnection,actor:Actor,link:RowDataPacket,ids:unknown[]) {
+  const wanted=[...new Set(ids.filter(validHubSpotId))],holders=new Map<string,string>();
+  if(wanted.length) for(const row of (await c.execute<RowDataPacket[]>(psql.P115,[JSON.stringify(wanted),link.connection_id]))[0])
+    if(String(row.link_id)!==String(link.id) && (row.project_id!=null || row.request_id!=null)) holders.set(String(row.claimed_id),String(row.link_id));
+  const seen=new Map<string,boolean>(),hidden=new Set<string>();
+  for(const [id,holder] of holders) {
+    if(!seen.has(holder)) seen.set(holder,await visibleLink(c,actor,holder,false).then(()=>true,()=>false));
+    if(!seen.get(holder)) hidden.add(id);
+  }
+  const said:HubSpotHeldElsewhere|undefined=hidden.size ? "hidden" : holders.size ? "visible" : undefined;
+  return {held:new Set(holders.keys()),hidden,said};
+}
+// A previously listed staging link may since have been claimed by a shared project's create.
+// Match the platform list even when a PM retained the old link ID. Existing owners still take priority.
+async function visibleTicket(c:PoolConnection,actor:Actor,id:string) {
+  const result=await visibleLink(c,actor,id),{link}=result;
+  if(!link.project_id && !link.request_id) {
+    const creates=await boundCreates(c,String(link.connection_id));
+    if(creates.links.has(id) || creates.claimed.has(String(link.external_object_id))) throw hidden();
+  }
+  return result;
+}
 async function prepare(c:PoolConnection,actor:Actor,id:string,config:HubSpotConfig) {
 
   const connection=await connectionFor(c,config.portalId,config.pipelineId);
   await recheck(c,actor);
-  const {link,request}=await visibleLink(c,actor,id);
+  const {link,request}=await visibleTicket(c,actor,id);
   if(link.connection_id!==connection.id) throw conflict();
   const data=link.conflict_snapshot_json ? JSON.parse(link.conflict_snapshot_json):null;
   const raw=JSON.parse(link.raw_snapshot_json);
   const base=data?.base ?? raw, remote=data?.remote ?? raw;
   const flags:string[]=JSON.parse(link.intake_flags_json);
   // D-SYNC-1 round-3 #1: never show another company's content; ownership is corrected in HubSpot first.
-  if(flags.includes("ownership_changed") || !(await ticketInLinkScope(c,config,link,remote))) throw conflict();
-  const businessConflict=canResolveTicketDiff(link.sync_state,data,flags);
-  const view={base:snapshotProperties(base),local:localProperties(request),remote:snapshotProperties(remote),
-    baseHash:await hashHubSpotProperties(base.properties || {}),remoteHash:await hashHubSpotProperties(remote.properties || {}),
+  if(flags.includes("ownership_changed") || !(await ticketInLinkScope(c,config,link,remote,publicScopeConflict))) throw conflict();
+  // N02-B (Codex review 7): what a create received or read back can be another project's own Ticket. It is never this
+  // link's to decide on, and where the caller cannot see the project it belongs to, nothing of it is shown.
+  const owned=await heldElsewhere(c,actor,link,[...snapshotIds(remote),...snapshotIds(base)]),hide=owned.hidden.size>0;
+  const businessConflict=canResolveTicketDiff(link.sync_state,data,flags) && !owned.said;
+  const view={base:hide ? {} : snapshotProperties(base),local:localProperties(request),remote:hide ? {} : snapshotProperties(remote),
+    baseHash:await hashHubSpotProperties(hide ? {} : base.properties || {}),remoteHash:await hashHubSpotProperties(hide ? {} : remote.properties || {}),
     expectedRevision:Number(request?.revision ?? 0),expectedPlanVersion:Number(request?.plan_version ?? 0),
-    linkRevision:Number(link.revision),actions:actor.role==="project" && businessConflict ? ["keep_local","accept_remote"] : []};
+    linkRevision:Number(link.revision),actions:actor.role==="project" && businessConflict ? ["keep_local","accept_remote"] : [],...(owned.said ? {heldElsewhere:owned.said} : {})};
   return {config,link,request,base,remote,view,data,flags};
 }
 export async function diffTicket(actor:Actor,id:string,service=runtimeService()) {return service.db.transaction(async c=>(await prepare(c,actor,id,service.config)).view);}
@@ -60,7 +98,7 @@ export async function resolveTicket(actor:Actor,id:string,input:Record<string,un
     const {config,link,request,view,data,base,remote,flags,prior}=await inspect(c);
     if(prior) return prior.result;
     // Plan v3 §3.3 (review blocker): the same company rule as every other Ticket check, including a project confirmed in AIGC.
-    const [scopeLink]=link.project_id ? (await c.execute<RowDataPacket[]>(psql.P14,[link.project_id]))[0] : [];
+    const scopeLink=link.project_id ? (await hubspotProjectScope(c,link.project_id,{lock:true}).catch(publicScopeConflict))?.projectLink : undefined;
     if(fresh.archived || fresh.id!==link.external_object_id || fresh.portalId!==config.portalId || fresh.properties.hs_pipeline!==config.pipelineId ||
        fresh.properties.service_type!=="video_generation" || freshHash!==view.remoteHash || dateInstant(fresh.properties.hs_lastmodifieddate)!==Number(link.remote_modified_ms) ||
        JSON.stringify(ticketIds(fresh).slice(1).sort())!==JSON.stringify((JSON.parse(link.hs_merged_object_ids) as string[]).sort()) || fresh.primaryCompanyId!==remote.primaryCompanyId ||
@@ -91,10 +129,17 @@ export async function uncertainJobs(actor:Actor,id:string,service=runtimeService
   return service.db.transaction(async c=>{
     const connection=await hsConnection(c,service.config);
     await recheck(c,actor);
-    const {link}=await visibleLink(c,actor,id);
+    const {link}=await visibleTicket(c,actor,id);
     if(link.connection_id!==connection.id) throw conflict();
     const [jobs]=await c.execute<RowDataPacket[]>(sql.J10,[link.id]);
-    return {linkId:id,executor:actor.email,portalId:connection.portal_id,pipelineId:connection.pipeline_id,items:jobs.map(job=>({sequence:String(job.sequence_no),operation:job.operation,
-      dispatchedMs:Number(job.dispatched_ms),oldResultCode:job.result_code,resultCode:job.result_code,remoteObjectId:job.remote_object_id ?? null}))};
+    // N02-B (Codex review 7): a Ticket a create received that another project or request holds is named only to those who
+    // can see that one; that it is held elsewhere is said, also where it is only in what was read back of it.
+    const remote=link.conflict_snapshot_json ? JSON.parse(link.conflict_snapshot_json)?.remote : null;
+    const owned=await heldElsewhere(c,actor,link,[...jobs.map(job=>job.remote_object_id==null ? null : String(job.remote_object_id)),...snapshotIds(remote)]);
+    return {linkId:id,executor:actor.email,portalId:connection.portal_id,pipelineId:connection.pipeline_id,...(owned.said ? {heldElsewhere:owned.said} : {}),items:jobs.map(job=>{
+      const received=job.remote_object_id==null ? null : String(job.remote_object_id),held=received!==null && owned.held.has(received);
+      return {sequence:String(job.sequence_no),operation:job.operation,dispatchedMs:Number(job.dispatched_ms),oldResultCode:job.result_code,resultCode:job.result_code,
+        remoteObjectId:held && owned.hidden.has(received) ? null : received,...(held ? {heldElsewhere:owned.hidden.has(received) ? "hidden" : "visible"} : {})};
+    })};
   });
 }

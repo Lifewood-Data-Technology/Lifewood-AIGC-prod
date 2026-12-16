@@ -2,14 +2,17 @@
 import {createServer} from 'node:http';
 import {createHash, randomUUID} from 'node:crypto';
 import assert from 'node:assert/strict';
+import {createFakeCrm,isWrite,selectedObject} from './hubspot-fake-crm.mjs';
 
 export const fixtureIdentity = {portal:'700', pipeline:'31', app:'900', company:'22', owner:'91', source:'isolated-transport'};
 export function syntheticTicket(id='910000001') {
- const stamp=new Date(Date.now()-60000).toISOString();
+ // The Ticket seeded at start is a minute old. One added while a suite runs is five seconds old: recent enough to fall inside
+ // the next poll window even when the database clock runs slightly ahead of this process.
+ const stamp=new Date(Date.now()-(id==='910000001'?60000:5000)).toISOString();
  const ticket={id,archived:false,properties:{subject:id==='910000001'?'Aurora product film':'Aurora film '+id,content:'Create one product film for the agreed brief.',
   hs_pipeline:'31',hs_pipeline_stage:'4243065534',hubspot_owner_id:'91',service_type:'video_generation',aigc_language:'English',
   aigc_video_duration:'30 seconds',aigc_video_style:'Product Showcase',planned_video_quantity:'1',
-  target_completion_date:new Date(Date.now()+30*86400000).toISOString().slice(0,10),hs_lastmodifieddate:stamp,hs_merged_object_ids:''},propertiesWithHistory:{}};
+  target_completion_date:new Date(Date.now()+30*86400000).toISOString().slice(0,10),createdate:stamp,hs_lastmodifieddate:stamp,hs_merged_object_ids:''},propertiesWithHistory:{}};
  ticket.propertiesWithHistory=Object.fromEntries(Object.entries(ticket.properties).map(([key,value])=>[key,[{value,timestamp:stamp,sourceType:'CRM_UI',sourceId:'isolated-seed'}]]));
  return ticket;
 }
@@ -19,6 +22,8 @@ export function storageHost(url) {
 export async function startFakeServices() {
  const tickets=new Map([['910000001',syntheticTicket()]]), writes=[], calls=[], objects=new Map(), uploads=new Map();
  let fault=null,unreadable=null;
+ // Projects, created Tickets, Notes and their associations; the seeded-Ticket routes below keep their earlier answers.
+ const crm=createFakeCrm({tickets,writes,identity:fixtureIdentity});
  const digest=bytes=>createHash('sha256').update(bytes).digest('base64');
  const object=(bytes,extra={})=>({bytes,ETag:'"'+createHash('md5').update(bytes).digest('hex')+'"',ContentLength:bytes.length,
   ChecksumSHA256:digest(bytes),ChecksumType:'FULL_OBJECT',ContentType:'application/octet-stream',...extra});
@@ -59,9 +64,16 @@ export async function startFakeServices() {
   }
  }
  const server=createServer(async(req,res)=>{
+  // A HubSpot write that fails before its route records it (unknown object, unreadable body) is still a write that was sent.
+  let attempt=null;
   try {
    const url=new URL(req.url,'http://localhost');let bytes=Buffer.alloc(0);
-   for await(const chunk of req){bytes=Buffer.concat([bytes,chunk]);if(bytes.length>32*1024*1024)throw Error('Fixture body too large');}
+   // A write whose body never arrives whole was still sent. Reading the body is the only point where requests interleave:
+   // from here to the answer a request runs alone, so the count taken after it tells exactly whether its route recorded it.
+   const sent=url.pathname.startsWith('/hubspot/')&&isWrite(req.method,url.pathname.slice('/hubspot'.length))?{method:req.method,path:url.pathname.slice('/hubspot'.length)}:null;
+   try{for await(const chunk of req){bytes=Buffer.concat([bytes,chunk]);if(bytes.length>32*1024*1024)throw Error('Fixture body too large');}}
+   catch(error){if(sent)writes.push({...sent,outcome:'refused'});throw error;}
+   if(sent)attempt={...sent,recorded:writes.length};
    const json=()=>JSON.parse(bytes.toString()||'{}');
    const reply=(value,status=200)=>{res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(value));};
    if(url.pathname==='/storage/command') {const {command,input}=json();calls.push({kind:'storage',command});return reply(storage(command,input));}
@@ -76,20 +88,29 @@ export async function startFakeServices() {
    }
    if(!url.pathname.startsWith('/hubspot/'))return reply({error:'Unknown fixture route'},404);
    const path=url.pathname.slice('/hubspot'.length), method=req.method;
-   calls.push({kind:'hubspot',method,path});
+   const call={kind:'hubspot',method,path,search:url.search};
+   calls.push(call);
+   if(await crm.handle({method,path,url,json,req,res}))return;
    if(method==='GET'&&path==='/account-info/v3/details')return reply({portalId:700});
    if(method==='POST'&&path==='/crm/v3/objects/tickets/search') {
-    const filters=json().filterGroups?.[0]?.filters||[],request=filters.find(f=>f.propertyName==='aigc_origin_key');
-    return reply({results:[...tickets.values()].filter(t=>!request||t.properties.aigc_origin_key===request.value).map(t=>({id:t.id}))});
+    // The pipeline, the change window, the order and the page size the transport asks for are all honoured.
+    const body=json(),origin=body.filterGroups?.[0]?.filters?.find(f=>f.propertyName==='aigc_origin_key'&&f.operator==='EQ');
+    if(origin)call.originKey=origin.value;
+    return reply(crm.search(tickets,body));
    }
    const association=/^\/crm\/v4\/objects\/tickets\/\d+\/associations\/companies$/.test(path);
    if(method==='GET'&&association)return reply({results:[{toObjectId:22,associationTypes:[{category:'HUBSPOT_DEFINED',label:'Primary'}]}]});
    const match=/^\/crm\/v3\/objects\/tickets\/(\d+)$/.exec(path);
-   if(match&&method==='GET'){if(unreadable===match[1])return reply({category:'TEMPORARILY_UNAVAILABLE'},503);return reply(tickets.get(match[1])||missing());}
+   if(match&&method==='GET'){
+    if(unreadable===match[1])return reply({category:'TEMPORARILY_UNAVAILABLE'},503);
+    const ticket=tickets.get(match[1]);
+    if(!ticket||ticket.archived!==(url.searchParams.get('archived')==='true'))return missing();
+    return reply(selectedObject(ticket,url,'createdate'));
+   }
    if(match&&method==='PATCH') {
     const ticket=tickets.get(match[1])||missing(),body=json();writes.push({method,ticketId:ticket.id,properties:body.properties});
     if(fault==='reject429'){fault=null;return reply({category:'RATE_LIMITS'},429);}
-    const stamp=new Date().toISOString();
+    const stamp=crm.stamp();
     for(const [key,value] of Object.entries(body.properties)) {
      ticket.properties[key]=value;(ticket.propertiesWithHistory[key]??=[]).push({value,timestamp:stamp,sourceType:'INTEGRATION',sourceId:fixtureIdentity.source});
     }
@@ -97,12 +118,16 @@ export async function startFakeServices() {
     if(fault==='response-lost'){fault=null;unreadable=ticket.id;return req.socket.destroy();}
     return reply(ticket);
    }
-   // Create and Note are deliberately not implemented: reaching either fails the suite.
+   // Create, Note and Project writes are answered by the CRM model above and recorded in `writes`; any other write fails the suite.
    if(!['GET','HEAD'].includes(method)){writes.push({method,path});return reply({category:'UNEXPECTED_WRITE'},500);}
    return reply({category:'NOT_FOUND'},404);
-  } catch(error) {res.writeHead(error.status||500,{'content-type':'application/json'});res.end(JSON.stringify({error:'Fixture contract rejected'}));}
+  } catch(error) {
+   if(attempt&&writes.length===attempt.recorded)writes.push({method:attempt.method,path:attempt.path,outcome:'refused'});
+   if(res.headersSent)return res.end();
+   res.writeHead(error.status||500,{'content-type':'application/json'});res.end(JSON.stringify({error:'Fixture contract rejected'}));
+  }
  });
  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
- return {origin:`http://127.0.0.1:${server.address().port}`,tickets,writes,calls,objects,setFault(value){fault=value;if(value===null)unreadable=null;},
+ return {origin:`http://127.0.0.1:${server.address().port}`,tickets,writes,calls,objects,crm,setFault(value){fault=value;if(value===null)unreadable=null;},
   async close(){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}};
 }

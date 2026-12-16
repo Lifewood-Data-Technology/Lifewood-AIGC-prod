@@ -62,7 +62,7 @@ test("lost response retains remote write and withholds readback until explicit r
   const url=fixture.origin+"/hubspot/crm/v3/objects/tickets/910000001";
   await assert.rejects(fetch(url,{method:"PATCH",body:JSON.stringify({properties:{hs_pipeline_stage:"4243065539"}})}));
   assert.equal((await fetch(url)).status,503);assert.equal(fixture.writes.length,1);
-  fixture.setFault(null);assert.equal((await (await fetch(url)).json()).properties.hs_pipeline_stage,"4243065539");
+  fixture.setFault(null);assert.equal((await (await fetch(url+"?properties=hs_pipeline_stage")).json()).properties.hs_pipeline_stage,"4243065539");
   assert.equal(fixture.writes.length,1);
  } finally {await fixture.close();}
 });

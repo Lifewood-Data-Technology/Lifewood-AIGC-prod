@@ -1,10 +1,107 @@
+import { hubspotProjectStageIds as stages, hubspotStageIds, hubspotTicketOverflowFlag } from "../lib/hubspot-contract.ts";
+
 /** Fixed statement texts for Project links. Kept apart from the 0014 registry, whose coverage is asserted statement by statement. */
 /** An unlinked Project with nothing left to do in AIGC: cancelled or completed in HubSpot, archived, or gone (the Project
  * itself answered "not found"). The link is kept; it is only left out of the queue. Mirrors stagedProjectClosed(). */
 const closedInHubSpot = "(JSON_CONTAINS(intake_flags_json,'\"external_cancelled\"') OR JSON_CONTAINS(intake_flags_json,'\"external_completed\"') OR JSON_CONTAINS(intake_flags_json,'\"remote_project_missing\"') OR IFNULL(JSON_CONTAINS(raw_snapshot_json,'true','$.archived'),0)=1)";
 const waitingQueue = "connection_id=? AND client_id IS NULL AND request_id IS NULL AND project_id IS NULL AND sync_state IN ('staging','pending_review') AND NOT " + closedInHubSpot;
 const dismissedQueue = "connection_id=? AND client_id IS NULL AND request_id IS NULL AND project_id IS NULL AND sync_state='history_only' AND JSON_CONTAINS(intake_flags_json,'\"dismissed_in_aigc\"')";
+// Many-to-one Spec §10/§11.6: the "HubSpot Projects" page. A linked Project is a shared one (seen by every PM who may link,
+// with only their own AIGC projects listed), or a one-to-one link of a project this PM manages; a Project that AIGC made
+// for Deseret is listed only on request. Nothing under a deletion lock is listed.
+// After a change of company nobody reviewed, what HubSpot says is not shown (hubspot-api-binding-reads.ts remoteHidden), so
+// its name is not searched either.
+const projectName = "IF(JSON_CONTAINS(l.intake_flags_json,'\"ownership_changed\"'),'',LOWER(IFNULL(JSON_UNQUOTE(JSON_EXTRACT(l.raw_snapshot_json,'$.properties.hs_name')),'')))";
+// Design §7.1: the language versions (alias lp) of a project linked to a shared HubSpot Project that a Ticket is due for.
+// Unlike a one-to-one link, a version still to be assigned or waiting for materials gets one. A version that has a Ticket,
+// and any version of a project with a Ticket for the whole project, gets none. Round 6 queues and sends by the same rule.
+const dueExcept = (exclude="") => "lp.status NOT IN ('已终止','已暂停','已交付','已归档') AND NOT EXISTS (SELECT 1 FROM hubspot_object_links o WHERE o.project_id=lp.project_id AND (o.language_project_id=lp.id OR o.language_project_id IS NULL)" + exclude + ")";
+const ticketDue=dueExcept();
+const projectRuns = "p.status NOT IN ('已终止','已暂停','已归档')";
+// The connection uses utf8mb4_0900_bin. JSON_UNQUOTE returns utf8mb4_bin even on that connection.
+const ticketStage = "JSON_UNQUOTE(JSON_EXTRACT(o.raw_snapshot_json,'$.properties.hs_pipeline_stage')) COLLATE utf8mb4_0900_bin";
+export const ticketWriteBlockers = ["merged_collision","external_hold","external_rework","ownership_changed","unknown_stage","remote_ticket_missing"];
+export const ticketUpdateStages:readonly string[] = [hubspotStageIds["Not Started"],hubspotStageIds["In Progress"],
+  hubspotStageIds["Internal Review"],hubspotStageIds["Ready for Delivery"],hubspotStageIds["Client Review"]];
+const terminatedOpenTickets = `(SELECT COUNT(*) FROM hubspot_object_links o
+  JOIN language_projects lp ON lp.project_id=o.project_id AND lp.id=o.language_project_id
+  WHERE o.project_id=p.id AND lp.status='已终止' AND o.external_object_id IS NOT NULL
+    AND (JSON_CONTAINS(o.intake_flags_json,'"ownership_changed"')
+      OR COALESCE(${ticketStage},'')<>'${hubspotStageIds.Completed}')) AS terminated_open_tickets`;
+const sharedTasks = `FROM hubspot_project_bindings b
+  JOIN hubspot_project_links l ON l.id=b.project_link_id AND l.connection_id=b.connection_id AND l.client_id=b.client_id
+  JOIN projects p ON p.id=b.project_id AND p.client_id=b.client_id AND p.deleted_at IS NULL
+  JOIN clients cl ON cl.id=p.client_id AND cl.deleted_at IS NULL AND cl.status<>'Disabled'
+  JOIN language_projects lp ON lp.project_id=p.id`;
+const sharedEligible = `b.connection_id=? AND b.auto_ticket=1 AND l.binding_model='shared' AND l.sync_state='synced'
+  AND l.external_project_id IS NOT NULL AND l.confirmed_company_id=JSON_UNQUOTE(JSON_EXTRACT(l.raw_snapshot_json,'$.primaryCompanyId')) COLLATE utf8mb4_0900_bin
+  AND JSON_UNQUOTE(JSON_EXTRACT(l.raw_snapshot_json,'$.properties.hs_pipeline_stage')) COLLATE utf8mb4_0900_bin IN ('${stages.Planning}','${stages.Execution}','${stages.Review}')
+  AND NOT JSON_CONTAINS(l.intake_flags_json,'"${hubspotTicketOverflowFlag}"')
+  AND NOT EXISTS (SELECT 1 FROM business_deletion_locks d WHERE d.scope_id IN (CONCAT('project:',p.id),CONCAT('customer:',p.client_id)))
+  AND ${projectRuns}`;
+const linkedView = "l.connection_id=? AND l.external_project_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM business_deletion_locks d WHERE d.scope_id=CONCAT('customer:',l.client_id) OR d.scope_id=CONCAT('project:',l.project_id)) AND (l.binding_model='shared' OR (l.project_id IS NOT NULL AND l.sync_state<>'paused_recycled' AND (l.origin='hubspot' OR ?='1') AND EXISTS (SELECT 1 FROM projects p WHERE p.id=l.project_id AND p.deleted_at IS NULL AND p.project_owner_email=?)))";
+// One definition of a linked AIGC project wherever linked projects are counted or listed (P91, P95, P98, P109, P110): the
+// project is not deleted, and the project, its link row and the ledger row are of one customer and one connection. A
+// project under a deletion lock is counted and not shown.
+// Only aggregate ticket snapshots. An ownership hold hides the moved ticket's stage.
+// MySQL rejects JSON_TABLE over outer derived rows (P92/P93). Expand a local base row and correlate only by ID.
+const ticketStats = `(SELECT JSON_OBJECT(
+  'closed',COUNT(CASE WHEN NOT JSON_CONTAINS(o.intake_flags_json,'"ownership_changed"') AND ${ticketStage}='${hubspotStageIds.Completed}' THEN 1 END),
+  'known',COUNT(CASE WHEN NOT JSON_CONTAINS(o.intake_flags_json,'"ownership_changed"') AND ${ticketStage} IN ('${Object.values(hubspotStageIds).join("','")}') THEN 1 END),
+  'nonAigc',COUNT(CASE WHEN NOT JSON_CONTAINS(o.intake_flags_json,'"ownership_changed"')
+    AND o.binding_mode<>'aigc_origin'
+    AND (JSON_TYPE(JSON_EXTRACT(o.raw_snapshot_json,'$.properties.aigc_origin_key')) COLLATE utf8mb4_0900_bin='NULL'
+      OR JSON_UNQUOTE(JSON_EXTRACT(o.raw_snapshot_json,'$.properties.aigc_origin_key')) COLLATE utf8mb4_0900_bin='') THEN 1 END))
+  FROM hubspot_project_links b
+  CROSS JOIN JSON_TABLE(b.raw_snapshot_json,'$.ticketIds[*]' COLUMNS (ticket_id VARCHAR(255) PATH '$')) jt
+  JOIN hubspot_object_aliases a ON a.__uq_alias=UNHEX(SHA2(CAST(JSON_ARRAY(b.connection_id,'ticket',jt.ticket_id) AS CHAR CHARACTER SET utf8mb4),256))
+  JOIN hubspot_object_links o ON o.id=a.link_id
+  WHERE b.id=l.id) AS ticket_stats,`;
+// The stored mappings include environment imports. Resolve before pagination and keep the existing queue
+// predicates on a single row source. Never match a customer by a company still under ownership review.
+const waitingRows = "SELECT l.*," + ticketStats + `0 AS binding_count,0 AS own_count FROM (
+  SELECT w.*,c.name AS client_name FROM hubspot_project_links w
+  LEFT JOIN hubspot_company_clients m ON m.connection_id=w.connection_id AND m.kind='customer'
+    AND NOT JSON_CONTAINS(w.intake_flags_json,'"ownership_changed"')
+    AND m.company_id=JSON_UNQUOTE(JSON_EXTRACT(w.raw_snapshot_json,'$.primaryCompanyId')) COLLATE utf8mb4_0900_bin
+  LEFT JOIN clients c ON c.id=m.client_id AND c.deleted_at IS NULL AND c.status<>'Disabled'
+    AND NOT EXISTS (SELECT 1 FROM business_deletion_locks d WHERE d.scope_id=CONCAT('customer:',c.id))
+) l WHERE `;
+const waitingName = "CONCAT_WS(' ', " + projectName + ",LOWER(l.client_name),IF(JSON_CONTAINS(l.intake_flags_json,'\"ownership_changed\"'),'',LOWER(JSON_UNQUOTE(JSON_EXTRACT(l.raw_snapshot_json,'$.primaryCompanyName')))))";
+const bindingCount = "(SELECT COUNT(*) FROM hubspot_project_bindings b JOIN projects bp ON bp.id=b.project_id AND bp.client_id=b.client_id AND bp.deleted_at IS NULL WHERE b.project_link_id=l.id AND b.connection_id=l.connection_id AND b.client_id=l.client_id AND l.binding_model='shared') AS binding_count";
+// HubSpot Projects an AIGC project of one customer could be linked to (P98, P110).
+const candidateRows = "SELECT l.*,(SELECT cl.name FROM clients cl WHERE cl.id=l.client_id) AS client_name," + bindingCount + ",0 AS own_count FROM hubspot_project_links l WHERE l.connection_id=? AND l.origin='hubspot' AND l.external_project_id IS NOT NULL AND ((l.binding_model='shared' AND l.client_id=?) OR (l.binding_model='exclusive' AND l.client_id IS NULL AND l.request_id IS NULL AND l.project_id IS NULL AND l.sync_state='staging' AND NOT " + closedInHubSpot + "))";
 export const hubspotProjectSql = {
+  P108: `UPDATE hubspot_sync_jobs SET expected_revision=?,payload_json=JSON_SET(payload_json,'$.before',CAST(? AS JSON))
+    WHERE link_id=? AND sequence_no=? AND idempotency_key=? AND expected_revision=? AND operation='note'
+      AND dispatched_ms IS NULL AND state IN ('pending','retry')`,
+  /** Round 7A: the projects linked to one shared HubSpot Project, with who manages and who signs off each (workbench summary). */
+  P109: "SELECT b.project_id,b.auto_ticket,p.project_owner_email,p.sales_email,EXISTS (SELECT 1 FROM business_deletion_locks d WHERE d.scope_id=CONCAT('project:',p.id)) AS locked FROM hubspot_project_bindings b JOIN hubspot_project_links l ON l.id=b.project_link_id AND l.connection_id=b.connection_id AND l.client_id=b.client_id AND l.binding_model='shared' JOIN projects p ON p.id=b.project_id AND p.client_id=b.client_id AND p.deleted_at IS NULL WHERE b.project_link_id=? ORDER BY b.project_id",
+  // Language projects have no created_at. Their system root is inserted with the task, with the same timestamp.
+  P103: `SELECT lp.id,p.id AS project_id,p.client_id,l.id AS project_link_id,COALESCE(root.created_at,lp.updated_at) AS created ${sharedTasks}
+    LEFT JOIN aigc_folders root ON root.id=CONCAT('folder-language-',lp.id) AND root.language_project_id=lp.id
+    WHERE ${sharedEligible} AND ${ticketDue} AND (?='[]' OR JSON_CONTAINS(?,JSON_QUOTE(p.id)))
+    AND (COALESCE(root.created_at,lp.updated_at),lp.id)>(?,?)
+    ORDER BY created,lp.id LIMIT 20`,
+  // Lock the same eligibility at enqueue and dispatch. Only the create's own provisional link may be present.
+  P104: `SELECT lp.id ${sharedTasks} WHERE ${sharedEligible} AND p.id=? AND lp.id=? AND l.id=?
+    AND ${dueExcept(" AND o.id<>?")} FOR UPDATE`,
+  P105: `SELECT o.id FROM hubspot_object_links o JOIN language_projects lp ON lp.id=o.language_project_id AND lp.project_id=o.project_id
+    WHERE o.connection_id=? AND o.external_object_id IS NOT NULL AND o.sync_state IN ('synced','outbox_pending')
+    AND lp.production_start_date IS NOT NULL
+    AND JSON_UNQUOTE(JSON_EXTRACT(o.raw_snapshot_json,'$.properties.hs_pipeline')) COLLATE utf8mb4_0900_bin=?
+    AND JSON_UNQUOTE(JSON_EXTRACT(o.raw_snapshot_json,'$.properties.service_type')) COLLATE utf8mb4_0900_bin='video_generation'
+    AND ${ticketStage} IN ('${ticketUpdateStages.join("','")}')
+    AND ${ticketWriteBlockers.map(flag=>`NOT JSON_CONTAINS(o.intake_flags_json,'"${flag}"')`).join(" AND ")}
+    AND (?='[]' OR JSON_CONTAINS(?,JSON_QUOTE(o.project_id)))
+    AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(o.raw_snapshot_json,'$.properties.aigc_start_date')) COLLATE utf8mb4_0900_bin,'') IN ('','null')
+    AND NOT EXISTS (SELECT 1 FROM hubspot_sync_jobs j WHERE j.link_id=o.id AND j.operation='update'
+      AND j.idempotency_key=CONCAT('start:',lp.id,':',lp.production_start_date))
+    AND NOT JSON_CONTAINS(?,JSON_QUOTE(o.id)) ORDER BY (o.id<=?),o.id LIMIT 20`,
+  P106: `UPDATE hubspot_sync_jobs SET payload_json=JSON_SET(payload_json,'$.delivery',CAST(? AS JSON))
+    WHERE link_id=? AND sequence_no=? AND operation='create' AND dispatched_ms IS NOT NULL AND state IN ('running','uncertain')
+      AND JSON_EXTRACT(payload_json,'$.sharedProjectLinkId') IS NOT NULL`,
+  P107: "UPDATE hubspot_sync_jobs SET state='retry',result_code='FEATURE_DISABLED',next_ms=?,lease_owner=NULL,lease_until_ms=NULL,attempts=GREATEST(attempts-1,0) WHERE sequence_no=? AND state='running' AND lease_owner=? AND lease_until_ms>? AND dispatched_ms IS NULL",
   P01: "SELECT * FROM hubspot_project_links WHERE __uq_external=UNHEX(SHA2(CAST(JSON_ARRAY(?,?) AS CHAR CHARACTER SET utf8mb4),256)) FOR UPDATE",
   P02: "INSERT INTO hubspot_project_links(id,connection_id,external_project_id,origin,client_id,request_id,project_id,sync_state,raw_snapshot_json,intake_flags_json,inbound_sync_hash,remote_modified_ms,base_request_revision,base_plan_version) VALUES(?,?,?,'hubspot',?,?,NULL,?,?,?,?,?,?,?)",
   P03: "UPDATE hubspot_project_links SET client_id=?,request_id=?,sync_state=?,raw_snapshot_json=?,conflict_snapshot_json=?,intake_flags_json=?,inbound_sync_hash=?,remote_modified_ms=?,base_request_revision=?,base_plan_version=?,revision=revision+1 WHERE id=? AND revision=?",
@@ -27,6 +124,86 @@ export const hubspotProjectSql = {
   P12: "INSERT INTO hubspot_project_links(id,connection_id,external_project_id,origin,client_id,request_id,project_id,sync_state,raw_snapshot_json,intake_flags_json,op,op_state,op_payload_json,op_next_ms) VALUES(?,?,NULL,'aigc_origin',?,NULL,?,'outbox_pending','{}','[]','project_create','pending',?,?)",
   P13: "UPDATE hubspot_project_links SET intake_flags_json=?,sync_state=?,conflict_snapshot_json=?,revision=revision+1 WHERE id=? AND revision=?",
   P14: "SELECT * FROM hubspot_project_links WHERE project_id=? FOR UPDATE",
+  P69: "SELECT * FROM hubspot_project_bindings WHERE project_id=?",
+  P70: "SELECT * FROM hubspot_project_bindings WHERE project_id=? FOR UPDATE",
+  P71: "SELECT * FROM hubspot_project_links WHERE project_id=?",
+  P72: "SELECT * FROM hubspot_project_links WHERE id=?",
+  P73: "SELECT id FROM deseret_project_links WHERE id=?",
+  /** Every AIGC project linked to one shared HubSpot Project, locked after its ledger row (the order of hubspotProjectScope). */
+  P74: "SELECT * FROM hubspot_project_bindings WHERE project_link_id=? ORDER BY project_id FOR UPDATE",
+  /** A shared HubSpot Project has something to resume for while one linked AIGC project is live. */
+  P75: "SELECT b.project_id FROM hubspot_project_bindings b JOIN projects p ON p.id=b.project_id WHERE b.project_link_id=? AND p.deleted_at IS NULL AND p.status NOT IN ('已暂停','已终止') LIMIT 1",
+  P76: "DELETE FROM hubspot_project_bindings WHERE project_id=? AND revision=?",
+  /** The last link of a shared HubSpot Project is gone: the ledger row is an unlinked one again (design §3.3), in one statement,
+   * so the shape rule of ck_hs_project_model holds at every moment. Never used while a sent Project write is unresolved. */
+  P77: "UPDATE hubspot_project_links SET binding_model='exclusive',client_id=NULL,client_source=NULL,confirmed_company_id=NULL,planned_due_date=NULL,sync_state='staging',conflict_snapshot_json=NULL,intake_flags_json=?,released_ticket_ids='[]',baseline_ticket_ids='[]',complete_requested_by=NULL,complete_request_json=NULL,last_outbound_hash=NULL,op=NULL,op_state=NULL,op_payload_json=NULL,op_attempts=0,op_next_ms=NULL,op_lease_owner=NULL,op_lease_until_ms=NULL,op_dispatched_ms=NULL,op_result_code=NULL,revision=revision+1 WHERE id=? AND revision=? AND binding_model='shared'",
+  /** Unsent work waits (recoverably) instead of being claimed, with the reason as its result code: FEATURE_DISABLED while
+   * its switch is off (design §12), PROJECT_ON_HOLD while its shared HubSpot Project waits for a person (design §5).
+   * Same form as P45 and P47. */
+  P78: "UPDATE hubspot_sync_jobs SET state=IF(state='running','retry',state),lease_owner=NULL,lease_until_ms=NULL,next_ms=?,result_code=? WHERE sequence_no=? AND dispatched_ms IS NULL AND (state IN ('pending','retry') OR (state='running' AND lease_until_ms<=?))",
+  P79: "UPDATE hubspot_project_links SET op_next_ms=?,op_result_code='FEATURE_DISABLED' WHERE id=? AND op_state IN ('pending','retry') AND op_dispatched_ms IS NULL",
+  /** The set of AIGC projects linked to a shared HubSpot Project changed and the row itself did not: its revision still
+   * moves, so the workbench and anyone holding the old revision notice (design §6, "关联、解除…revision 加一"). */
+  P81: "UPDATE hubspot_project_links SET revision=revision+1 WHERE id=? AND revision=? AND binding_model='shared'",
+  // A claimed job whose shared Project went on hold before anything was sent: it waits like one parked at the claim (P78), and
+  // the attempt the claim counted is given back, so waiting for a person never uses up the retries kept for failed reads.
+  P82: "UPDATE hubspot_sync_jobs SET state='retry',result_code='PROJECT_ON_HOLD',next_ms=?,lease_owner=NULL,lease_until_ms=NULL,attempts=GREATEST(attempts-1,0) WHERE sequence_no=? AND state='running' AND lease_owner=? AND lease_until_ms>? AND dispatched_ms IS NULL",
+  // Many-to-one Spec §6 (round 4): linking AIGC projects to a HubSpot Project, and taking them off again. Every check made
+  // while linking is a locking read, so it sees what is committed now and not the transaction's older snapshot.
+  /** A project pushed by Deseret is never linked by hand. Its row is written in the transaction that creates the project. */
+  P83: "SELECT id FROM deseret_project_links WHERE id=? FOR SHARE",
+  /** The Ticket links of one AIGC project, locked last (order: project, ledger row, link rows, Ticket links). */
+  P84: "SELECT id,external_object_id,head_sequence_no,language_project_id,revision FROM hubspot_object_links WHERE project_id=? ORDER BY id FOR UPDATE",
+  /** Every Ticket ID those links answer to, merged aliases included. */
+  P85: "SELECT a.link_id,a.external_object_id FROM hubspot_object_aliases a JOIN hubspot_object_links l ON l.id=a.link_id WHERE l.project_id=? FOR SHARE",
+  /** First link: an unlinked ledger row becomes a shared one, in one statement (ck_hs_project_model holds at every moment). */
+  P86: "UPDATE hubspot_project_links SET binding_model='shared',client_id=?,client_source=?,confirmed_company_id=?,sync_state='synced',raw_snapshot_json=?,intake_flags_json=?,inbound_sync_hash=?,remote_modified_ms=?,baseline_ticket_ids=?,conflict_snapshot_json=NULL,revision=revision+1 WHERE id=? AND revision=? AND origin='hubspot' AND binding_model='exclusive' AND sync_state='staging' AND client_id IS NULL AND request_id IS NULL AND project_id IS NULL",
+  P87: "INSERT INTO hubspot_project_bindings(project_id,project_link_id,connection_id,client_id,auto_ticket,bound_by,bound_at) VALUES(?,?,?,?,?,?,?)",
+  P88: "UPDATE hubspot_project_bindings SET auto_ticket=?,revision=revision+1 WHERE project_id=? AND revision=?",
+  /** A write of this Ticket link that was sent and whose outcome is still open: never withdrawn, only reconciled. */
+  P89: "SELECT sequence_no FROM hubspot_sync_jobs WHERE link_id=? AND dispatched_ms IS NOT NULL AND state IN ('running','uncertain') LIMIT 1",
+  /** For how many language versions of a linked project a Ticket is due (design §7.1), as the detail page shows it. */
+  P90: "SELECT COUNT(*) AS n FROM language_projects lp JOIN projects p ON p.id=lp.project_id AND p.deleted_at IS NULL WHERE lp.project_id=? AND " + projectRuns + " AND " + ticketDue,
+  // The pages of the three views (50 rows and one more, to know whether another page follows), and their counts.
+  // Parameters of the search: the term, the term as a Project ID, the lower-cased term (twice for the linked view).
+  P91: "SELECT l.*," + ticketStats + "cl.name AS client_name," + bindingCount + ",(SELECT COUNT(*) FROM hubspot_project_bindings b JOIN projects p ON p.id=b.project_id AND p.client_id=b.client_id AND p.deleted_at IS NULL WHERE b.project_link_id=l.id AND b.connection_id=l.connection_id AND b.client_id=l.client_id AND l.binding_model='shared' AND p.project_owner_email=?) AS own_count FROM hubspot_project_links l JOIN clients cl ON cl.id=l.client_id AND cl.deleted_at IS NULL WHERE " + linkedView + " AND (?='' OR l.external_project_id=? OR LOCATE(?," + projectName + ")>0 OR LOCATE(?,LOWER(cl.name))>0) ORDER BY l.remote_modified_ms DESC,l.id LIMIT 51 OFFSET ?",
+  P92: waitingRows + waitingQueue + " AND (?='' OR l.external_project_id=? OR LOCATE(?," + waitingName + ")>0) ORDER BY l.remote_modified_ms DESC,l.id LIMIT 51 OFFSET ?",
+  P93: waitingRows + dismissedQueue + " AND (?='' OR l.external_project_id=? OR LOCATE(?," + waitingName + ")>0) ORDER BY l.remote_modified_ms DESC,l.id LIMIT 51 OFFSET ?",
+  P94: "SELECT (SELECT COUNT(*) FROM hubspot_project_links l JOIN clients cl ON cl.id=l.client_id AND cl.deleted_at IS NULL WHERE " + linkedView + ") AS linked,(SELECT COUNT(*) FROM hubspot_project_links WHERE " + waitingQueue + ") AS unlinked,(SELECT COUNT(*) FROM hubspot_project_links WHERE " + dismissedQueue + ") AS dismissed",
+  /** The AIGC projects linked to one HubSpot Project, with what the detail page shows of each. The caller lists only the
+   * projects its account manages and counts the rest. */
+  P95: "SELECT b.project_id,b.auto_ticket,b.revision,b.bound_at,p.name,p.status,p.project_owner_email,EXISTS (SELECT 1 FROM business_deletion_locks d WHERE d.scope_id=CONCAT('project:',p.id)) AS locked,(SELECT COUNT(*) FROM language_projects lp WHERE lp.project_id=p.id AND lp.status<>'已终止') AS language_count,(SELECT COUNT(*) FROM language_projects lp WHERE lp.project_id=p.id AND lp.status IN ('已交付','已归档')) AS delivered_count,(SELECT COUNT(*) FROM hubspot_object_links o WHERE o.project_id=p.id AND o.external_object_id IS NOT NULL) AS ticket_count," + terminatedOpenTickets + ",(SELECT COUNT(*) FROM language_projects lp WHERE lp.project_id=p.id AND " + projectRuns + " AND " + ticketDue + ") AS candidate_count,(SELECT COUNT(*) FROM hubspot_sync_jobs j JOIN hubspot_object_links o ON o.id=j.link_id WHERE o.project_id=p.id AND j.dispatched_ms IS NOT NULL AND j.state IN ('running','uncertain')) AS open_writes FROM hubspot_project_bindings b JOIN hubspot_project_links hl ON hl.id=b.project_link_id AND hl.connection_id=b.connection_id AND hl.client_id=b.client_id AND hl.binding_model='shared' JOIN projects p ON p.id=b.project_id AND p.client_id=b.client_id AND p.deleted_at IS NULL WHERE b.project_link_id=? ORDER BY b.project_id",
+  /** The Tickets of the projects linked to one HubSpot Project, and every ID each answers to (merged ones included). */
+  P96: "SELECT o.id,o.external_object_id,o.project_id,o.language_project_id,o.sync_state FROM hubspot_object_links o JOIN hubspot_project_bindings b ON b.project_id=o.project_id WHERE b.project_link_id=? AND o.external_object_id IS NOT NULL ORDER BY o.id",
+  P97: "SELECT a.link_id,a.external_object_id FROM hubspot_object_aliases a JOIN hubspot_object_links o ON o.id=a.link_id JOIN hubspot_project_bindings b ON b.project_id=o.project_id WHERE b.project_link_id=?",
+  /** HubSpot Projects an AIGC project of one customer could be linked to: that customer's shared ones, and unlinked ones
+   * still open in HubSpot (whose company the caller then checks). */
+  P98: candidateRows + " AND (?='' OR l.external_project_id=? OR LOCATE(?," + projectName + ")>0) ORDER BY (l.binding_model='shared') DESC,l.remote_modified_ms DESC,l.id LIMIT 300 OFFSET ?",
+  /** The same, for a typed Project ID (design §11.3): that Project and no other, whatever the names of the rest contain. */
+  // By the unique key of (connection, Project ID), as P01 reads it.
+  P110: candidateRows + " AND l.__uq_external=UNHEX(SHA2(CAST(JSON_ARRAY(?,?) AS CHAR CHARACTER SET utf8mb4),256)) LIMIT 1",
+  // Round 7A, Codex reviews 3–4 (N02): who owns these Ticket IDs, by any ID the Ticket answers to: an AIGC project or
+  // request, and whether that project is linked many-to-one. P113: the creates of such projects that are still being
+  // confirmed, with what each has been told of its Ticket (as P100) and whether it was sent. P115 (Codex reviews 5–6):
+  // for each of these IDs, the Ticket link that holds it as an alias, whose it is (project or request), its own ID and
+  // every alias it has: the same Ticket by all the IDs AIGC recorded for it.
+  P112: "SELECT t.ticket_id AS external_object_id,o.project_id,o.request_id,EXISTS (SELECT 1 FROM hubspot_project_bindings b WHERE b.project_id=o.project_id) AS bound FROM JSON_TABLE(?,'$[*]' COLUMNS (ticket_id VARCHAR(255) PATH '$')) t JOIN hubspot_object_aliases a ON a.__uq_alias=UNHEX(SHA2(CAST(JSON_ARRAY(?,'ticket',t.ticket_id) AS CHAR CHARACTER SET utf8mb4),256)) JOIN hubspot_object_links o ON o.id=a.link_id WHERE o.project_id IS NOT NULL OR o.request_id IS NOT NULL",
+  P113: "SELECT j.remote_object_id,j.dispatched_ms,o.conflict_snapshot_json,o.project_id FROM hubspot_sync_jobs j JOIN hubspot_object_links o ON o.id=j.link_id JOIN hubspot_project_bindings b ON b.project_id=o.project_id WHERE o.connection_id=? AND j.operation='create' AND j.state IN ('running','uncertain')",
+  P115: "SELECT t.ticket_id AS claimed_id,o.id AS link_id,o.project_id,o.request_id,o.external_object_id,b.external_object_id AS alias_id FROM JSON_TABLE(?,'$[*]' COLUMNS (ticket_id VARCHAR(255) PATH '$')) t JOIN hubspot_object_aliases a ON a.__uq_alias=UNHEX(SHA2(CAST(JSON_ARRAY(?,'ticket',t.ticket_id) AS CHAR CHARACTER SET utf8mb4),256)) JOIN hubspot_object_links o ON o.id=a.link_id LEFT JOIN hubspot_object_aliases b ON b.link_id=o.id",
+  /** The creates that are still being confirmed (P43, for a whole list at once): the Ticket ID HubSpot returned to each,
+   * what was read back of that Ticket and kept for the review (the Ticket's own ID and the IDs merged into it can differ
+   * from the one returned), and whether the create is of a project linked to the given HubSpot Project (`here`). */
+  P100: "SELECT j.remote_object_id,o.conflict_snapshot_json,EXISTS (SELECT 1 FROM hubspot_project_bindings b WHERE b.project_id=o.project_id AND b.project_link_id=?) AS here FROM hubspot_sync_jobs j JOIN hubspot_object_links o ON o.id=j.link_id WHERE j.operation='create' AND j.state IN ('running','uncertain')",
+  /** Of a list of Ticket IDs (a JSON array), the ones that are a Ticket of an AIGC project or request, by any ID the Ticket
+   * answers to. A Ticket only recorded from HubSpot (no project, no request) belongs to nobody yet and is not returned. */
+  P101: "SELECT t.ticket_id AS external_object_id,o.project_id FROM JSON_TABLE(?,'$[*]' COLUMNS (ticket_id VARCHAR(255) PATH '$')) t JOIN hubspot_object_aliases a ON a.__uq_alias=UNHEX(SHA2(CAST(JSON_ARRAY(?,'ticket',t.ticket_id) AS CHAR CHARACTER SET utf8mb4),256)) JOIN hubspot_object_links o ON o.id=a.link_id WHERE o.project_id IS NOT NULL OR o.request_id IS NOT NULL",
+  /** A create, of any project of this connection, that was sent and whose Ticket is not known yet. A Ticket nobody owns
+   * that is seen under a HubSpot Project meanwhile may be that one, whichever project the create is for: HubSpot is not
+   * asked whose it is, so until the create is settled such a Ticket is neither named, set aside nor taken as baseline. */
+  P102: "SELECT j.sequence_no FROM hubspot_sync_jobs j JOIN hubspot_object_links o ON o.id=j.link_id WHERE o.connection_id=? AND j.operation='create' AND j.dispatched_ms IS NOT NULL AND j.remote_object_id IS NULL AND j.state IN ('running','uncertain') LIMIT 1",
+  P99: "SELECT c.id,c.name FROM clients c WHERE c.id=? AND c.status<>'Disabled' AND c.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM business_deletion_locks d WHERE d.scope_id=CONCAT('customer:',c.id))",
+  /** Known Projects that are read again each run. A recycled row is read only while something can resume it. */
+  P80: "SELECT id,external_project_id FROM hubspot_project_links WHERE connection_id=? AND id>? AND external_project_id IS NOT NULL AND (sync_state<>'paused_recycled' OR request_id IS NOT NULL OR project_id IS NOT NULL OR binding_model='shared') ORDER BY id LIMIT 50",
   P15: "SELECT id FROM hubspot_object_links WHERE binding_mode='aigc_origin' AND request_id IS NULL AND language_project_id=? ORDER BY id FOR UPDATE",
   P16: "SELECT * FROM hubspot_project_links WHERE connection_id=? AND project_id IS NOT NULL AND external_project_id IS NOT NULL ORDER BY id LIMIT 200",
   P17: "SELECT lp.id FROM language_projects lp WHERE lp.project_id=? AND lp.status NOT IN ('已终止','已暂停','已交付','已归档','待分配','待补充资料') AND NOT EXISTS (SELECT 1 FROM hubspot_object_links l WHERE l.project_id=lp.project_id AND (l.language_project_id=lp.id OR l.language_project_id IS NULL)) ORDER BY lp.id LIMIT 20",
@@ -40,7 +217,7 @@ export const hubspotProjectSql = {
   P24: "UPDATE hubspot_project_links SET external_project_id=?,sync_state=?,raw_snapshot_json=?,inbound_sync_hash=?,last_outbound_hash=?,remote_modified_ms=?,revision=revision+1 WHERE id=? AND revision=?",
   P25: "UPDATE hubspot_project_links SET op_state=?,op_result_code=? WHERE id=? AND op_state='uncertain' AND op_dispatched_ms=?",
   P26: "SELECT d.id FROM deseret_project_links d JOIN projects p ON p.id=d.id JOIN clients cl ON cl.id=p.client_id AND cl.deleted_at IS NULL AND cl.status<>'Disabled' WHERE JSON_UNQUOTE(JSON_EXTRACT(d.state_json,'$.intake')) COLLATE utf8mb4_0900_bin='accepted' AND p.deleted_at IS NULL AND p.status NOT IN ('已暂停','已终止') AND NOT EXISTS (SELECT 1 FROM hubspot_project_links h WHERE h.project_id=p.id) ORDER BY d.id LIMIT 20",
-  P27: "SELECT id FROM hubspot_project_links WHERE connection_id=? AND project_id IS NOT NULL AND JSON_CONTAINS(JSON_EXTRACT(raw_snapshot_json,'$.ticketIds'),JSON_QUOTE(?)) LIMIT 1",
+  P27: "SELECT id FROM hubspot_project_links WHERE connection_id=? AND (project_id IS NOT NULL OR binding_model='shared') AND JSON_CONTAINS(JSON_EXTRACT(raw_snapshot_json,'$.ticketIds'),JSON_QUOTE(?)) LIMIT 1",
   P28: "DELETE FROM hubspot_project_links WHERE id=? AND revision=? AND external_project_id IS NULL",
   P29: "SELECT lp.*,v.name AS video_name,v.duration_seconds,v.aspect_ratio FROM language_projects lp LEFT JOIN project_videos v ON v.id=lp.video_id WHERE lp.id=? AND lp.project_id=? FOR UPDATE",
   P30: "SELECT status FROM language_projects WHERE project_id=? AND status<>'已终止'",

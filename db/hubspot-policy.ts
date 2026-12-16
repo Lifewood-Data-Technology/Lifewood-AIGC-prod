@@ -102,7 +102,7 @@ export function readHubSpotApproverKeys(values:NodeJS.ProcessEnv=process.env):Re
 }
 export interface HubSpotNonApplication {
   linkId:string;sequence:string;dispatchedMs:number;oldResultCode:string;portalId:string;pipelineId:string;executor:string;
-  operation:"patch"|"create"|"note";certificateId:string;evidenceSha256:string;terminalResolution:"REJECTED_WITHOUT_COMMIT";lateDelivery:"IMPOSSIBLE";
+  operation:"patch"|"create"|"note"|"update";certificateId:string;evidenceSha256:string;terminalResolution:"REJECTED_WITHOUT_COMMIT";lateDelivery:"IMPOSSIBLE";
   issuedAt:number;expiresAt:number;nonce:string;
 }
 const evidenceKeys=["linkId","sequence","dispatchedMs","oldResultCode","portalId","pipelineId","executor","operation","certificateId","evidenceSha256","terminalResolution","lateDelivery","issuedAt","expiresAt","nonce"] as const;
@@ -115,7 +115,7 @@ export async function adjudicateHubSpotNonApplication(db:HubSpotDatabase,config:
   const p=input.proposal as unknown as HubSpotNonApplication;
   if(!safeEmail(p.executor) || typeof p.linkId!=="string" || !p.linkId.trim() || p.linkId.length>255 || typeof p.sequence!=="string" || !/^[1-9]\d{0,18}$/.test(p.sequence) ||
     !Number.isSafeInteger(p.dispatchedMs) || p.dispatchedMs<0 || typeof p.oldResultCode!=="string" || !/^[A-Z0-9_]{1,64}$/.test(p.oldResultCode) ||
-    !["patch","create","note"].includes(p.operation) || typeof p.certificateId!=="string" || !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{4,127}$/.test(p.certificateId) ||
+    !["patch","create","note","update"].includes(p.operation) || typeof p.certificateId!=="string" || !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{4,127}$/.test(p.certificateId) ||
     typeof p.evidenceSha256!=="string" || !/^[a-f0-9]{64}$/.test(p.evidenceSha256) || p.terminalResolution!=="REJECTED_WITHOUT_COMMIT" || p.lateDelivery!=="IMPOSSIBLE" ||
     typeof p.nonce!=="string" || !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(p.nonce) ||
     !Number.isSafeInteger(p.issuedAt) || !Number.isSafeInteger(p.expiresAt) || p.expiresAt<=p.issuedAt || p.expiresAt-p.issuedAt>300000 || p.dispatchedMs>p.issuedAt) throw invalid();

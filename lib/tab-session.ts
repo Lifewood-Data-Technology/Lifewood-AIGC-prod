@@ -10,6 +10,12 @@ let restore = false;
 let previousProof = "";
 let previousProofs: string[] = [];
 const restoreChainKey = "lifewood-tab-restore-chain-v1";
+/** Which sign-in this page is in (round 7A; design §6.5, Codex design review D06): new on every page, on every sign-in
+ * with a password from the moment it is sent, and on sign-out. Kept in this page's memory only: nothing of a page's own
+ * outlives a reload, and what must (an attempt to link a project) is kept by the server. It is no credential: it is never
+ * sent. */
+const newLineage = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
+let lineage = "";
 export function prepareTabSession() {
   if (proof) return;
   try {
@@ -23,6 +29,7 @@ export function prepareTabSession() {
     }
   } catch { /* Storage is optional: a fresh page will require a password. */ }
   if (!proof) proof = Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, "0")).join("");
+  lineage = newLineage();
   try {
     window.sessionStorage.setItem(proofKey, proof);
     window.sessionStorage.setItem(restoreChainKey, JSON.stringify([proof, ...previousProofs].slice(0, 3)));
@@ -34,6 +41,9 @@ export function tabRestoreHeaderOptions(): Record<string, string>[] {
   return restore && previousProofs.length ? previousProofs.map(value => ({ "x-lifewood-restore": value })) : [tabRestoreHeaders()];
 }
 export function stopTabRestore() { restore = false; previousProof = ""; }
+/** A sign-in with a password is about to be sent (Codex review 6): from now on this page is in another sign-in, whatever
+ * that sign-in turns out to be. */
+export function beginTabSignIn() { lineage = newLineage(); }
 export function confirmTabSession() {
   previousProofs = [];
   try { window.sessionStorage.setItem(restoreChainKey, JSON.stringify([proof])); } catch { /* Optional reload recovery. */ }
@@ -47,9 +57,11 @@ export function resetTabSession() {
   try { window.sessionStorage.removeItem("lifewood-handover-dismissed"); } catch { /* UI-only reminder state. */ }
   proof = Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, "0")).join("");
   try { window.sessionStorage.setItem(proofKey, proof); } catch { /* Memory identity remains usable. */ }
+  lineage = newLineage();
   confirmTabSession();
 }
 export function tabHeaders() { return proof ? { "x-lifewood-tab": proof } : {}; }
+export function tabLineage() { return lineage; }
 const closeOutboxKey = "lifewood-closed-tab-v1";
 /** Only written when an owner actually closes; never a copy of a live owner's proof. */
 export async function flushClosingTab() {

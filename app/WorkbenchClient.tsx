@@ -50,12 +50,13 @@ import { PlatformFilesCache, FileReadError, type FileDetails, type DirectoryPage
 import { coreSyncReader, WorkbenchPoll, WorkspaceScope } from "../lib/platform-sync";
 import { withoutDeletedProjects } from "../lib/confirmed-project-deletion";
 import ProjectManagementWorkspace, { ProjectModal, ProjectFileActions, type PMListLocation } from "./ProjectManagementWorkspace";
+import { hubspotProjectLinkFor } from "../lib/hubspot-project-links";
 import { VideoAspect } from "./VideoAspect";
 import EditorTaskWorkspace from "./EditorTaskWorkspace";
 import DeseretProductionPanel from "./DeseretProductionPanel";
 import EditorTaskList, {type EditorTaskListSnapshot} from "./EditorTaskList";
 import MfaSettings from "./MfaSettings";
-import { workspaceFetch as fetch, tabHeaders, mayRestoreTabSession, tabRestoreHeaderOptions, confirmTabSession, releaseClosingTab, flushClosingTab, resetTabSession } from "../lib/tab-session";
+import { workspaceFetch as fetch, tabHeaders, mayRestoreTabSession, tabRestoreHeaderOptions, confirmTabSession, beginTabSignIn, releaseClosingTab, flushClosingTab, resetTabSession } from "../lib/tab-session";
 import { browserRecoveryKey } from "../lib/browser-recovery";
 import { accountDisplayName, applyNameTranslation, businessTitle, customerFeedbackSummary, languageLabel, eventLabel, selectableLanguageCode } from "../lib/business-locale";
 import NameTranslations from "./NameTranslations";
@@ -7210,7 +7211,7 @@ function ProjectsPage({
           locale={locale}
           close={() => setEditingProject(null)}
           submit={submitEdit}
-          hubspotLinked={Boolean(platform.hubspot && ((platform.hubspot.projectLinks ?? []).some(link => link.projectId === s(editingProject.id))
+          hubspotLinked={Boolean(platform.hubspot && (hubspotProjectLinkFor(platform.hubspot, editingProject.id)
             || platform.hubspot.links.some(link => link.projectId === s(editingProject.id))))}
         />
       ) : null}
@@ -23274,8 +23275,9 @@ function Workspace({
       case "projects":
 if (account.access === "project") return <ProjectManagementWorkspace platform={platform} locale={locale} search={search} initialClientId={projectClientFilter} onOpen={openProject} onBack={()=>navigate("projects")} listLocation={pmListLocation} onListLocation={setPMListLocation} onProjectDeleted={onProjectDeleted} refreshPlatform={refreshPlatform} mutate={projectActResult} toast={toast} renderFile={file=><ProjectFileActions file={file} locale={locale}/>}
           projectExtras={hubspotActive(platform.hubspot) ? project => <HubSpotProjectLinks summary={platform.hubspot} project={project} languages={platform.languages} clients={platform.clients} locale={locale} refresh={refresh} accountEmail={platform.account.email} localize={message => localizedError(message, locale)} /> : undefined}
-          listSection={new URLSearchParams(projectOverviewQuery).get("section") === "intake" ? "intake" : "projects"}
-          onListSection={section => navigate("projects", section === "intake" ? { section: "intake" } : {})}
+          listSection={new URLSearchParams(projectOverviewQuery).get("section") === "hubspot" ? "hubspot" : new URLSearchParams(projectOverviewQuery).get("section") === "intake" ? "intake" : "projects"}
+          onListSection={section => navigate("projects", section === "projects" ? {} : { section })}
+          hubspotQuery={projectOverviewQuery} onHubSpotLocation={params => navigate("projects", params)}
           intakeQueue={platform.permissions["projects.manage"] ? {
             count: pmIntakeQueue(platform.projectRequests, platform.projects, platform.languages).filter(row => row.status === "submitted").length,
             render: () => <ProjectRequestsPage embedded platform={platform} locale={locale} act={act} actResult={actResult} refresh={refresh} toast={toast} onOpen={openProject}
@@ -23924,6 +23926,8 @@ function WorkbenchSession() {
       const prepared = await requestSession({ method: "PUT", signal: controller.signal });
       if (!prepared.response.ok) throw new Error("LOGIN_PREPARATION_FAILED");
       if (sessionCheckId.current !== checkId || controller.signal.aborted) return null;
+      // A new sign-in from here on: what went on for the sign-in before stops (Codex review 6; design §6.5, D06).
+      beginTabSignIn();
       loginPending.current = true;
       setLoginProgress(locale === "zh" ? "正在验证账号…" : "Verifying your account…");
       const { response, body } = await requestSession<{ account?: Account; error?: string; code?: string }>({

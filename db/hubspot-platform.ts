@@ -5,7 +5,7 @@ import type { HubSpotAction, HubSpotIntakeState, HubSpotLinkSummary, HubSpotPlat
 import { describeHubSpotTicket, hubspotProjectStageName, hubspotStageName } from "../lib/hubspot-contract";
 import { hubspotSql as sql } from "./hubspot-sql";
 import { hubspotProjectSql as psql } from "./hubspot-project-sql";
-import { pendingProjectTickets, projectReviewChanges } from "./hubspot-project";
+import { boundCreates, pendingProjectTickets, projectReviewChanges, ticketOwnership, ticketShown } from "./hubspot-project";
 import { canResolveTicketDiff, visibleLink, linkReadSql, type Actor, recheck } from "./hubspot-api-access";
 import { PublicError } from "../lib/security-controls";
 
@@ -20,7 +20,7 @@ function nonnegativeInteger(value:unknown):number|null {
 
 /** Plan v2 §6: why a staged Project waits and what this account may do. Reads local state only (no network). */
 /** Plan v3 §3.2: what the settings say about a company (Deseret fixed; stored rows first; environment fallback). */
-function companySetting(company:string|null,config:Partial<HubSpotConfig>|null,stored:ReadonlyMap<string,{kind:string;clientId:string|null;name?:string|null}>):{kind:"customer"|"shared"|"deseret"|"none";clientId:string|null} {
+export function companySetting(company:string|null,config:Partial<HubSpotConfig>|null,stored:ReadonlyMap<string,{kind:string;clientId:string|null;name?:string|null}>):{kind:"customer"|"shared"|"deseret"|"none";clientId:string|null} {
   if(!company) return {kind:"none",clientId:null};
   if(config?.deseretCompanyId && config.deseretClientId && company===config.deseretCompanyId) return {kind:"deseret",clientId:config.deseretClientId};
   const row=stored.get(company);
@@ -42,7 +42,8 @@ function companyReview(row:RowDataPacket,raw:{primaryCompanyId?:unknown},config:
   const accepted=Boolean(row.project_id),allowed=actor.role==="project" && canBind;
   const actions:("accept_new_company"|"restore_hubspot"|"reassign_request")[]=[];
   if(allowed && current && sameCustomer) actions.push("accept_new_company");
-  if(allowed && writable && current && confirmed && current!==confirmed && (!config?.writeProjectAllowlist?.length || (row.project_id && config.writeProjectAllowlist.includes(String(row.project_id))))) actions.push("restore_hubspot");
+  // Not for a shared Project (db/hubspot-api-review.ts): its company is put right in HubSpot itself.
+  if(allowed && writable && row.binding_model!=="shared" && current && confirmed && current!==confirmed && (!config?.writeProjectAllowlist?.length || (row.project_id && config.writeProjectAllowlist.includes(String(row.project_id))))) actions.push("restore_hubspot");
   if(allowed && current && !sameCustomer && !accepted && row.request_id) actions.push("reassign_request");
   return {fromCompanyId:confirmed,toCompanyId:current,fromCompanyName:nameOf(confirmed,base?.primaryCompanyId===confirmed?base?.primaryCompanyName:null),
     toCompanyName:nameOf(current,(raw as {primaryCompanyName?:unknown}).primaryCompanyName),toKind:setting.kind,toClientId:setting.clientId,sameCustomer,accepted,actions};
@@ -124,7 +125,7 @@ function deliveryLinkSummary(row:RowDataPacket):HubSpotLinkSummary {
 
 /** A Project link is visible when its request or project is: Sales sees their own requests and projects; a PM sees requests
  * assigned to them or unassigned, and projects they manage; unaccepted staging is a binding PM's intake queue only. */
-async function visibleProjectLink(c:NativeReader,actor:Actor,row:RowDataPacket,canBind:boolean) {
+export async function visibleProjectLink(c:NativeReader,actor:Actor,row:RowDataPacket,canBind:boolean) {
   // Round-2 review #1: a customer or project under a deletion lock is hidden, as in every business query.
   const [locks]=await c.execute<RowDataPacket[]>("SELECT 1 FROM business_deletion_locks WHERE scope_id=? OR scope_id=? LIMIT 1",["customer:"+String(row.client_id??""),"project:"+String(row.project_id??"")]);
   if(locks.length) return false;
@@ -156,6 +157,12 @@ export async function hubSpotPlatformSummary(db:HubSpotDatabase|NativeReader,act
     const [conn]=(await c.execute<RowDataPacket[]>(linkReadSql(sql.C01,lock)))[0];
     if(!conn || conn.mode==="off")return {mode:"off",createEnabled:false,completedWriteback:false,serverBusinessDate,links:[],actions:[],requestsAccess:intake};
     await recheck(c,actor);
+    // Codex reviews 3–5 (N02): a Ticket of a project that is linked many-to-one is named to that project's own people only.
+    // `creates`: what the creates of such projects that are still being confirmed know of their Tickets, by every ID AIGC
+    // recorded for each, and the Ticket links that hold one of them (boundCreates). Asked once, and only where something
+    // could be one of them.
+    let creates:ReturnType<typeof boundCreates>|undefined;
+    const known=()=>creates ??= boundCreates(c,conn.id);
     const links:HubSpotLinkSummary[]=[];
     for(const id of intake?clientIds:[]){
       const refs=(await c.execute<RowDataPacket[]>(linkReadSql(sql.L07,lock),[id,null,null]))[0];
@@ -164,6 +171,16 @@ export async function hubSpotPlatformSummary(db:HubSpotDatabase|NativeReader,act
         try { row=(await visibleLink(c,actor,ref.id,lock)).link; }
         catch(err){if(err instanceof PublicError && (err.status===404 || err.status===409)) continue;throw err;}
         if(row.connection_id!==conn.id || row.client_id!==id) continue;
+        // A Ticket nobody has taken yet is offered to every PM of the customer. One that a create of a project linked
+        // many-to-one is being confirmed for is that project's Ticket, read from HubSpot before the create was settled:
+        // it is not offered (N02), whether that create knows it by the ID it has here or by one merged into it (review 4).
+        // Once the create is settled the Ticket is recorded with its project.
+        if(!row.project_id && !row.request_id && row.external_object_id) {
+          const pending=await known();
+          // A sent create without any known ID can be any unclaimed Ticket.
+          // Do not disclose its number or subject via links while projectLinks withholds it.
+          if(pending.unknown || pending.claimed.has(String(row.external_object_id)) || pending.links.has(String(row.id))) continue;
+        }
         const flags:string[]=JSON.parse(row.intake_flags_json);
         // Round-3 #1: a Ticket moved to another company shows no remote content to the old customer's people.
         const props=flags.includes("ownership_changed") ? {} : JSON.parse(row.raw_snapshot_json).properties ?? {};
@@ -202,6 +219,8 @@ export async function hubSpotPlatformSummary(db:HubSpotDatabase|NativeReader,act
     if(intake && projectMode){
       const rows:RowDataPacket[]=[];
       const hubspotConfig=config as Partial<HubSpotConfig>|null;
+      // New links can be made (db/hubspot-api-bindings.ts bindingEnabled).
+      const linking=hubspotConfig?.sharedBindingEnabled===true && hubspotConfig.projectIntakeMode==="ledger";
       const [storedRows]=await c.execute<RowDataPacket[]>(psql.P51);
       const stored=new Map(storedRows.map(row=>[String(row.company_id),{kind:String(row.kind),clientId:row.client_id==null?null:String(row.client_id),name:textValue(row.company_name)}]));
       for(const id of clientIds) rows.push(...(await c.execute<RowDataPacket[]>(psql.P10,[conn.id,id]))[0]);
@@ -210,31 +229,69 @@ export async function hubSpotPlatformSummary(db:HubSpotDatabase|NativeReader,act
         const [[counts]]=await c.execute<RowDataPacket[]>(psql.P67,[conn.id,conn.id]);
         projectQueue={waiting:Number(counts?.waiting ?? 0),dismissed:Number(counts?.dismissed ?? 0)};
       }
+      // N02: who owns the Tickets these rows list (ticketOwnership: one read for the whole list). A shared Project sends no
+      // Ticket ID at all.
+      const listedBy=(row:RowDataPacket):string[]=>{
+        if(row.binding_model==="shared") return [];
+        try {const listed=(JSON.parse(String(row.raw_snapshot_json || "{}")) as {ticketIds?:unknown}).ticketIds;return Array.isArray(listed) ? listed.map(String) : []} catch {return []}
+      };
+      const listedIds=[...new Set(rows.flatMap(listedBy))];
+      const ownership=listedIds.length ? await ticketOwnership(c,conn.id,listedIds,await known()) : null;
+      const shownAs=(row:RowDataPacket,ticketId:string)=>ownership ? ticketShown(ownership,row.project_id,ticketId) : "named" as const;
+      /** The IDs of these Tickets that may be named on the row, and how many of the others are another project's or not settled. */
+      const told=(row:RowDataPacket,ids:string[])=>({named:ids.filter(id=>shownAs(row,id)==="named"),
+        elsewhere:ids.filter(id=>shownAs(row,id)==="elsewhere").length,unsettled:ids.filter(id=>shownAs(row,id)==="unsettled").length});
       for(const row of rows){
+        // Many-to-one Spec §11.5 (T7A.2): a shared Project is shown with the linked projects this account manages or signs
+        // off. A PM who may link also sees one that has none of theirs (to add a project to it); nobody else does.
+        const shared=row.binding_model==="shared";
+        let boundProjects:{projectId:string;autoTicket:boolean}[]|undefined,bindingCount=0;
+        if(shared) {
+          const [bindings]=await c.execute<RowDataPacket[]>(psql.P109,[row.id]);
+          bindingCount=bindings.length;
+          boundProjects=bindings.filter(b=>!Number(b.locked) && (actor.role==="client" ? b.sales_email : b.project_owner_email)===actor.email)
+            .map(b=>({projectId:String(b.project_id),autoTicket:Boolean(Number(b.auto_ticket))}));
+          if(!boundProjects.length && !(actor.role==="project" && canBind)) continue;
+          const [locks]=await c.execute<RowDataPacket[]>("SELECT 1 FROM business_deletion_locks WHERE scope_id=? OR scope_id=? LIMIT 1",["customer:"+String(row.client_id??""),"project:"]);
+          if(locks.length) continue;
+        }
         // Review #1: the same per-record business scope as requests and projects, not just the customer.
-        if(!(await visibleProjectLink(c,actor,row,canBind))) continue;
+        else if(!(await visibleProjectLink(c,actor,row,canBind))) continue;
         // Round-2 review #1/#2: after a company change, the new company's details stay hidden until a person resolves it.
         const flagsNow:string[]=JSON.parse(row.intake_flags_json);
         const hideRemote=flagsNow.includes("ownership_changed");
+        const mayReview=!shared || (actor.role==="project" && canBind && Boolean(boundProjects?.length));
         const raw=hideRemote ? {} : JSON.parse(row.raw_snapshot_json),props=raw.properties ?? {};
         // 2026-12-10: a staged Project that HubSpot cancelled, completed, archived or deleted leaves the list by itself.
         // The link stays staged, so it returns when HubSpot reopens the Project.
         if(stagedProjectClosed(row,flagsNow,raw)) continue;
         const dismissed=dismissedProject(row,flagsNow);
+        // T7A.2: the Ticket IDs of a shared Project belong to several PMs' projects; its own page sorts them by who may see
+        // them. While projects can be linked, a Project nobody is linked to yet is a candidate, and one of its Tickets may
+        // be another AIGC project's: its IDs stay here too (the candidates name the ones a first link would leave alone).
+        // With linking off a row that is not shared is sent as before, less the Tickets of projects linked many-to-one and,
+        // while a create of such a project knows nothing of its Ticket, those nobody owns (N02): those are counted, on a
+        // one-to-one and a request row as well, whatever the switch says.
+        const sendsIds=!shared && !(linking && !row.project_id && !row.request_id) && !hideRemote;
+        const listed=told(row,sendsIds && Array.isArray(raw.ticketIds) ? raw.ticketIds.map(String) : []);
+        // What blocks the project is unchanged (pendingProjectTickets); the page is told how many of them it cannot name.
+        const waiting=told(row,!hideRemote && row.project_id ? await pendingProjectTickets(c,row) : []);
         projectLinks.push({id:row.id,externalProjectId:row.external_project_id,requestId:row.request_id,projectId:row.project_id,clientId:row.client_id,
           name:textValue(props.hs_name),stage:hubspotProjectStageName(props.hs_pipeline_stage),syncState:row.sync_state,flags:JSON.parse(row.intake_flags_json),
           externalDueDate:textValue(props.hs_target_due_date),languages:textValue(props.language),
           ticketCount:Array.isArray(raw.ticketIds)?raw.ticketIds.length:0,revision:Number(row.revision),
-          ticketIds:!hideRemote && Array.isArray(raw.ticketIds)?raw.ticketIds.map(String):[],
-          pendingTicketIds:!hideRemote && row.project_id?await pendingProjectTickets(c,row):[],
-          ...(!hideRemote && row.sync_state==="pending_review" ? {reviewChanges:projectReviewChanges(row.conflict_snapshot_json)} : {}),
+          // A one-to-one row is sent exactly as before: only a shared Project says what it is.
+          ...(shared ? {bindingModel:"shared" as const,boundProjects,bindingCount} : {}),
+          ticketIds:listed.named,...(listed.elsewhere ? {ticketsElsewhere:listed.elsewhere} : {}),...(listed.unsettled ? {ticketsUnsettled:listed.unsettled} : {}),
+          pendingTicketIds:waiting.named,...(waiting.elsewhere ? {pendingElsewhere:waiting.elsewhere} : {}),...(waiting.unsettled ? {pendingUnsettled:waiting.unsettled} : {}),
+          ...(mayReview && !hideRemote && row.sync_state==="pending_review" ? {reviewChanges:projectReviewChanges(row.conflict_snapshot_json)} : {}),
           outbound:row.op?{op:row.op,state:String(row.op_state),resultCode:row.op_result_code??null}:null,
           companyId:hideRemote ? null : textValue(raw.primaryCompanyId),companyName:hideRemote ? null : textValue(raw.primaryCompanyName),
           plannedDueDate:textValue(row.planned_due_date),clientSource:row.client_source==="mapping" || row.client_source==="project" ? row.client_source : null,
           ...(row.sync_state==="staging" && !row.client_id ? {intake:await intakeState(c,row,raw,hubspotConfig,stored,actor,canBind,access.manageCustomers===true)} : {}),
           ...(dismissed ? {dismissed} : {}),
           // The remote stays hidden after an ownership change; only a binding PM sees which company it moved to, to resolve it.
-          ...(row.sync_state==="pending_review" && actor.role==="project" && canBind ? {companyReview:companyReview(row,JSON.parse(row.raw_snapshot_json),hubspotConfig,stored,actor,canBind,conn.mode==="controlled_bidirectional")} : {})});
+          ...(mayReview && row.sync_state==="pending_review" && actor.role==="project" && canBind ? {companyReview:companyReview(row,JSON.parse(row.raw_snapshot_json),hubspotConfig,stored,actor,canBind,conn.mode==="controlled_bidirectional")} : {})});
       }
     }
     if(delivery){
@@ -247,7 +304,9 @@ export async function hubSpotPlatformSummary(db:HubSpotDatabase|NativeReader,act
         !(config && "writeProjectAllowlist" in config && config.writeProjectAllowlist?.length),
       serverBusinessDate,links,...(projectMode?{projectLinks}:{}),...(projectQueue?{stagedCounts:projectQueue}:{}),
       ...(config && "writeProjectAllowlist" in config && config.writeProjectAllowlist?.length ? {writeProjects:config.writeProjectAllowlist.filter(id=>links.some(link=>link.projectId===id))} : {}),actions:!intake?[]:actor.role==="project" && canBind?["sync","bind"]:["sync"],requestsAccess:intake,
-      ...(config && "intakeUnit" in config && config.intakeUnit==="project" ? {intakeUnit:"project" as const} : {})};
+      ...(config && "intakeUnit" in config && config.intakeUnit==="project" ? {intakeUnit:"project" as const} : {}),
+      ...(intake && projectMode && actor.role==="project" && canBind && (config as Partial<HubSpotConfig>).sharedBindingEnabled===true &&
+        (config as Partial<HubSpotConfig>).projectIntakeMode==="ledger" ? {sharedBinding:true as const} : {})};
   };
   return 'transaction' in db ? db.transaction(read) : read(db);
 }

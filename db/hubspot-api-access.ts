@@ -6,6 +6,13 @@ import type { getAccount, mutationAuthority } from "./backend";
 import { hubspotSql as sql } from "./hubspot-sql";
 import { PublicError } from "../lib/security-controls";
 import { visibleCustomerSql } from "./business-visibility";
+import { HubSpotScopeConflict } from "./hubspot-project-scope";
+import { hubspotProjectSql as psql } from "./hubspot-project-sql";
+
+export function publicScopeConflict(error:unknown):never {
+  if(error instanceof HubSpotScopeConflict) throw new PublicError("Conflicting HubSpot Project links.",409,error.code);
+  throw error;
+}
 
 export const conflict = () => new PublicError("The Ticket or local record changed. Reload and review.",409,"HUBSPOT_CONFLICT");
 export const hidden = () => new PublicError("The record is unavailable.",404,"HUBSPOT_NOT_FOUND");
@@ -49,10 +56,11 @@ export async function connectionFor(c:PoolConnection, portalId:string, pipelineI
 export function linkReadSql(sql:string, lock:boolean) {
   return lock ? sql : sql.replace(/ FOR UPDATE$/, "");
 }
-export async function activeProject(c:NativeReader,actor:Actor,id:string,languageId:string|null,lock=true) {
+/** `closedToo`: the project may be archived or terminated (who manages it is asked, not whether it still runs). */
+export async function activeProject(c:NativeReader,actor:Actor,id:string,languageId:string|null,lock=true,closedToo=false) {
   const [[project]]=await c.execute<RowDataPacket[]>(linkReadSql(sql.B07,lock),[id]);
   if(!project || (actor.role==="project"?project.project_owner_email!==actor.email:project.sales_email!==actor.email)) throw hidden();
-  if(["已归档","已终止"].includes(String(project.status))) throw conflict();
+  if(!closedToo && ["已归档","已终止"].includes(String(project.status))) throw conflict();
   const [[client]]=await c.execute<RowDataPacket[]>(linkReadSql(sql.B06,lock),[project.client_id]);
   if(!client || (actor.role==="client" && client.owner_email!==actor.email)) throw hidden();
   const [[language]]=await c.execute<RowDataPacket[]>(linkReadSql("SELECT id,revision,video_id,status FROM language_projects WHERE id=? AND project_id=? FOR UPDATE",lock),[languageId,id]);
@@ -63,6 +71,21 @@ export async function activeProject(c:NativeReader,actor:Actor,id:string,languag
   ]);
   if(locks.length) throw hidden();
   return {project,client,language};
+}
+/** Many-to-one Spec §5: a HubSpot Project shared by several AIGC projects is reviewed by the PM of any one of them. The ledger
+ * row is locked by the caller first; its links are locked here. Returns every link and the projects this actor manages;
+ * an actor who manages none of them is told the record is unavailable. A project counts whatever its status (decision 6
+ * names the PM of any linked project): were only running projects counted, a HubSpot Project whose projects are all
+ * archived could be reviewed by nobody. A project under a deletion lock does not count. */
+export async function sharedProjectPm(c:PoolConnection,actor:Actor,projectLinkId:string) {
+  const [bindings]=await c.execute<RowDataPacket[]>(psql.P74,[projectLinkId]);
+  const managed:string[]=[];
+  for(const binding of bindings) {
+    try {await activeProject(c,actor,String(binding.project_id),null,true,true);managed.push(String(binding.project_id));}
+    catch(error) {if(!(error instanceof PublicError)) throw error;}
+  }
+  if(!managed.length) throw hidden();
+  return {bindings,managed};
 }
 export async function visibleLink(c:NativeReader,actor:Actor,id:string,lock=true) {
   const [[link]]=await c.execute<RowDataPacket[]>(linkReadSql(sql.L02,lock),[id]);

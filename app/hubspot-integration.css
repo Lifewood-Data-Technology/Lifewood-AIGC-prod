@@ -505,3 +505,125 @@ fieldset.hs-step { gap: 10px; }
 .hs-project-tools { display: inline-flex; flex-wrap: wrap; gap: 8px; margin-inline-start: auto; }
 .hs-project-body { display: grid; gap: 10px; min-width: 0; }
 .hs-project-body .hs-project-source { margin: 0; }
+
+/* ---------- many-to-one: the HubSpot Project of an AIGC project (Spec §11.3–§11.5) ---------- */
+.hs-pl-field { grid-column: 1 / -1; display: grid; gap: 6px; min-width: 0; }
+.hs-pl-label { font-size: 13px; font-weight: 600; }
+.hs-pl-field > small { color: var(--muted); font-size: .8125rem; line-height: 1.4; font-weight: 400; }
+.hs-pl-combo { position: relative; min-width: 0; }
+.hs-pl-combo > input { width: 100%; min-height: 44px; }
+.hs-pl-combo > input:disabled { cursor: not-allowed; }
+.hs-pl-popup { position: absolute; z-index: 30; top: calc(100% + 4px); left: 0; right: 0; max-height: min(336px, 46vh); overflow-y: auto; overscroll-behavior: contain;
+  padding: 6px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); box-shadow: 0 12px 32px rgb(0 0 0 / .16); }
+.hs-pl-popup ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.hs-pl-popup [role="option"] { display: grid; gap: 3px; min-height: 44px; padding: 8px 10px; border-radius: 8px; cursor: pointer; }
+.hs-pl-popup [role="option"].is-active { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent); }
+.hs-pl-popup [role="option"][aria-disabled="true"] { cursor: not-allowed; }
+.hs-pl-popup [role="option"][aria-disabled="true"] > .hs-pl-title > strong, .hs-pl-popup [role="option"][aria-disabled="true"] > .hs-pl-facts { color: var(--muted); }
+.hs-pl-title { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.hs-pl-title > strong { font-size: 14px; font-weight: 650; overflow-wrap: anywhere; }
+.hs-pl-facts { display: flex; flex-wrap: wrap; gap: 2px 14px; color: var(--muted); font-size: 12.5px; font-weight: 400; }
+.hs-pl-facts > span { overflow-wrap: anywhere; }
+.hs-pl-message { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; margin: 0; padding: 10px; color: var(--muted); font-size: 13px; }
+.hs-pl-message[role="alert"] { color: var(--bad); }
+.hs-pl-more { border-top: 1px solid var(--line-soft); }
+.hs-pl-skeleton > li { display: grid; gap: 6px; padding: 10px; }
+.hs-pl-skeleton span { display: block; height: 12px; border-radius: 6px; background: var(--surface-2); animation: hs-pl-pulse 1.2s ease-in-out infinite; }
+.hs-pl-skeleton span:first-child { width: 46%; height: 14px; }
+.hs-pl-skeleton span:last-child { width: 72%; }
+@keyframes hs-pl-pulse { 50% { opacity: .45; } }
+@media (prefers-reduced-motion: reduce) { .hs-pl-skeleton span { animation: none; } }
+.hs-pl-error { margin: 2px 0 0; font-size: 13px; }
+.hs-pl-choice { display: grid; gap: 8px; min-width: 0; }
+.hs-pl-chosen { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px 14px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); }
+.hs-pl-chosen > div { display: grid; gap: 3px; min-width: 0; }
+.hs-pl-chosen > button { flex: none; }
+.hs-pl-check > span > small { display: block; }
+/* Inside the two project forms the generic label rules are vertical and style the caption as a field name: these
+   choices are rows there too, as they are in the confirmation dialog. */
+.app-shell .modal-grid label.hs-pl-check, .pm-modal form label.hs-pl-check { display: flex; flex-direction: row; align-items: flex-start; gap: 10px; margin: 0; }
+.app-shell .modal-grid label.hs-pl-check > input, .pm-modal form label.hs-pl-check > input { flex: none; width: 16px; height: 16px; min-height: 0; margin: 3px 0 0; padding: 0; }
+.app-shell .modal-grid label.hs-pl-check > span, .pm-modal form label.hs-pl-check > span { display: grid; gap: 2px; min-width: 0; color: var(--text); font-size: .9375rem; font-weight: 650; letter-spacing: 0; text-transform: none; }
+.app-shell .modal-grid label.hs-pl-check > span small, .pm-modal form label.hs-pl-check > span small { display: block; margin: 0; color: var(--muted); font-size: 12.5px; font-weight: 400; }
+.hs-pl-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
+.hs-pl-cleared { margin: 0; color: var(--muted); font-size: 13px; }
+.hs-pl-field :focus-visible, .hs-pl-confirm :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* first-link confirmation: a dialog of its own, above the form it was opened from */
+.app-shell dialog.modal-card:is(.hs-pl-confirm,.hs-ledger-modal) { position: fixed; inset: 0; margin: auto; padding: 0; width: min(560px, calc(100vw - 32px)); max-height: calc(100dvh - 40px);
+  overflow: hidden; border: 1px solid var(--line); border-radius: 16px; background: var(--surface); color: var(--text); }
+.app-shell dialog.modal-card:is(.hs-pl-confirm,.hs-ledger-modal)[open] { display: flex; flex-direction: column; }
+:is(.hs-pl-confirm,.hs-ledger-modal)::backdrop { background: rgb(0 0 0 / .45); }
+:is(.hs-pl-confirm,.hs-ledger-modal) > header { padding: 18px 24px 4px; }
+:is(.hs-pl-confirm,.hs-ledger-modal) > .hs-dialog-body { overflow-y: auto; min-height: 0; }
+.app-shell dialog.modal-card:is(.hs-pl-confirm,.hs-ledger-modal) > footer { padding: 14px 24px; border-top: 1px solid var(--line); }
+.hs-pl-first { display: grid; gap: 8px; padding: 12px 14px; border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent); border-radius: 10px; background: var(--warn-soft); }
+.hs-pl-first > strong { font-size: 14px; }
+.hs-pl-first p { margin: 0; font-size: 13.5px; line-height: 1.55; }
+.hs-pl-first summary { cursor: pointer; width: fit-content; color: var(--accent); font-weight: 600; font-size: 13px; }
+/* The title takes the first focus by script only (it is not in the tab order), so it shows no ring. */
+.hs-pl-confirm h2 { overflow-wrap: anywhere; text-wrap: balance; }
+.hs-pl-confirm h2:focus { outline: none; }
+.hs-pl-tickets { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+.hs-pl-tickets > li { padding: 2px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); font-size: 13px; }
+.hs-pl-first details > .hs-pl-tickets { margin-top: 8px; }
+/* project lists: the HubSpot Project under the project's name */
+.pm-hubspot-line { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pm-workspace .pm-project-table td:nth-child(2) .pm-hubspot-line:has(> button) { overflow: visible; }
+.pm-workspace .pm-hubspot-line > button { display: block; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pm-workspace .pm-hubspot-line > button:focus-visible { outline-offset: -2px; }
+/* Quiet, but still readable: the fainter grey is under 4.5:1 on the list's background at this size. */
+.pm-hubspot-line.is-unlinked { color: var(--muted); font-style: italic; }
+@media (max-width: 720px) {
+  .hs-pl-chosen { flex-direction: column; }
+  .hs-pl-popup { max-height: 52vh; }
+  .hs-pl-confirm > header, .hs-pl-confirm > .hs-dialog-body, .app-shell dialog.modal-card.hs-pl-confirm > footer { padding-left: 16px; padding-right: 16px; }
+}
+
+/* HubSpot Projects. Each table owns its horizontal scroll area. */
+.pm-workspace .pm-list-sections { flex-wrap: wrap; }
+.hs-ledger { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; min-width: 0; color: var(--text); }
+.hs-ledger-content { display: contents; }
+.hs-ledger :is(h2,h3,p) { margin: 0; overflow-wrap: anywhere; }
+.hs-ledger h2 { font-size: 1.3rem; margin-bottom: 8px; }
+.hs-ledger h3 { font-size: 1rem; margin-top: 8px; }
+.hs-ledger-bar, .hs-ledger-bar form, .hs-ledger-bar .pm-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; min-width: 0; }
+.hs-ledger-bar { justify-content: space-between; }
+.hs-ledger-bar form { flex: 1 1 300px; }
+.hs-ledger-bar form input { flex: 1 1 180px; min-width: 0; }
+.hs-ledger-bar .pm-tabs button[aria-pressed=true] { color: var(--accent); background: var(--accent-soft); border-color: var(--accent); }
+.hs-ledger .hs-ledger-back { justify-self: start; }
+.hs-ledger-scroll, .hs-ledger-group { min-width: 0; max-width: 100%; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.hs-ledger-scroll { overflow-x: auto; overscroll-behavior-inline: contain; }
+.hs-ledger-group .hs-ledger-scroll { border: none; border-radius: 0 0 12px 12px; }
+.hs-ledger-group summary { cursor: pointer; padding: 14px 16px; font-weight: 600; }
+.hs-ledger-group .hs-empty { padding: 16px; }
+.pm-workspace .hs-ledger table { border-collapse: separate; border-spacing: 0; white-space: nowrap; }
+.pm-workspace .hs-ledger :is(td,th) { padding: 12px 14px; text-align: start; vertical-align: middle; border-bottom: 1px solid var(--line); }
+.pm-workspace .hs-ledger :is(td,th):last-child { position: sticky; right: 0; z-index: 1; background: var(--surface); box-shadow: -1px 0 var(--line); max-width: min(260px,44vw); white-space: normal; }
+.pm-workspace .hs-ledger th, .pm-workspace .hs-ledger th:last-child { color: var(--muted); background: var(--surface-2); }
+.pm-workspace .hs-ledger tbody tr:last-child td { border-bottom: none; }
+.pm-workspace .hs-ledger .pm-link { white-space: normal; overflow-wrap: anywhere; min-height: 32px; }
+.hs-ledger td:first-child { min-width: 136px; max-width: 300px; white-space: normal; overflow-wrap: anywhere; }
+.hs-ledger td:last-child { min-width: 120px; }
+.hs-ledger td small { display: block; margin-top: 4px; white-space: normal; }
+.hs-ledger small:not(.hs-pill) { color: var(--muted); }
+.hs-ledger-row { cursor: pointer; }
+.hs-ledger-actions { display: flex; align-items: flex-start; gap: 8px; }
+.pm-workspace .hs-ledger .danger-text { color: var(--bad); }
+.pm-workspace .hs-ledger tbody tr:hover td { background: var(--surface-2); }
+.hs-ledger [role=alert], .hs-ledger-option p { color: var(--bad); }
+.hs-ledger .hs-ledger-loading { min-height: 160px; display: flex; align-items: center; justify-content: center; gap: 8px; }
+.hs-ledger-progress { position: absolute; top: 120px; justify-self: center; z-index: 2; pointer-events: none; }
+.hs-ledger-progress .hs-ledger-loading { min-height: 0; padding: 8px 16px; border-radius: 8px; background: var(--surface); border: 1px solid var(--line); }
+.hs-ledger-option { padding: 12px 0; border-bottom: 1px solid var(--line); }
+.hs-ledger .hs-check { cursor: pointer; }
+.hs-ledger .hs-ledger-modal textarea { width: 100%; min-height: 90px; }
+.hs-ledger .hs-card { min-width: 0; overflow-wrap: anywhere; }
+.hs-ledger .hs-ledger-bar > div { min-width: 0; }
+.hs-ledger :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (max-width: 640px) {
+  .hs-ledger-bar .pm-tabs { gap: 4px; }
+  .pm-workspace .hs-ledger-bar .pm-tabs button { padding: 6px 8px; }
+  .pm-workspace .hs-ledger :is(td,th) { padding: 9px; }
+  .hs-ledger-actions { flex-direction: column; }
+}

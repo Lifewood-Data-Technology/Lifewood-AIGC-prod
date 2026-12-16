@@ -1,18 +1,24 @@
 import { randomUUID } from "node:crypto";
 import { hubspotProjectSql } from "../db/hubspot-project-sql.ts";
+import { hubspotProjectScope } from "../db/hubspot-project-scope.ts";
+import { publicScopeConflict } from "../db/hubspot-api-access.ts";
 import type { PoolConnection,RowDataPacket } from "mysql2/promise";
 import { hubspotSql as sql } from "../db/hubspot-sql.ts";
 import { setHubSpotOutboundWaker,hsConnection,hsNow,hsRows,hsWrite,hsAudit,ingestHubSpotTicket,mergeStoredCompanyClients,one,ownedConnection,requestSnapshot,updateHubSpotLink,dateInstant,ticketIds,validHubSpotId,type HubSpotConfig,type HubSpotTicket } from "../db/hubspot-integration.ts";
-import { dispatchHubSpotHead,reconcileLink,retryAt,type HubSpotWorkerOptions } from "./hubspot-jobs.ts";
+import { dispatchHubSpotHead,enqueueHubSpotStartDates,reconcileLink,retryAt,type HubSpotWorkerOptions } from "./hubspot-jobs.ts";
 export {HubSpotRejectedWrite,type HubSpotTransport,type HubSpotWorkerOptions} from "./hubspot-jobs.ts";
 export type {HubSpotConfig,HubSpotTicket} from "../db/hubspot-integration.ts";
 import type { HubSpotDatabase } from "../db/hubspot-integration.ts";
-import { advanceProjectCursor,ingestHubSpotProject,type HubSpotProject } from "../db/hubspot-project.ts";
+import { advanceProjectCursor,ingestHubSpotProject,ticketOverflowFlag,type HubSpotProject } from "../db/hubspot-project.ts";
 import { dispatchHubSpotProjectOps,enqueueHubSpotProjectWork } from "./hubspot-project-jobs.ts";
 import { storedCompanyClients } from "../db/hubspot-api-intake.ts";
 import { importEnvCompanies } from "../db/hubspot-companies.ts";
 import { PublicError } from "../lib/security-controls.ts";
-type Cursor={watermark:number;windowStart:number;upper:number;after:string|null;boundAfter:string;phase:"search"|"bound"|"idle"};
+/** `unread` (Project cursor only): Projects the search found that could not be read in full (a Ticket list too long,
+ * recorded as "ticket_list_too_long", or a part of the Project answering 404, recorded as "read_incomplete") and that the
+ * ledger does not hold yet. They are read again by ID each run, so one is not lost when the search window has moved past it. */
+type Cursor={watermark:number;windowStart:number;upper:number;after:string|null;boundAfter:string;phase:"search"|"bound"|"idle";unread?:string[]};
+const unreadLimit=200;
 const leaseMs=60000;
 function isNotFoundError(error:unknown) {
   return typeof error==="object" && error!==null && (error as {status?:unknown}).status===404;
@@ -41,13 +47,14 @@ export function parseHubSpotCursor(raw:string,now:number):Cursor {
   const v=JSON.parse(raw);
   const watermark=v.watermark??0;
   if(!Number.isSafeInteger(watermark) || watermark<0) throw Error("Invalid HubSpot watermark");
+  if(v.unread!==undefined && (!Array.isArray(v.unread) || v.unread.length>unreadLimit || !v.unread.every(validHubSpotId))) throw Error("Invalid HubSpot cursor");
   if(v.phase==="search" || v.phase==="bound") {
     if(!Number.isSafeInteger(v.windowStart) || v.windowStart<0 || !Number.isSafeInteger(v.upper) || v.upper<v.windowStart ||
       (v.after!==null && typeof v.after!=="string") || typeof v.boundAfter!=="string") throw Error("Invalid HubSpot cursor");
     return v;
   }
   if(v.phase!==undefined && v.phase!=="idle") throw Error("Unknown HubSpot cursor phase");
-  return {watermark,windowStart:Math.max(0,watermark-60000),upper:Math.max(watermark,now),after:null,boundAfter:"",phase:"search"};
+  return {watermark,windowStart:Math.max(0,watermark-60000),upper:Math.max(watermark,now),after:null,boundAfter:"",phase:"search",...(v.unread?.length ? {unread:v.unread} : {})};
 }
 /** Plan v3 §3.4: a company's display name is read only for companies the settings do not know (staged, project-only). */
 async function withCompanyName(transport:HubSpotWorkerOptions["transport"],config:HubSpotConfig,project:HubSpotProject):Promise<HubSpotProject> {
@@ -55,6 +62,20 @@ async function withCompanyName(transport:HubSpotWorkerOptions["transport"],confi
   if(!id || Object.hasOwn(config.companyClients,id) || !transport.readCompanyName) return project;
   return {...project,primaryCompanyName:await transport.readCompanyName(id,AbortSignal.timeout(10000))};
 }
+/** What a failed read of one Project means. "gone": HubSpot no longer has the Project itself. "overflow" and "partial": the
+ * Project is there, but its association list is too long, or a company, Deal or Ticket read made with it answered 404 (the
+ * transport reports the association lists as an unavailable read). These belong to that one Project and never stop a run.
+ * null: not about one Project (credentials, rate limits, the lease, a malformed answer), handled as it always was. */
+function projectReadFailure(error:unknown):"gone"|"overflow"|"partial"|null {
+  const failure=error as {projectMissing?:boolean;associationMissing?:boolean;accountUnavailable?:boolean}|null;
+  // The account check made before the read failed: that says nothing about this Project, whatever its status code.
+  if(failure?.accountUnavailable===true) return null;
+  if(failure?.projectMissing===true) return "gone";
+  if(isOverflowError(error)) return "overflow";
+  return failure?.associationMissing===true || isNotFoundError(error) ? "partial" : null;
+}
+/** Projects recorded as "not kept for another read" by this process, so that the record is written once and not each run. */
+const unkept=new Set<string>();
 /** D-SYNC-1 §9.3 item 2: the Project search window, with the same overlap, page-commit and saturation rules as Tickets. */
 export async function pollProjects(state:{opts:HubSpotWorkerOptions},owner:string,check:()=>void) {
   const {db,config,transport}=state.opts;
@@ -64,8 +85,11 @@ export async function pollProjects(state:{opts:HubSpotWorkerOptions},owner:strin
     return {raw,cursor:parseHubSpotCursor(raw,now)};
   });
   let previous=loaded.raw,cursor:Cursor=loaded.cursor;
-  const save=async(next:Cursor)=>{
+  const unread=new Set(cursor.unread ?? []);
+  const save=async(change:Cursor)=>{
     check();
+    const next:Cursor={...change};
+    if(unread.size) next.unread=[...unread]; else delete next.unread;
     const text=JSON.stringify(next);
     await db.transaction(c=>advanceProjectCursor(c,config,owner,previous,text));
     previous=text;cursor=next;
@@ -75,15 +99,73 @@ export async function pollProjects(state:{opts:HubSpotWorkerOptions},owner:strin
   // changed the link meanwhile (set aside, restored, completed), instead of applying an answer that is older than their action.
   const seenLink=(externalId:string)=>db.transaction(async c=>{const {conn}=await ownedConnection(c,config,owner);
     const [row]=await hsRows(c,hubspotProjectSql.P01,conn.id,externalId);return {revision:row ? Number(row.revision) : null}});
+  // Many-to-one Spec §5: a Project that cannot be read in full stops that one Project only; the page, the cursor and every
+  // other Project go on. One the ledger holds is marked there (too many associations) or simply read again by the round
+  // of known Projects. One the ledger does not hold has no row to mark, so its ID is kept with the cursor and read again
+  // each run (it may never come back through the search window). The ID and its one audit record are committed together,
+  // so a run that fails afterwards neither loses the ID nor records it twice.
+  const listed=(externalId:string)=>!config.intakeProjectAllowlist?.length || config.intakeProjectAllowlist.includes(externalId);
+  const keepUnread=async(externalId:string,reason:"ticket_list_too_long"|"read_incomplete")=>{
+    if(unread.has(externalId)) return;
+    const full=unread.size>=unreadLimit;
+    // Recorded once as not kept while the list stays full; kept as soon as there is room again.
+    if(full && unkept.has(externalId)) return;
+    if(!full) unread.add(externalId);
+    const next:Cursor={...cursor,unread:[...unread]},text=JSON.stringify(next);
+    check();
+    await db.transaction(async c=>{
+      if(!full) await advanceProjectCursor(c,config,owner,previous,text);
+      const {now}=await ownedConnection(c,config,owner);
+      // More waiting than are kept (never seen in practice): not read again by itself, so the record says so.
+      await hsAudit(c,"hubspot.project_read_skipped",externalId,JSON.stringify({externalProjectId:externalId,reason,known:false,kept:!full}),new Date(now).toISOString());
+    });
+    if(full) unkept.add(externalId);
+    else {unkept.delete(externalId);previous=text;cursor=next;}
+  };
+  /** A Project found by the search or the allowlist: read and taken in; false when it could not be read this run. */
+  const take=async(id:string,seen:{revision:number|null})=>{
+    try {
+      const project=await transport.readProject!(id,AbortSignal.timeout(10000));
+      if(project.id!==id) throw Error("HubSpot read returned another Project");
+      check();
+      await ingestHubSpotProject(db,config,owner,await withCompanyName(transport,config,project),seen);
+      return project;
+    } catch(err) {
+      const kind=projectReadFailure(err);
+      if(kind===null) throw err;
+      if(kind==="gone") return null;
+      if(seen.revision===null) await keepUnread(id,kind==="overflow" ? "ticket_list_too_long" : "read_incomplete");
+      else await markIncompleteRead(db,config,owner,id,seen.revision,kind);
+      return null;
+    }
+  };
+  for(const id of [...unread]) {
+    check();
+    const seen=await seenLink(id);
+    // In the ledger by now (taken in, or linked by a person): the round of known Projects reads it from here on. Outside
+    // an allowlist set since: no longer this application's to read.
+    if(seen.revision!==null || !listed(id)) {unread.delete(id);continue;}
+    try {
+      const project=await transport.readProject(id,AbortSignal.timeout(10000));
+      if(project.id!==id) throw Error("HubSpot read returned another Project");
+      await ingestHubSpotProject(db,config,owner,await withCompanyName(transport,config,project),seen);
+      unread.delete(id);
+    } catch(err) {
+      // Only the Project itself answering 404 proves it is gone. Still unreadable in part: it stays for the next run.
+      const kind=projectReadFailure(err);
+      if(kind===null) throw err;
+      if(kind==="gone") unread.delete(id);
+      else console.warn("HubSpot Project still unread",{externalProjectId:id});
+    }
+  }
+  if(unread.size!==(cursor.unread?.length ?? 0)) await save(cursor);
   // Spec §9.17: an allowlisted Project not taken in yet is read by ID each run, so adding it to the list needs no edit in HubSpot.
   for(const id of config.intakeProjectAllowlist ?? []) {
     check();
     const known=await db.transaction(async c=>{const {conn}=await ownedConnection(c,config,owner);return (await hsRows(c,hubspotProjectSql.P01,conn.id,id)).length>0});
-    if(known) continue;
-    let project:HubSpotProject;
-    try {project=await transport.readProject(id,AbortSignal.timeout(10000))} catch(err) {if(isNotFoundError(err)) continue; throw err}
-    if(project.id!==id) throw Error("HubSpot read returned another Project");
-    await ingestHubSpotProject(db,config,owner,await withCompanyName(transport,config,project),{revision:null});
+    // One kept for another read has just been read again above.
+    if(known || unread.has(id)) continue;
+    await take(id,{revision:null});
   }
   const offsets=new Set<string>();
   while(cursor.phase==="search") {
@@ -99,13 +181,10 @@ export async function pollProjects(state:{opts:HubSpotWorkerOptions},owner:strin
       // Under an allowlist a Project neither listed nor already linked is never read: its faults cannot hold up the page.
       if(config.intakeProjectAllowlist?.length && !config.intakeProjectAllowlist.includes(id) &&
         !(await db.transaction(async c=>{const {conn}=await ownedConnection(c,config,owner);return (await hsRows(c,hubspotProjectSql.P01,conn.id,id)).length>0}))) continue;
-      const seen=await seenLink(id);
-      let project:HubSpotProject;
-      try {project=await transport.readProject(id,AbortSignal.timeout(10000))}
-      catch(err) {if(isNotFoundError(err)) continue; throw err}
-      if(project.id!==id) throw Error("HubSpot read returned another Project");
-      check();
-      await ingestHubSpotProject(db,config,owner,await withCompanyName(transport,config,project),seen);
+      // One kept for another read was read at the start of this run and is still unread: not asked a second time.
+      if(unread.has(id)) continue;
+      const project=await take(id,await seenLink(id));
+      if(!project) continue;
       times.add(dateInstant(project.properties.hs_lastmodifieddate));readable++;
     }
     if(page.after!==null && readable>=50 && times.size===1) throw Error("HubSpot Project timestamp page requires ID slicing");
@@ -115,7 +194,7 @@ export async function pollProjects(state:{opts:HubSpotWorkerOptions},owner:strin
   while(cursor.phase==="bound") {
     check();
     const links=await db.transaction(async c=>{const {conn}=await ownedConnection(c,config,owner);
-      return hsRows(c,"SELECT id,external_project_id FROM hubspot_project_links WHERE connection_id=? AND id>? AND external_project_id IS NOT NULL AND (sync_state<>'paused_recycled' OR request_id IS NOT NULL OR project_id IS NOT NULL) ORDER BY id LIMIT 50",conn.id,cursor.boundAfter)});
+      return hsRows(c,hubspotProjectSql.P80,conn.id,cursor.boundAfter)});
     for(const link of links) {
       check();
       const seen=await seenLink(String(link.external_project_id));
@@ -127,10 +206,10 @@ export async function pollProjects(state:{opts:HubSpotWorkerOptions},owner:strin
         // Only the Project itself answering 404 proves it is gone. A known Project whose company, Deal or Ticket list answers
         // 404 (the transport reports that as an unavailable read), or anything else read with it, is left for the next round:
         // one Project must not hold up the others, the cursor or the Ticket poll.
-        const failure=err as {projectMissing?:boolean;associationMissing?:boolean};
-        if(failure.projectMissing===true) await markMissingProject(db,config,owner,String(link.id),seen.revision);
-        else if(failure.associationMissing===true || isNotFoundError(err)) console.warn("HubSpot Project read incomplete",{linkId:String(link.id)});
-        else throw err;
+        const kind=projectReadFailure(err);
+        if(kind===null) throw err;
+        if(kind==="gone") await markMissingProject(db,config,owner,String(link.id),seen.revision);
+        else await markIncompleteRead(db,config,owner,String(link.external_project_id),seen.revision,kind);
       }
     }
     await save(links.length===50 ? {...cursor,boundAfter:String(links.at(-1)!.id)} : {...cursor,watermark:cursor.upper,phase:"idle",after:null,boundAfter:""});
@@ -146,11 +225,31 @@ async function markMissingProject(db:HubSpotDatabase,config:HubSpotConfig,owner:
     if(!link || link.sync_state==="paused_recycled" || link.sync_state==="history_only") return;
     const flags:string[]=JSON.parse(link.intake_flags_json);
     if(flags.includes("remote_project_missing") && (link.sync_state==="pending_review" || link.sync_state==="staging")) return;
-    // Unaccepted staging stays staging (nothing local depends on it); anything with local work goes to review.
-    const state=link.request_id || link.project_id ? "pending_review" : "staging";
+    // Unaccepted staging stays staging (nothing local depends on it); anything with local work goes to review. A Project
+    // shared by several AIGC projects has local work too: it is reviewed and stays linked (many-to-one Spec §5).
+    const state=link.request_id || link.project_id || link.binding_model==="shared" ? "pending_review" : "staging";
     one(await hsWrite(c,"UPDATE hubspot_project_links SET intake_flags_json=?,sync_state=?,revision=revision+1 WHERE id=? AND revision=?",
       JSON.stringify([...new Set([...flags,"remote_project_missing"])]),state,link.id,link.revision));
     await hsAudit(c,"hubspot.project_missing",link.id,JSON.stringify({externalProjectId:link.external_project_id}),new Date(now).toISOString());
+  });
+}
+const isOverflowError=(error:unknown)=>(error as {associationOverflow?:boolean}|null)?.associationOverflow===true;
+/** Many-to-one Spec §5: a known Project whose Ticket list could not be read in full is marked once (and audited once); its
+ * state and everything else on the row stay as they are. The next complete read removes the mark. A Project not yet in the
+ * ledger leaves no row; pollProjects keeps its ID with the cursor instead. */
+async function markIncompleteRead(db:HubSpotDatabase,config:HubSpotConfig,owner:string,externalId:string,seenRevision:number|null,kind:"overflow"|"partial") {
+  const reason=kind==="partial"?"read_incomplete":"ticket_list_too_long";
+  console.warn("HubSpot Project skipped",{externalProjectId:externalId,reason});
+  await db.transaction(async c=>{
+    const {conn,now}=await ownedConnection(c,config,owner);
+    const [link]=await hsRows(c,hubspotProjectSql.P01,conn.id,externalId);
+    if(!link || Number(link.revision)!==seenRevision || link.sync_state==="paused_recycled" || link.sync_state==="history_only") return;
+    // Reuse the incomplete-list hold for shared Projects. Leave one-to-one reads unchanged.
+    if(kind==="partial" && link.binding_model!=="shared")return;
+    const flags:string[]=JSON.parse(link.intake_flags_json);
+    if(flags.includes(ticketOverflowFlag)) return;
+    one(await hsWrite(c,hubspotProjectSql.P13,JSON.stringify([...flags,ticketOverflowFlag]),String(link.sync_state),link.conflict_snapshot_json ?? null,link.id,link.revision));
+    await hsAudit(c,"hubspot.project_read_skipped",link.id,JSON.stringify({externalProjectId:externalId,reason}),new Date(now).toISOString());
   });
 }
 type State={opts:HubSpotWorkerOptions;base:HubSpotConfig;imported?:boolean;refresher?:ReturnType<typeof setInterval>;stopping:boolean;timer?:ReturnType<typeof setTimeout>;launch?:Promise<string>;running?:Promise<void>;id?:string;failures:number;again?:boolean};
@@ -204,18 +303,20 @@ export async function readHubSpotTicket(id:string):Promise<HubSpotTicket> {
   if(ticket.portalId!==config.portalId || !ticketIds(ticket).includes(id)) throw Object.assign(Error("Ticket identity changed"),{status:409});
   return ticket;
 }
-/** D-SYNC-1 review #5: live Ticket IDs of the HubSpot Project bound to a local project (null when none is bound). */
-export async function readHubSpotProjectMembers(projectId:string):Promise<string[]|null> {
+/** D-SYNC-1 review #5: live Ticket IDs of the HubSpot Project bound to a local project (null when none is bound), with the
+ * Project they were read from: a project can be taken off one HubSpot Project and linked to another while HubSpot is being
+ * read (many-to-one Spec, round 4), and the caller holds the list to the Project the project is linked to by then. */
+export async function readHubSpotProjectMembers(projectId:string):Promise<{externalProjectId:string;ticketIds:string[]}|null> {
   const {config,db,transport}=service().opts;
   const external=await db.transaction(async c=>{
-    const [link]=await hsRows(c,"SELECT external_project_id FROM hubspot_project_links WHERE project_id=?",projectId);
+    const link=(await hubspotProjectScope(c,projectId,{lock:false}).catch(publicScopeConflict))?.projectLink;
     return link?.external_project_id ? String(link.external_project_id) : null;
   });
   if(!external) return null;
   if(!transport.readProject) throw Object.assign(Error("HubSpot Project transport unavailable"),{status:503});
   const project=await transport.readProject(external,AbortSignal.timeout(10000));
   if(project.portalId!==config.portalId || project.id!==external || project.archived) throw Object.assign(Error("HubSpot Project changed"),{status:409});
-  return project.ticketIds;
+  return {externalProjectId:external,ticketIds:project.ticketIds};
 }
 export function reconcileHubSpotLink(id:string,authorize:(c:PoolConnection,link:RowDataPacket)=>Promise<void>) {
   return reconcileLink(service().opts,id,authorize);
@@ -304,6 +405,7 @@ async function pollRun(state:State,owner:string) {
     }
     // D-SYNC-1 §9.11: Project-mode outbound work is queued inside the same lease, after inbound state is current.
     if(config.intakeUnit==="project") {check();await enqueueHubSpotProjectWork(state.opts,owner)}
+    if(config.ticketUpdateEnabled) {check();await enqueueHubSpotStartDates(state.opts,owner)}
     for(let i=0;i<50;i++) {check();if(!await dispatchHubSpotHead(state.opts,owner)) break}
     if(config.intakeUnit==="project") {check();await dispatchHubSpotProjectOps(state.opts,owner)}
   } finally {

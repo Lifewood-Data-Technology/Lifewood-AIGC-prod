@@ -1,0 +1,852 @@
+{
+ "request mode | no shared link | PM who may link": {
+  "mode": "controlled_bidirectional",
+  "completedWriteback": true,
+  "createEnabled": false,
+  "serverBusinessDate": "the day of the run",
+  "links": [],
+  "projectLinks": [
+   {
+    "id": "one",
+    "externalProjectId": "5001",
+    "requestId": null,
+    "projectId": "p1",
+    "clientId": "client",
+    "name": "Book one",
+    "stage": "Execution",
+    "syncState": "synced",
+    "flags": [],
+    "externalDueDate": "2027-01-20",
+    "languages": null,
+    "ticketCount": 3,
+    "revision": 7,
+    "ticketIds": [
+     "9001",
+     "9002",
+     "9003"
+    ],
+    "pendingTicketIds": [
+     "9002"
+    ],
+    "outbound": null,
+    "companyId": "22",
+    "companyName": "Clinic Ltd",
+    "plannedDueDate": null,
+    "clientSource": "mapping"
+   },
+   {
+    "id": "asked",
+    "externalProjectId": "5003",
+    "requestId": "r1",
+    "projectId": null,
+    "clientId": "client",
+    "name": "Asked",
+    "stage": "Execution",
+    "syncState": "synced",
+    "flags": [],
+    "externalDueDate": "2027-01-20",
+    "languages": null,
+    "ticketCount": 0,
+    "revision": 7,
+    "ticketIds": [],
+    "pendingTicketIds": [],
+    "outbound": null,
+    "companyId": "22",
+    "companyName": "Clinic Ltd",
+    "plannedDueDate": null,
+    "clientSource": "mapping"
+   },
+   {
+    "id": "moved",
+    "externalProjectId": "5004",
+    "requestId": null,
+    "projectId": "p1",
+    "clientId": "client",
+    "name": null,
+    "stage": null,
+    "syncState": "pending_review",
+    "flags": [
+     "ownership_changed"
+    ],
+    "externalDueDate": null,
+    "languages": null,
+    "ticketCount": 0,
+    "revision": 7,
+    "ticketIds": [],
+    "pendingTicketIds": [],
+    "outbound": null,
+    "companyId": null,
+    "companyName": null,
+    "plannedDueDate": null,
+    "clientSource": "mapping",
+    "companyReview": {
+     "fromCompanyId": "22",
+     "toCompanyId": "22",
+     "fromCompanyName": null,
+     "toCompanyName": "Clinic Ltd",
+     "toKind": "customer",
+     "toClientId": "client",
+     "sameCustomer": true,
+     "accepted": true,
+     "actions": [
+      "accept_new_company"
+     ]
+    }
+   },
+   {
+    "id": "U",
+    "externalProjectId": "5005",
+    "requestId": null,
+    "projectId": null,
+    "clientId": null,
+    "name": "Unlinked",
+    "stage": "Execution",
+    "syncState": "staging",
+    "flags": [],
+    "externalDueDate": "2027-01-20",
+    "languages": null,
+    "ticketCount": 3,
+    "revision": 7,
+    "ticketIds": [
+     "9001",
+     "9002",
+     "9003"
+    ],
+    "pendingTicketIds": [],
+    "outbound": null,
+    "companyId": "22",
+    "companyName": "Clinic Ltd",
+    "plannedDueDate": null,
+    "clientSource": null,
+    "intake": {
+     "situation": "other",
+     "knownClientId": "client",
+     "salesEmail": "sales@x",
+     "suggestedSalesEmail": null,
+     "canComplete": false,
+     "shared": false,
+     "needsDue": false,
+     "canRemember": false
+    }
+   }
+  ],
+  "stagedCounts": {
+   "waiting": 0,
+   "dismissed": 0
+  },
+  "actions": [
+   "sync",
+   "bind"
+  ],
+  "requestsAccess": true,
+  "intakeUnit": "project"
+ },
+ "request mode | no shared link | PM who may not link": {
+  "mode": "controlled_bidirectional",
+  "completedWriteback": true,
+  "createEnabled": false,
+  "serverBusinessDate": "the day of the run",
+  "links": [],
+  "projectLinks": [
+   {
+    "id": "one",
+    "externalProjectId": "5001",
+    "requestId": null,
+    "projectId": "p1",
+    "clientId": "client",
+    "name": "Book one",
+    "stage": "Execution",
+    "syncState": "synced",
+    "flags": [],
+    "externalDueDate": "2027-01-20",
+    "languages": null,
+    "ticketCount": 3,
+    "revision": 7,
+    "ticketIds": [
+     "9001",
+     "9002",
+     "9003"
+    ],
+    "pendingTicketIds": [
+     "9002"
+    ],
+    "outbound": null,
+    "companyId": "22",
+    "companyName": "Clinic Ltd",
+    "plannedDueDate": null,
+    "clientSource": "mapping"
+   },
+   {
+    "id": "asked",
+    "externalProjectId": "5003",
+    "requestId": "r1",
+    "projectId": null,
+    "clientId": "client",
+    "name": "Asked",
+    "stage": "Execution",
+    "syncState": "synced",
+    "flags": [],
+    "externalDueDate": "2027-01-20",
+    "languages": null,
+    "ticketCount": 0,
+    "revision": 7,
+    "ticketIds": [],
+    "pendingTicketIds": [],
+    "outbound": null,
+    "companyId": "22",
+    "companyName": "Clinic Ltd",
+    "plannedDueDate": null,
+    "clientSource": "mapping"
+   },
+   {
+    "id": "moved",
+    "externalProjectId": "5004",
+    "requestId": null,
+    "projectId": "p1",
+    "clientId": "client",
+    "name": null,
+    "stage": null,
+    "syncState": "pending_review",
+    "flags": [
+     "ownership_changed"
+    ],
+    "externalDueDate": null,
+    "languages": null,
+    "ticketCount": 0,
+    "revision": 7,
+    "ticketIds": [],
+    "pendingTicketIds": [],
+    "outbound": null,
+    "companyId": null,
+    "companyName": null,
+    "plannedDueDate": null,
+    "clientSource": "mapping"
+   }
+  ],
+  "actions": [
+   "sync"
+  ],
+  "requestsAccess": true,
+  "intakeUnit": "project"
+ },
+ "request mode | no shared link | another PM": {
+  "mode": "controlled_bidirectional",
+  "completedWriteback": true,
+  "createEnabled": false,
+  "serverBusinessDate": "the day of the run",
+  "links": [],
+  "projectLinks": [
+   {
+    "id": "theirs",
+    "externalProjectId": "5002",
+    "requestId": null,
+    "projectId": "p2",
+    "clientId": "client",
+    "name": "Book two",
+    "stage": "Execution",
+    "syncState": "synced",
+    "flags": [],
+    "externalDueDate": "2027-01-20",
+    "languages": null,
+    "ticketCount": 1,
+    "revision": 7,
+    "ticketIds": [
+     "9101"
+    ],
+    "pendingTicketIds": [
+     "9101"
+    ],
+    "outbound": null,
+    "companyId": "22",
+    "companyName": "Clinic Ltd",
+    "plannedDueDate": null,
+    "clientSource": "mapping"
+   },
+   {
+    "id": "U",
+    "externalProjectId": "5005",
+    "requestId": null,
+    "projectId": null,
+    "clientId": null,
+    "name": "Unlinked",
+    "stage": "Execution",
+    "syncState": "staging",
+    "flags": [],
+    "externalDueDate": "2027-01-20",
+    "languages": null,
+    "ticketCount": 3,
+    "revision": 7,
+    "ticketIds": [
+     "9001",
+     "9002",
+     "9003"
+    ],
+    "pendingTicketIds": [],
+    "outbound": null,
+    "companyId": "22",
+    "companyName": "Clinic Ltd",
+    "plannedDueDate": null,
+    "clientSource": null,
+    "intake": {
+     "situation": "other",
+     "knownClientId": "client",
+     "salesEmail": "sales@x",
+     "suggestedSalesEmail": null,
+     "canComplete": false,
+     "shared": false,
+     "needsDue": false,
+     "canRemember": false
+    }
+   }
+  ],
+  "stagedCounts": {
+   "waiting": 0,
+   "dismissed": 0
+  },
+  "actions": [
+   "sync",
+   "bind"
+  ],
+  "requestsAccess": true,
+  "intakeUnit": "project"
+ },
+ "request mode | no shared link | sales": {
+  "mode": "controlled_bidirectional",
+  "completedWriteback": true,
+  "createEnabled": false,
+  "serverBusinessDate": "the day of the run",
+  "links": [],
+  "projectLinks": [
+   {
+    "id": "one",
+    "externalProjectId": "5001",
+    "requestId": null,
+    "projectId": "p1",
+    "clientId": "client",
+    "name": "Book one",
+    "stage": "Execution",
+    "syncState": "synced",
+    "flags": [],
+    "externalDueDate": "2027-01-20",
+    "languages": null,
+    "ticketCount": 3,
+    "revision": 7,
+    "ticketIds": [
+     "9001",
+     "9002",
+     "9003"
+    ],
+    "pendingTicketIds": [
+     "9002"
+    ],
+    "outbound": null,
+    "companyId": "22",
+    "companyName": "Clinic Ltd",
+    "plannedDueDate": null,
+    "clientSource": "mapping"
+   },
+   {
+    "id": "theirs",
+    "externalProjectId": "5002",
+    "requestId": null,
+    "projectId": "p2",
+    "clientId": "client",
+    "name": "Book two",
+    "stage": "Execution",
+    "syncState": "synced",
+    "flags": [],
+    "externalDueDate": "2027-01-20",
+    "languages": null,
+    "ticketCount": 1,
+    "revision": 7,
+    "ticketIds": [
+     "9101"
+    ],
+    "pendingTicketIds": [
+     "9101"
+    ],
+    "outbound": null,
+    "companyId": "22",
+    "companyName": "Clinic Ltd",
+    "plannedDueDate": null,
+    "clientSource": "mapping"
+   },
+   {
+    "id": "asked",
+    "externalProjectId": "5003",
+    "requestId": "r1",
+    "projectId": null,
+    "clientId": "client",
+    "name": "Asked",
+    "stage": "Execution",
+    "syncState": "synced",
+    "flags": [],
+    "externalDueDate": "2027-01-20",
+    "languages": null,
+    "ticketCount": 0,
+    "revision": 7,
+    "ticketIds": [],
+    "pendingTicketIds": [],
+    "outbound": null,
+    "companyId": "22",
+    "companyName": "Clinic Ltd",
+    "plannedDueDate": null,
+    "clientSource": "mapping"
+   },
+   {
+    "id": "moved",
+    "externalProjectId": "5004",
+    "requestId": null,
+    "projectId": "p1",
+    "clientId": "client",
+    "name": null,
+    "stage": null,
+    "syncState": "pending_review",
+    "flags": [
+     "ownership_changed"
+    ],
+    "externalDueDate": null,
+    "languages": null,
+    "ticketCount": 0,
+    "revision": 7,
+    "ticketIds": [],
+    "pendingTicketIds": [],
+    "outbound": null,
+    "companyId": null,
+    "companyName": null,
+    "plannedDueDate": null,
+    "clientSource": "mapping"
+   }
+  ],
+  "actions": [
+   "sync"
+  ],
+  "requestsAccess": true,
+  "intakeUnit": "project"
+ },
+ "ledger mode, linking off | no shared link | PM who may link": {
+  "mode": "controlled_bidirectional",
+  "completedWriteback": true,
+  "createEnabled": false,
+  "serverBusinessDate": "the day of the run",
+  "links": [],
+  "projectLinks": [
+   {
+    "id": "one",
+    "externalProjectId": "5001",
+    "requestId": null,
+    "projectId": "p1",
+    "clientId": "client",
+    "name": "Book one",
+    "stage": "Execution",
+    "syncState": "synced",
+    "flags": [],
+    "externalDueDate": "2027-01-20",
+    "languages": null,
+    "ticketCount": 3,
+    "revision": 7,
+    "ticketIds": [
+     "9001",
+     "9002",
+     "9003"
+    ],
+    "pendingTicketIds": [
+     "9002"
+    ],
+    "outbound": null,
+    "companyId": "22",
+    "companyName": "Clinic Ltd",
+    "plannedDueDate": null,
+    "clientSource": "mapping"
+   },
+   {
+    "id": "asked",
+    "externalProjectId": "5003",
+    "requestId": "r1",
+    "projectId": null,
+    "clientId": "client",
+    "name": "Asked",
+    "stage": "Execution",
+    "syncState": "synced",
+    "flags": [],
+    "externalDueDate": "2027-01-20",
+    "languages": null,
+    "ticketCount": 0,
+    "revision": 7,
+    "ticketIds": [],
+    "pendingTicketIds": [],
+    "outbound": null,
+    "companyId": "22",
+    "companyName": "Clinic Ltd",
+    "plannedDueDate": null,
+    "clientSource": "mapping"
+   },
+   {
+    "id": "moved",
+    "externalProjectId": "5004",
+    "requestId": null,
+    "projectId": "p1",
+    "clientId": "client",
+    "name": null,
+    "stage": null,
+    "syncState": "pending_review",
+    "flags": [
+     "ownership_changed"
+    ],
+    "externalDueDate": null,
+    "languages": null,
+    "ticketCount": 0,
+    "revision": 7,
+    "ticketIds": [],
+    "pendingTicketIds": [],
+    "outbound": null,
+    "companyId": null,
+    "companyName": null,
+    "plannedDueDate": null,
+    "clientSource": "mapping",
+    "companyReview": {
+     "fromCompanyId": "22",
+     "toCompanyId": "22",
+     "fromCompanyName": null,
+     "toCompanyName": "Clinic Ltd",
+     "toKind": "customer",
+     "toClientId": "client",
+     "sameCustomer": true,
+     "accepted": true,
+     "actions": [
+      "accept_new_company"
+     ]
+    }
+   },
+   {
+    "id": "U",
+    "externalProjectId": "5005",
+    "requestId": null,
+    "projectId": null,
+    "clientId": null,
+    "name": "Unlinked",
+    "stage": "Execution",
+    "syncState": "staging",
+    "flags": [],
+    "externalDueDate": "2027-01-20",
+    "languages": null,
+    "ticketCount": 3,
+    "revision": 7,
+    "ticketIds": [
+     "9001",
+     "9002",
+     "9003"
+    ],
+    "pendingTicketIds": [],
+    "outbound": null,
+    "companyId": "22",
+    "companyName": "Clinic Ltd",
+    "plannedDueDate": null,
+    "clientSource": null,
+    "intake": {
+     "situation": "other",
+     "knownClientId": "client",
+     "salesEmail": "sales@x",
+     "suggestedSalesEmail": null,
+     "canComplete": false,
+     "shared": false,
+     "needsDue": false,
+     "canRemember": false
+    }
+   }
+  ],
+  "stagedCounts": {
+   "waiting": 0,
+   "dismissed": 0
+  },
+  "actions": [
+   "sync",
+   "bind"
+  ],
+  "requestsAccess": true,
+  "intakeUnit": "project"
+ },
+ "ledger mode, linking off | no shared link | PM who may not link": {
+  "mode": "controlled_bidirectional",
+  "completedWriteback": true,
+  "createEnabled": false,
+  "serverBusinessDate": "the day of the run",
+  "links": [],
+  "projectLinks": [
+   {
+    "id": "one",
+    "externalProjectId": "5001",
+    "requestId": null,
+    "projectId": "p1",
+    "clientId": "client",
+    "name": "Book one",
+    "stage": "Execution",
+    "syncState": "synced",
+    "flags": [],
+    "externalDueDate": "2027-01-20",
+    "languages": null,
+    "ticketCount": 3,
+    "revision": 7,
+    "ticketIds": [
+     "9001",
+     "9002",
+     "9003"
+    ],
+    "pendingTicketIds": [
+     "9002"
+    ],
+    "outbound": null,
+    "companyId": "22",
+    "companyName": "Clinic Ltd",
+    "plannedDueDate": null,
+    "clientSource": "mapping"
+   },
+   {
+    "id": "asked",
+    "externalProjectId": "5003",
+    "requestId": "r1",
+    "projectId": null,
+    "clientId": "client",
+    "name": "Asked",
+    "stage": "Execution",
+    "syncState": "synced",
+    "flags": [],
+    "externalDueDate": "2027-01-20",
+    "languages": null,
+    "ticketCount": 0,
+    "revision": 7,
+    "ticketIds": [],
+    "pendingTicketIds": [],
+    "outbound": null,
+    "companyId": "22",
+    "companyName": "Clinic Ltd",
+    "plannedDueDate": null,
+    "clientSource": "mapping"
+   },
+   {
+    "id": "moved",
+    "externalProjectId": "5004",
+    "requestId": null,
+    "projectId": "p1",
+    "clientId": "client",
+    "name": null,
+    "stage": null,
+    "syncState": "pending_review",
+    "flags": [
+     "ownership_changed"
+    ],
+    "externalDueDate": null,
+    "languages": null,
+    "ticketCount": 0,
+    "revision": 7,
+    "ticketIds": [],
+    "pendingTicketIds": [],
+    "outbound": null,
+    "companyId": null,
+    "companyName": null,
+    "plannedDueDate": null,
+    "clientSource": "mapping"
+   }
+  ],
+  "actions": [
+   "sync"
+  ],
+  "requestsAccess": true,
+  "intakeUnit": "project"
+ },
+ "ledger mode, linking off | no shared link | another PM": {
+  "mode": "controlled_bidirectional",
+  "completedWriteback": true,
+  "createEnabled": false,
+  "serverBusinessDate": "the day of the run",
+  "links": [],
+  "projectLinks": [
+   {
+    "id": "theirs",
+    "externalProjectId": "5002",
+    "requestId": null,
+    "projectId": "p2",
+    "clientId": "client",
+    "name": "Book two",
+    "stage": "Execution",
+    "syncState": "synced",
+    "flags": [],
+    "externalDueDate": "2027-01-20",
+    "languages": null,
+    "ticketCount": 1,
+    "revision": 7,
+    "ticketIds": [
+     "9101"
+    ],
+    "pendingTicketIds": [
+     "9101"
+    ],
+    "outbound": null,
+    "companyId": "22",
+    "companyName": "Clinic Ltd",
+    "plannedDueDate": null,
+    "clientSource": "mapping"
+   },
+   {
+    "id": "U",
+    "externalProjectId": "5005",
+    "requestId": null,
+    "projectId": null,
+    "clientId": null,
+    "name": "Unlinked",
+    "stage": "Execution",
+    "syncState": "staging",
+    "flags": [],
+    "externalDueDate": "2027-01-20",
+    "languages": null,
+    "ticketCount": 3,
+    "revision": 7,
+    "ticketIds": [
+     "9001",
+     "9002",
+     "9003"
+    ],
+    "pendingTicketIds": [],
+    "outbound": null,
+    "companyId": "22",
+    "companyName": "Clinic Ltd",
+    "plannedDueDate": null,
+    "clientSource": null,
+    "intake": {
+     "situation": "other",
+     "knownClientId": "client",
+     "salesEmail": "sales@x",
+     "suggestedSalesEmail": null,
+     "canComplete": false,
+     "shared": false,
+     "needsDue": false,
+     "canRemember": false
+    }
+   }
+  ],
+  "stagedCounts": {
+   "waiting": 0,
+   "dismissed": 0
+  },
+  "actions": [
+   "sync",
+   "bind"
+  ],
+  "requestsAccess": true,
+  "intakeUnit": "project"
+ },
+ "ledger mode, linking off | no shared link | sales": {
+  "mode": "controlled_bidirectional",
+  "completedWriteback": true,
+  "createEnabled": false,
+  "serverBusinessDate": "the day of the run",
+  "links": [],
+  "projectLinks": [
+   {
+    "id": "one",
+    "externalProjectId": "5001",
+    "requestId": null,
+    "projectId": "p1",
+    "clientId": "client",
+    "name": "Book one",
+    "stage": "Execution",
+    "syncState": "synced",
+    "flags": [],
+    "externalDueDate": "2027-01-20",
+    "languages": null,
+    "ticketCount": 3,
+    "revision": 7,
+    "ticketIds": [
+     "9001",
+     "9002",
+     "9003"
+    ],
+    "pendingTicketIds": [
+     "9002"
+    ],
+    "outbound": null,
+    "companyId": "22",
+    "companyName": "Clinic Ltd",
+    "plannedDueDate": null,
+    "clientSource": "mapping"
+   },
+   {
+    "id": "theirs",
+    "externalProjectId": "5002",
+    "requestId": null,
+    "projectId": "p2",
+    "clientId": "client",
+    "name": "Book two",
+    "stage": "Execution",
+    "syncState": "synced",
+    "flags": [],
+    "externalDueDate": "2027-01-20",
+    "languages": null,
+    "ticketCount": 1,
+    "revision": 7,
+    "ticketIds": [
+     "9101"
+    ],
+    "pendingTicketIds": [
+     "9101"
+    ],
+    "outbound": null,
+    "companyId": "22",
+    "companyName": "Clinic Ltd",
+    "plannedDueDate": null,
+    "clientSource": "mapping"
+   },
+   {
+    "id": "asked",
+    "externalProjectId": "5003",
+    "requestId": "r1",
+    "projectId": null,
+    "clientId": "client",
+    "name": "Asked",
+    "stage": "Execution",
+    "syncState": "synced",
+    "flags": [],
+    "externalDueDate": "2027-01-20",
+    "languages": null,
+    "ticketCount": 0,
+    "revision": 7,
+    "ticketIds": [],
+    "pendingTicketIds": [],
+    "outbound": null,
+    "companyId": "22",
+    "companyName": "Clinic Ltd",
+    "plannedDueDate": null,
+    "clientSource": "mapping"
+   },
+   {
+    "id": "moved",
+    "externalProjectId": "5004",
+    "requestId": null,
+    "projectId": "p1",
+    "clientId": "client",
+    "name": null,
+    "stage": null,
+    "syncState": "pending_review",
+    "flags": [
+     "ownership_changed"
+    ],
+    "externalDueDate": null,
+    "languages": null,
+    "ticketCount": 0,
+    "revision": 7,
+    "ticketIds": [],
+    "pendingTicketIds": [],
+    "outbound": null,
+    "companyId": null,
+    "companyName": null,
+    "plannedDueDate": null,
+    "clientSource": "mapping"
+   }
+  ],
+  "actions": [
+   "sync"
+  ],
+  "requestsAccess": true,
+  "intakeUnit": "project"
+ }
+}

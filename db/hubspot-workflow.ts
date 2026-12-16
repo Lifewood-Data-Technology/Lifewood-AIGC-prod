@@ -5,6 +5,7 @@ import { recheck, type Actor } from "./hubspot-api-access";
 import { validCalendarDate } from "../lib/employee-workflow";
 import { hubspotStageName,canCloseHubSpotStage,mapHubSpotLanguage,sameHubSpotLanguage,hubspotProjectStageName } from "../lib/hubspot-contract";
 import { hubspotProjectSql as psql } from "./hubspot-project-sql";
+import { hubspotProjectScope, scopeUnavailable } from "./hubspot-project-scope";
 import { readHubSpotDeliveryProof } from "./hubspot-delivery";
 import { PublicError } from "../lib/security-controls";
 
@@ -52,7 +53,7 @@ async function acceptHubSpotProject(c:PoolConnection,requestId:string,projectId:
   const stage=hubspotProjectStageName(JSON.parse(link.raw_snapshot_json).properties?.hs_pipeline_stage);
   if(link.sync_state!=="synced" || link.project_id || !(stage==="Planning" || stage==="Execution"))
     throw new PublicError("Resolve the HubSpot Project intake before accepting.",409);
-  if((await hsRows(c,"SELECT id FROM hubspot_project_links WHERE project_id=? FOR UPDATE",projectId)).length)
+  if(await hubspotProjectScope(c,projectId,{lock:true}).catch(scopeUnavailable)!==null)
     throw new PublicError("This project is already linked to a HubSpot Project.",409);
   one(await hsWrite(c,psql.P09,projectId,link.id,link.revision));
   // §9.11 (S2): existing HubSpot Tickets gate automatic creation dynamically (pendingProjectTickets); nothing to store here.
@@ -92,13 +93,16 @@ export async function acceptedHubSpotScope(c:PoolConnection,requestId:string,pro
 
 export async function recordHubSpotDelivery(c:PoolConnection,config:HubSpotConfig,projectId:string,taskId:string,receiptId:string,status:string|undefined,acceptanceDate:string|undefined) {
   const [conn]=await hsRows(c,sql.C01);
-  if(!conn || conn.mode!=="controlled_bidirectional" || conn.portal_id!==config.portalId || conn.pipeline_id!==config.pipelineId || !(conn.outbound_milestones&1))return;
-  if(!writeScopeAllows(config,projectId))return;
+  if(!conn || conn.portal_id!==config.portalId || conn.pipeline_id!==config.pipelineId)return;
+  const canWrite=conn.mode==="controlled_bidirectional" && (conn.outbound_milestones&1) && writeScopeAllows(config,projectId);
   for(const scope of await hsRows(c,sql.L04,projectId)){
     if(scope.language_project_id && scope.language_project_id!==taskId)continue;
     const [link]=await hsRows(c,sql.L02,scope.id);
-    // An AIGC Ticket not yet created has no remote stage; its queued job is withdrawn for the delivered task (§9.13).
-    if(!link || !link.external_object_id || !["synced","outbox_pending"].includes(link.sync_state))continue;
+    // Store the operator's input only on a dispatched shared create. A queued create has no remote effect to close.
+    if(link && !link.external_object_id && link.language_project_id===taskId && link.head_sequence_no!=null) {
+      await hsWrite(c,psql.P106,JSON.stringify({receiptId,status,acceptanceDate}),link.id,link.head_sequence_no);
+    }
+    if(!canWrite || !link?.external_object_id || !["synced","outbox_pending"].includes(link.sync_state))continue;
     // An unfinished scope (other language tasks still open) never blocks the local delivery.
     const proof=await readHubSpotDeliveryProof(c,projectId,scope.language_project_id);
     if(!proof)continue;

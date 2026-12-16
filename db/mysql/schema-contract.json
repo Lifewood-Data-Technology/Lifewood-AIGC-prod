@@ -8430,9 +8430,9 @@
           "name": "hubspot_sync_jobs_chk_5",
           "value": "state NOT IN ('pending','retry','blocked','superseded') OR dispatched_ms IS NULL"
         },
-        "hubspot_sync_jobs_chk_6": {
-          "name": "hubspot_sync_jobs_chk_6",
-          "value": "operation IN ('create','patch','note')"
+        "ck_hs_job_operation": {
+          "name": "ck_hs_job_operation",
+          "value": "operation IN ('create','patch','note','update')"
         },
         "hubspot_sync_jobs_chk_7": {
           "name": "hubspot_sync_jobs_chk_7",
@@ -8860,6 +8860,40 @@
           "notNull": false,
           "autoincrement": false,
           "mysqlType": "varchar(32)"
+        },
+        "binding_model": {
+          "name": "binding_model",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(16)",
+          "default": "'exclusive'"
+        },
+        "baseline_ticket_ids": {
+          "name": "baseline_ticket_ids",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "longtext",
+          "default": "'[]'"
+        },
+        "complete_requested_by": {
+          "name": "complete_requested_by",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "complete_request_json": {
+          "name": "complete_request_json",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false,
+          "mysqlType": "longtext"
         }
       },
       "indexes": {
@@ -8949,6 +8983,18 @@
         "ck_hs_project_confirmation": {
           "name": "ck_hs_project_confirmation",
           "value": "(client_source IS NULL OR client_source IN ('mapping','project')) AND (confirmed_company_id IS NULL OR client_id IS NOT NULL)"
+        },
+        "ck_hs_project_baseline": {
+          "name": "ck_hs_project_baseline",
+          "value": "JSON_VALID(baseline_ticket_ids) AND JSON_TYPE(baseline_ticket_ids)='ARRAY'"
+        },
+        "ck_hs_project_close_req": {
+          "name": "ck_hs_project_close_req",
+          "value": "(complete_requested_by IS NULL) = (complete_request_json IS NULL) AND (complete_requested_by IS NULL OR (CHAR_LENGTH(complete_requested_by)>0 AND JSON_VALID(complete_request_json) AND JSON_TYPE(complete_request_json)='OBJECT'))"
+        },
+        "ck_hs_project_model": {
+          "name": "ck_hs_project_model",
+          "value": "binding_model IN ('exclusive','shared') AND (binding_model='exclusive' OR (origin='hubspot' AND external_project_id IS NOT NULL AND request_id IS NULL AND project_id IS NULL AND client_id IS NOT NULL AND confirmed_company_id IS NOT NULL AND sync_state IN ('synced','pending_review','paused_recycled') AND (op IS NULL OR (op='project_complete' AND complete_requested_by IS NOT NULL))))"
         }
       },
       "mysqlGenerated": {
@@ -9076,6 +9122,236 @@
         }
       },
       "mysqlGenerated": {}
+    },
+    "hubspot_project_bindings": {
+      "name": "hubspot_project_bindings",
+      "columns": {
+        "project_id": {
+          "name": "project_id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "project_link_id": {
+          "name": "project_link_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "connection_id": {
+          "name": "connection_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "client_id": {
+          "name": "client_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "auto_ticket": {
+          "name": "auto_ticket",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "bigint",
+          "default": 0
+        },
+        "bound_by": {
+          "name": "bound_by",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "bound_at": {
+          "name": "bound_at",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "revision": {
+          "name": "revision",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "bigint",
+          "default": 1
+        }
+      },
+      "indexes": {
+        "ix_hs_binding_link": {
+          "name": "ix_hs_binding_link",
+          "columns": [
+            "project_link_id",
+            "project_id"
+          ],
+          "isUnique": false
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "checkConstraints": {
+        "ck_hs_binding": {
+          "name": "ck_hs_binding",
+          "value": "auto_ticket IN (0,1) AND revision>0 AND CHAR_LENGTH(project_id)>0 AND CHAR_LENGTH(bound_by)>0"
+        }
+      },
+      "mysqlGenerated": {}
+    },
+    "hubspot_link_operations": {
+      "name": "hubspot_link_operations",
+      "columns": {
+        "operation_id": {
+          "name": "operation_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(64)"
+        },
+        "project_id": {
+          "name": "project_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "project_link_id": {
+          "name": "project_link_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "connection_id": {
+          "name": "connection_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "actor_email": {
+          "name": "actor_email",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(255)"
+        },
+        "project_count": {
+          "name": "project_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "bigint"
+        },
+        "projects_digest": {
+          "name": "projects_digest",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(64)"
+        },
+        "request_digest": {
+          "name": "request_digest",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false,
+          "mysqlType": "varchar(64)"
+        },
+        "state": {
+          "name": "state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "varchar(16)",
+          "default": "'open'"
+        },
+        "opened_ms": {
+          "name": "opened_ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "bigint"
+        },
+        "expires_ms": {
+          "name": "expires_ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false,
+          "mysqlType": "bigint"
+        },
+        "ended_ms": {
+          "name": "ended_ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false,
+          "mysqlType": "bigint"
+        }
+      },
+      "indexes": {
+        "uq_hs_link_op_open": {
+          "name": "uq_hs_link_op_open",
+          "columns": [
+            "__uq_open"
+          ],
+          "isUnique": true
+        },
+        "ix_hs_link_op_project": {
+          "name": "ix_hs_link_op_project",
+          "columns": [
+            "project_id",
+            "opened_ms"
+          ],
+          "isUnique": false
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {
+        "PRIMARY": {
+          "name": "PRIMARY",
+          "columns": [
+            "operation_id",
+            "project_id"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "checkConstraints": {
+        "ck_hs_link_op": {
+          "name": "ck_hs_link_op",
+          "value": "state IN ('open','linked','refused','voided') AND CHAR_LENGTH(operation_id)>=8 AND CHAR_LENGTH(operation_id)<=64 AND CHAR_LENGTH(project_id)>0 AND CHAR_LENGTH(actor_email)>0 AND project_count>=1 AND project_count<=20 AND CHAR_LENGTH(projects_digest)=64 AND (request_digest IS NULL OR CHAR_LENGTH(request_digest)=64) AND expires_ms>opened_ms AND (state='open')=(ended_ms IS NULL)"
+        }
+      },
+      "mysqlGenerated": {
+        "__uq_open": "IF(state='open',UNHEX(SHA2(CAST(JSON_ARRAY(project_id) AS CHAR CHARACTER SET utf8mb4),256)),NULL)"
+      }
     }
   }
 }

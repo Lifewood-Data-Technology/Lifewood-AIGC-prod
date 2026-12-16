@@ -34,6 +34,7 @@ interface State {
 function fakeDb(patch:Partial<State>={}) {
   const state:State={mode:"controlled_bidirectional",projectLinks:[],tasks:[],ticketLinks:[],deseret:[],audits:[],enqueued:[],locks:[],
     projects:[{id:"p1",client_id:"client",name:"Dental",status:"进行中",due_date:"2026-12-31",project_owner_email:"pm@example.test",deleted_at:null}],...patch};
+  const auditDetails:unknown[]=[],finishes:unknown[][]=[];
   const link=(id:unknown)=>state.projectLinks.find(l=>l.id===id);
   const c={async query(){return [[]]},async execute(statement:string,args:unknown[]=[]) {
     const ok=(n=1)=>[{affectedRows:n,insertId:1}];
@@ -45,11 +46,21 @@ function fakeDb(patch:Partial<State>={}) {
     if(statement===psql.P06) return [state.projectLinks.filter(l=>l.id===args[0]).map(l=>({...l}))];
     if(statement===psql.P01) return [state.projectLinks.filter(l=>l.connection_id===args[0] && l.external_project_id===args[1]).map(l=>({...l}))];
     if(statement===psql.P47) {const l=link(args[1]);if(!l||!["pending","retry"].includes(String(l.op_state))||l.op_dispatched_ms!=null)return ok(0);Object.assign(l,{op_next_ms:args[0],op_result_code:"WRITE_SCOPE_EXCLUDED"});return ok();}
+    if(statement===psql.P79) {const l=link(args[1]);if(!l||!["pending","retry"].includes(String(l.op_state))||l.op_dispatched_ms!=null)return ok(0);Object.assign(l,{op_next_ms:args[0],op_result_code:"FEATURE_DISABLED"});return ok();}
     if(statement.startsWith("SELECT client_id FROM projects WHERE id=?")) return [state.projects.filter(p=>p.id===args[0]&&!p.deleted_at).map(p=>({client_id:p.client_id}))];
     if(statement===psql.P43) return [state.ticketLinks.filter(l=>l.heldId===args[0]).map(()=>({sequence_no:"8"}))];
     if(statement===psql.P48) {const l=link(args[1]);if(!l||l.op_dispatched_ms!==args[2])return ok(0);l.op_payload_json=JSON.stringify({...JSON.parse(String(l.op_payload_json||"{}")),resultId:args[0]});return ok();}
     if(statement===psql.P44) return [state.ticketLinks.filter(l=>l.id===args[0] && l.openCreate).map(()=>({sequence_no:"7"}))];
     if(statement===psql.P46) return [state.deseret.filter(id=>id===args[0] && !state.projectLinks.some(l=>l.project_id===id)).map(id=>({id}))];
+    if(statement===psql.P69 || statement===psql.P70) return [[]];
+    if(statement===psql.P73) return [state.deseret.filter(id=>id===args[0]).map(id=>({id}))];
+    if(statement===psql.P41) {
+      const l=link(args[0]);
+      if(!l || l.revision!==args[1] || l.op_state!=="blocked" || l.op_dispatched_ms!=null) return ok(0);
+      Object.assign(l,{op:null,op_state:null,op_payload_json:null,op_attempts:0,op_next_ms:null,op_result_code:null,revision:Number(l.revision)+1});
+      return ok();
+    }
+
     if(statement===psql.P14) return [state.projectLinks.filter(l=>l.project_id===args[0]).map(l=>({...l}))];
     if(statement===psql.P16) return [state.projectLinks.filter(l=>l.project_id && l.external_project_id).map(l=>({...l}))];
     if(statement===psql.P17) return [state.tasks.filter(t=>t.project_id===args[0] && !["已终止","已暂停","已交付","已归档","待分配","待补充资料"].includes(String(t.status)) && !state.ticketLinks.some(l=>l.project_id===t.project_id && (l.language_project_id===t.id || l.language_project_id==null))).map(t=>({id:t.id}))];
@@ -76,7 +87,13 @@ function fakeDb(patch:Partial<State>={}) {
     if(statement===psql.P13) {const l=link(args[3]);if(!l||l.revision!==args[4])return ok(0);Object.assign(l,{intake_flags_json:args[0],sync_state:args[1],conflict_snapshot_json:args[2],revision:Number(l.revision)+1});return ok();}
     if(statement===psql.P18) {const l=link(args[2]);if(!l||!["pending","retry"].includes(String(l.op_state))||l.op_dispatched_ms!=null)return ok(0);Object.assign(l,{op_state:"running",op_lease_owner:args[0],op_lease_until_ms:args[1],op_attempts:Number(l.op_attempts)+1});return ok();}
     if(statement===psql.P19) {const l=link(args[1]);if(!l||l.op_lease_owner!==args[2]||l.op_dispatched_ms!=null)return ok(0);l.op_dispatched_ms=args[0];return ok();}
-    if(statement===psql.P20) {const l=link(args[3]);if(!l||l.op_state!=="running"||l.op_lease_owner!==args[4])return ok(0);Object.assign(l,{op_state:args[0],op_result_code:args[1],op_next_ms:args[2],op_lease_owner:null,op_lease_until_ms:null});return ok();}
+    if(statement===psql.P20) {
+      const l=link(args[3]);
+      if(!l||l.op_state!=="running"||l.op_lease_owner!==args[4])return ok(0);
+      finishes.push(args.slice(0,2));
+      Object.assign(l,{op_state:args[0],op_result_code:args[1],op_next_ms:args[2],op_lease_owner:null,op_lease_until_ms:null});
+      return ok();
+    }
     if(statement===psql.P22) return ok(0);
     if(statement===psql.P23) {const l=link(args[3]);if(!l||l.revision!==args[4])return ok(0);Object.assign(l,{op:args[0],op_state:"pending",op_payload_json:args[1],op_next_ms:args[2],op_attempts:0,op_dispatched_ms:null,op_result_code:null,revision:Number(l.revision)+1});return ok();}
     if(statement===psql.P24) {const l=link(args[6]);if(!l||l.revision!==args[7])return ok(0);Object.assign(l,{external_project_id:args[0],sync_state:args[1],raw_snapshot_json:args[2],inbound_sync_hash:args[3],last_outbound_hash:args[4],remote_modified_ms:args[5],revision:Number(l.revision)+1});return ok();}
@@ -91,17 +108,19 @@ function fakeDb(patch:Partial<State>={}) {
     if(statement===sql.J02) return [[]];
     if(statement===sql.J01) {state.enqueued.push(args);return ok();}
     if(statement===sql.L11) return ok();
-    if(statement.includes("INTO audit_logs")) {state.audits.push(String(args[0]));return ok();}
+    if(statement.includes("INTO audit_logs")) {state.audits.push(String(args[0]));auditDetails.push(args[2]);return ok();}
     throw Error("Unexpected SQL "+statement.slice(0,90));
   }} as unknown as PoolConnection;
-  return {state,c,db:{transaction:<T>(fn:(conn:PoolConnection)=>Promise<T>)=>fn(c)}};
+  return {state,c,auditDetails,finishes,db:{transaction:<T>(fn:(conn:PoolConnection)=>Promise<T>)=>fn(c)}};
 }
 const memberSnapshot=JSON.stringify({...JSON.parse(projectSnapshot("Execution")),ticketIds:["9001","901","902","903"]});
-const acceptedLink=(extra:Row={}):Row=>({id:"pl",connection_id:"conn",external_project_id:"5001",origin:"hubspot",client_id:"client",project_id:"p1",sync_state:"synced",
+const acceptedLink=(extra:Row={}):Row=>({id:"pl",connection_id:"conn",external_project_id:"5001",origin:"hubspot",binding_model:"exclusive",client_id:"client",project_id:"p1",sync_state:"synced",
   raw_snapshot_json:projectSnapshot("Execution"),intake_flags_json:"[]",conflict_snapshot_json:null,op:null,op_state:null,op_payload_json:null,op_attempts:0,op_dispatched_ms:null,revision:2,...extra});
+const deseretLink=(extra:Row={})=>acceptedLink({origin:"aigc_origin",...extra});
+
 function remoteProject(stage:keyof typeof hubspotProjectStageIds,extra:Partial<HubSpotProject>={},props:Row={}):HubSpotProject {
   return {id:"5001",portalId:"700",archived:false,primaryCompanyId:"22",ticketIds:["9001","901","902","903"],...extra,properties:{hs_name:"Dental",hs_pipeline:hubspotProjectPipelineId,
-    hs_pipeline_stage:hubspotProjectStageIds[stage],hs_lastmodifieddate:"2026-12-09T00:00:00.000Z",...props as Record<string,string>}};
+    hs_pipeline_stage:hubspotProjectStageIds[stage],hs_lastmodifieddate:"2026-12-09T00:00:00.000Z",aigc_project_id:"p1",...props as Record<string,string>}};
 }
 const completedRemote=(sourceId="source",at=now+1000)=>remoteProject("Completed",{propertiesWithHistory:{hs_pipeline_stage:[
   {value:hubspotProjectStageIds.Execution,timestamp:"2026-12-01T00:00:00.000Z",sourceType:"CRM_UI",sourceId:"u"},
@@ -169,9 +188,34 @@ test("each cycle queues task Tickets only after the existing-ticket gate is rele
   }
 });
 
+test("pendingProjectTickets rejects shared rows even without members",async()=>{
+  const f=fakeDb();
+  await assert.rejects(pendingProjectTickets(f.c,acceptedLink({project_id:null,binding_model:"shared"}) as never,[]),/shared/i);
+});
+
+test("ready HubSpot, non-Deseret, missing-model and shared projects queue no completion",async()=>{
+  const ready={released_ticket_ids:'["9001","902","903"]',raw_snapshot_json:memberSnapshot};
+  for(const [link,deseret] of [
+    [acceptedLink(ready),["p1"]],[deseretLink(ready),["other"]],[deseretLink({...ready,binding_model:undefined}),["p1"]],
+    [acceptedLink({...ready,project_id:null,binding_model:"shared"}),[]],
+  ] as const) {
+    const f=fakeDb({projectLinks:[link],deseret:[...deseret],
+      tasks:["p1","p2"].map(project_id=>({id:"t-"+(project_id==="p1"?"1":"2"),project_id,status:"已交付"})),
+      ticketLinks:[closedTicket("1"),{...closedTicket("2"),project_id:"p2"}]});
+    const initial=structuredClone(link);
+    assert.equal((await enqueueHubSpotProjectWork({db:f.db,config,transport:transport()},"lease")).completions,0);
+    assert.deepEqual(link,initial);
+    assert.deepEqual(f.state.audits,[]);
+  }
+});
+
 test("completion is queued once ready, and a task added after completion goes to review without reopening",async()=>{
   const tasks=[{id:"t-1",project_id:"p1",status:"已交付"}];
-  const f=fakeDb({projectLinks:[acceptedLink({released_ticket_ids:JSON.stringify(["9001","902","903"]),raw_snapshot_json:memberSnapshot})],tasks,ticketLinks:[closedTicket("1")]});
+  const ready={released_ticket_ids:JSON.stringify(["9001","902","903"]),raw_snapshot_json:memberSnapshot};
+  const inbound=fakeDb({projectLinks:[acceptedLink(ready)],tasks,ticketLinks:[closedTicket("1")]});
+  assert.equal((await enqueueHubSpotProjectWork({db:inbound.db,config,transport:transport()},"lease")).completions,0);
+  assert.equal(inbound.state.projectLinks[0].op,null);
+  const f=fakeDb({deseret:["p1"],projectLinks:[deseretLink(ready)],tasks,ticketLinks:[closedTicket("1")]});
   assert.equal((await enqueueHubSpotProjectWork({db:f.db,config,transport:transport()},"lease")).completions,1);
   assert.deepEqual([f.state.projectLinks[0].op,f.state.projectLinks[0].op_state,JSON.parse(String(f.state.projectLinks[0].op_payload_json))],["project_complete","pending",{actualCompletionDate:"2026-12-08",companyId:"22"}]);
   assert.equal((await enqueueHubSpotProjectWork({db:f.db,config,transport:transport()},"lease")).completions,0,"a pending write is never queued twice");
@@ -184,12 +228,94 @@ test("completion is queued once ready, and a task added after completion goes to
 });
 
 const readyCompletion=(remote:Partial<HubSpotTransport>={},link:Row={})=>{
-  const f=fakeDb({projectLinks:[acceptedLink({op:"project_complete",op_state:"pending",op_next_ms:now,op_payload_json:JSON.stringify({actualCompletionDate:"2026-12-08",companyId:"22"}),released_ticket_ids:JSON.stringify(["9001","902","903"]),raw_snapshot_json:memberSnapshot,...link})],
+  const f=fakeDb({deseret:["p1"],projectLinks:[deseretLink({op:"project_complete",op_state:"pending",op_next_ms:now,op_payload_json:JSON.stringify({actualCompletionDate:"2026-12-08",companyId:"22"}),released_ticket_ids:JSON.stringify(["9001","902","903"]),raw_snapshot_json:memberSnapshot,...link})],
     tasks:[{id:"t-1",project_id:"p1",status:"已交付"}],ticketLinks:[closedTicket("1")]});
   const t=transport(remote);
   return {f,t,run:()=>dispatchHubSpotProjectOps({db:f.db,config,transport:t},"lease")};
 };
+async function assertWithdrawn({f,t,run}:ReturnType<typeof readyCompletion>) {
+  const link=f.state.projectLinks[0];
+  assert.equal(await run(),1);
+  assert.deepEqual(t.calls,[]);
+  assert.deepEqual(f.finishes,[["blocked","COMPLETION_NOT_ELIGIBLE"]]);
+  assert.deepEqual([link.op,link.op_state,link.op_result_code,link.op_payload_json,link.op_dispatched_ms],[null,null,null,null,null]);
+  assert.deepEqual(f.state.audits,["hubspot.project_complete_withdrawn"]);
+  assert.deepEqual(JSON.parse(String(f.auditDetails[0])),{op:"project_complete",reason:"not_eligible",origin:link.origin,bindingModel:link.binding_model});
+  assert.equal(await run(),0);
+}
+test("old HubSpot completions and other ineligible claims are withdrawn without any request",async()=>{
+  const requested={origin:"hubspot",complete_requested_by:"pm",complete_request_json:"{}"};
+  for(const patch of [{origin:"hubspot"},requested,{...requested,binding_model:"shared",project_id:null},{project_id:null}])
+    await assertWithdrawn(readyCompletion({},patch));
+  const other=readyCompletion();
+  other.f.state.deseret=[];
+  await assertWithdrawn(other);
+});
+
+test("loss of Deseret eligibility during a failed GET takes priority over read error",async()=>{
+  const {f,t,run}=readyCompletion({async readProject(){f.state.deseret=[];throw Error("timeout")}});
+  await run();
+  assert.deepEqual(f.finishes,[["blocked","COMPLETION_NOT_ELIGIBLE"]]);
+  assert.equal(f.state.projectLinks[0].op,null);
+  assert.deepEqual(t.calls,[]);
+});
+
+test("missing or different live AIGC identity blocks completion even if already completed",async()=>{
+  for(const [stage,identity] of [["Execution",null],["Execution","other"],["Completed","other"]] as const) {
+    const remote=stage==="Completed"?completedRemote():remoteProject(stage);
+    if(identity) remote.properties.aigc_project_id=identity;
+    else delete remote.properties.aigc_project_id;
+    const {f,t,run}=readyCompletion({async readProject(){return remote}});
+    await run();
+    const l=f.state.projectLinks[0];
+    assert.deepEqual([l.op,l.op_state,l.op_result_code,l.sync_state,l.intake_flags_json,l.op_dispatched_ms],
+      ["project_complete","blocked","REMOTE_IDENTITY_CHANGED","synced","[]",null]);
+    assert.equal(l.raw_snapshot_json,memberSnapshot);
+    assert.deepEqual(f.state.audits,[]);
+    assert.deepEqual(t.calls,[]);
+    assert.equal((await enqueueHubSpotProjectWork({db:f.db,config,transport:t},"lease")).completions,0);
+  }
+});
+
+test("Spec §12: with the completion switch off a queued Deseret completion waits, and goes on when the switch is back",async()=>{
+  let reads=0;
+  const {f,t}=readyCompletion({async readProject(id){t.calls.push("GET "+id);return reads++===0?remoteProject("Execution"):completedRemote()}});
+  const off={...config,projectCompleteEnabled:false},link=f.state.projectLinks[0];
+  await dispatchHubSpotProjectOps({db:f.db,config:off,transport:t},"lease");
+  assert.equal(t.calls.length,0,"nothing is read or sent");
+  assert.deepEqual([link.op,link.op_state,link.op_result_code,link.op_dispatched_ms,link.sync_state],["project_complete","pending","FEATURE_DISABLED",null,"synced"]);
+  assert.ok(Number(link.op_next_ms)>now);
+  assert.deepEqual([f.finishes,f.state.audits],[[],[]],"not blocked, not withdrawn, nothing for a person to review");
+  link.op_next_ms=now;
+  await dispatchHubSpotProjectOps({db:f.db,config,transport:t},"lease");
+  assert.deepEqual(t.calls.map(c=>c.split(" ")[0]),["GET","PATCH","GET"]);
+  assert.deepEqual([link.op_state,link.op_result_code],["applied","APPLIED_VERIFIED"]);
+});
+test("Spec §12: with the Deseret switch off a queued book waits; a sent write of unknown outcome is still reconciled",async()=>{
+  const f=fakeDb({projectLinks:[{id:"pl",connection_id:"conn",external_project_id:null,origin:"aigc_origin",client_id:"client",project_id:"p1",sync_state:"outbox_pending",
+    raw_snapshot_json:"{}",intake_flags_json:"[]",conflict_snapshot_json:null,op:"project_create",op_state:"pending",op_payload_json:JSON.stringify({projectId:"p1",target}),op_next_ms:now,op_attempts:0,op_dispatched_ms:null,revision:1}]});
+  const t=transport(),link=f.state.projectLinks[0];
+  for(const off of [{deseretProjectEnabled:false},{uniqueProjectPropertyVerified:false},{deseretDealId:undefined}]) {
+    link.op_next_ms=now;
+    await dispatchHubSpotProjectOps({db:f.db,config:{...s5,...off},transport:t},"lease");
+    assert.deepEqual(t.calls,[]);
+    assert.deepEqual([link.op_state,link.op_result_code,link.sync_state],["pending","FEATURE_DISABLED","outbox_pending"]);
+  }
+  const sent=readyCompletion({async readProject(){return completedRemote()}},{op_state:"uncertain",op_dispatched_ms:now});
+  await dispatchHubSpotProjectOps({db:sent.f.db,config:{...config,projectCompleteEnabled:false},transport:sent.t},"lease");
+  assert.equal(sent.f.state.projectLinks[0].op_result_code,"APPLIED_RECONCILED");
+});
+test("an already dispatched HubSpot completion can still reconcile read-only",async()=>{
+  const {f,t,run}=readyCompletion({async readProject(){return completedRemote()}},{origin:"hubspot",op_state:"uncertain",op_dispatched_ms:now});
+  await run();
+  assert.deepEqual(t.calls,[]);
+  assert.equal(f.state.projectLinks[0].op_result_code,"APPLIED_RECONCILED");
+});
+
 test("Project completion PATCHes once from an active stage and is proven by the integration's own history",async()=>{
+  const inbound=readyCompletion({},{origin:"hubspot"});
+  inbound.f.state.deseret=[];
+  await assertWithdrawn(inbound);
   let reads=0;
   const {f,t,run}=readyCompletion({async readProject(id){t.calls.push("GET "+id);return reads++===0?remoteProject("Execution"):completedRemote()}});
   assert.equal(await run(),1);
@@ -201,6 +327,7 @@ test("Project completion PATCHes once from an active stage and is proven by the 
   assert.ok(f.state.audits.includes("hubspot.project_written"));
 });
 test("an already completed Project needs no PATCH, and On Hold or Cancelled stops for review",async()=>{
+  await assertWithdrawn(readyCompletion({},{origin:"hubspot",raw_snapshot_json:projectSnapshot("Completed")}));
   const done=readyCompletion({async readProject(id){done.t.calls.push("GET "+id);return completedRemote()}});
   await done.run();
   assert.deepEqual(done.t.calls,["GET 5001"]);assert.equal(done.f.state.projectLinks[0].op_result_code,"ALREADY_COMPLETED");
@@ -213,6 +340,7 @@ test("an already completed Project needs no PATCH, and On Hold or Cancelled stop
   }
 });
 test("an unknown completion outcome is never resent and is reconciled read-only",async()=>{
+  await assertWithdrawn(readyCompletion({},{origin:"hubspot",op_state:"retry",op_result_code:"PREFLIGHT_READ_FAILED"}));
   let reads=0;
   const {f,t,run}=readyCompletion({async readProject(id){t.calls.push("GET "+id);if(reads++===0)return remoteProject("Execution");throw Object.assign(Error("timeout"),{status:504})},
     async patchProject(id){t.calls.push("PATCH "+id);throw Object.assign(Error("socket hang up"),{status:0})}});
@@ -232,6 +360,7 @@ test("an unknown completion outcome is never resent and is reconciled read-only"
   assert.equal(other.f.state.projectLinks[0].op_state,"uncertain");
 });
 test("a confirmed 429 clears the dispatch marker for a retry; a scope change blocks before any write",async()=>{
+  await assertWithdrawn(readyCompletion({},{origin:"hubspot",op_state:"retry",op_result_code:"HTTP_429"}));
   const limited=readyCompletion({async patchProject(){throw new HubSpotRejectedWrite(429,"RATE_LIMITS","corr-1","2")}});
   await limited.run();
   const l=limited.f.state.projectLinks[0];
@@ -296,6 +425,8 @@ test("releasing the existing-ticket gate needs the project's PM and the current 
     if(statement.startsWith("SELECT id,revision,video_id,status FROM language_projects")) return [[]];
     if(statement.startsWith("SELECT scope_id FROM business_deletion_locks")) return [[]];
     if(statement.startsWith("SELECT")&&statement.includes("accounts")) return [[{email:"pm@example.test",access_group:"project",status:"active",must_change_password:0,allowed:1,permission_key:"x"}]];
+    // Round 7A, Codex review 4 (N02): no project here is linked many-to-one, and no create of one is open.
+    if(statement===psql.P112 || statement===psql.P113) return [[]];
     return base(statement,args as never);
   };
   const actor={email:"pm@example.test",role:"project" as const,guards:[]};
@@ -310,6 +441,7 @@ test("releasing the existing-ticket gate needs the project's PM and the current 
 });
 
 test("round 3: a manual Ticket seen just before writing blocks completion, and a cancelled Project gets no new Ticket",async()=>{
+  await assertWithdrawn(readyCompletion({},{origin:"hubspot",released_ticket_ids:"[]"}));
   // Completion: the live read before PATCH shows a new, unlinked Ticket 9555.
   const {f,t,run}=readyCompletion({async readProject(id){t.calls.push("GET "+id);return remoteProject("Execution",{ticketIds:["9001","9555"]})}});
   await run();

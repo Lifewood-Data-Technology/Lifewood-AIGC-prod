@@ -3,7 +3,8 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { register } from "node:module";
-import { runWorkflowAction } from "../db/backend";
+import { productionBusinessDay,runWorkflowAction } from "../db/backend";
+import { HUBSPOT_WAKE_DELAY_MS,setHubSpotOutboundWaker } from "../db/hubspot-integration";
 import { editedVideoAspect } from "../db/deseret-video-aspect";
 import { env } from "../runtime/node-environment";
 import { contractDatabase } from "./support/contract-database";
@@ -82,6 +83,44 @@ function setup(t: TestContext) {
     .map(row => [row.name, row.a, row.d, row.c, row.l]);
   return { db, request, accept, videos };
 }
+
+test("materials confirmation sets the production business day once, only when both roles are assigned",async t=>{
+  const {db}=setup(t);
+  const {languageIds}=await runWorkflowAction(PM,"project.create",{clientId:"client",name:"Film",requirements:"Brief",dueDate:DUE,
+    languages:'["en-US","zh-CN","fr-FR"]'}) as {languageIds:string[]};
+  assert.equal(languageIds.length,3);
+  for(const [i,id] of languageIds.entries()){
+    db.insert("project_files",{id,language_project_id:id,directory:"01_inputs",object_key:id});
+    db.sqlite.prepare("UPDATE language_projects SET editor_email=?,reviewer_email=?,production_start_date=? WHERE id=?")
+      .run("editor@example.test",i===2?null:"qa@example.test",i===1?"2026-11-02":null,id);
+    await runWorkflowAction(PM,"project.materials.confirm",{languageProjectId:id});
+    const row=db.sqlite.prepare("SELECT status,production_start_date FROM language_projects WHERE id=?").get(id)!;
+    assert.deepEqual([row.status,row.production_start_date],i===2?["待分配",null]:["制作中",i===1?"2026-11-02":productionBusinessDay()]);
+  }
+});
+
+test("new language versions wake the worker only after commit for auto-ticket projects",async t=>{
+  const {db,request,accept}=setup(t);
+  // Model a binding already visible at the post-commit read for either new-project path.
+  db.sqlite.exec("CREATE TRIGGER bind_project AFTER INSERT ON projects BEGIN INSERT INTO hubspot_project_bindings(project_id,project_link_id,connection_id,client_id,auto_ticket,bound_by,bound_at) VALUES(new.id,'L','conn','client',1,'pm','now'); END");
+  t.mock.timers.enable({apis:["setTimeout"]});
+  let wakes=0;
+  setHubSpotOutboundWaker(()=>{wakes++});
+  t.after(()=>setHubSpotOutboundWaker(null));
+  const check=(n:number)=>{t.mock.timers.tick(HUBSPOT_WAKE_DELAY_MS);assert.equal(wakes,n)};
+  const {projectId}=await runWorkflowAction(PM,"project.create",{clientId:"client",name:"Film",requirements:"Brief",dueDate:DUE,languages:'["en-US"]'}) as {projectId:string};
+  check(1);
+  const {videoId}=await runWorkflowAction(PM,"project.video.add",{projectId,name:"Second",languages:'["en-US"]',dueDate:DUE}) as {videoId:string};
+  check(2);
+  const add=(languageCode:string)=>runWorkflowAction(PM,"project.language.add",{projectId,videoId,languageCode});
+  await add("zh-CN");check(3);
+  db.sqlite.exec("CREATE TRIGGER fail_insert BEFORE INSERT ON language_projects BEGIN SELECT RAISE(ABORT,'rollback'); END");
+  await assert.rejects(add("ja-JP"));check(3);
+  db.sqlite.exec("DROP TRIGGER fail_insert; UPDATE hubspot_project_bindings SET auto_ticket=0");
+  await add("ja-JP");check(3);
+  request("hs","hubspot_intake");
+  await accept("hs",{videos:JSON.stringify([{name:"Third",dueDate:DUE,languages:["en-US"]}])});check(4);
+});
 
 test("a request is accepted as an empty project, then gets its videos, specs and start date inside the project", async t => {
   const { db, request, accept, videos } = setup(t);

@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import type { PoolConnection } from "mysql2/promise";
 import type { PublicAccount } from "../db/backend";
 import { PublicError } from "../lib/security-controls";
+import { diffTicket, resolveTicket } from "../db/hubspot-api-diff";
+import { readHubSpotProjectMembers } from "../runtime/hubspot-sync";
+
 import { bindTicket } from "../db/hubspot-api-bind";
 import { hubSpotPlatformSummary } from "../db/hubspot-platform";
 import { actorFor, visibleLink, type Actor } from "../db/hubspot-api-access";
@@ -15,6 +18,7 @@ const config:HubSpotConfig={portalId:"1",pipelineId:"22",timeZone:"UTC",companyC
 const req=(ticketId:string,languageProjectId:string|null)=>({ticketId,languageProjectId,projectId:"p"});
 type Row=Record<string,string|number|null>;
 function fixture(mode="readonly_poll") {
+  const scope={shared:null as Row|null,locks:0,conflictAt:0};
   const project={id:"p",project_owner_email:actor.email,client_id:"client",revision:1,sales_email:"sales@example.test",status:"制作中"};
   const client={id:"client",owner_email:"sales@example.test",revision:1};
   const state={links:[] as Row[],aliases:[] as Row[],logs:[] as Row[],receipts:[] as Row[],readCount:0,granted:true,locked:false,disabled:false,taskStatus:"待分配",subject:"Title",tombstones:new Map<string,string>(),history:[] as string[],pending:false,failT03:"",merged:"99",stage:"4243065539",language:"",due:"",owner:"",projectLink:null as Row|null,held:[] as string[]};
@@ -57,10 +61,20 @@ function fixture(mode="readonly_poll") {
     if(query===sql.R02) return [state.receipts.filter(r=>r.action===args[0] && r.actor===args[1] && r.subject===args[2]).map(r=>({details_json:r.details}))];
     if(query===sql.R01) {state.receipts.push({action:String(args[1]),actor:String(args[2]),subject:String(args[3]),details:String(args[4])});return [{affectedRows:1}];}
     if(query.startsWith("INSERT INTO audit_logs")) {state.logs.push({action:String(args[0]),actor:String(args[1]),subject:String(args[2]),details:String(args[3])});return [{affectedRows:1}];}
-    // D-SYNC-1: no HubSpot Project is bound to these projects.
-    if(query===psql.P14) return [state.projectLink?[state.projectLink]:[]];
+    if(query===psql.P69 || query===psql.P70) return [scope.shared && args[0]==="p"?[{project_id:"p",connection_id:"conn",project_link_id:scope.shared.id}]:[]];
+    if(query===psql.P06 || query===psql.P72) return [scope.shared?.id===args[0]?[scope.shared]:[]];
+    if(query===psql.P14 && ++scope.locks===scope.conflictAt) return [[{id:"other",project_id:"p"}]];
+    if(query===psql.P14 || query===psql.P71) return [state.projectLink?[state.projectLink]:[]];
     if(query===psql.P43) return [state.held.includes(String(args[0]))?[{sequence_no:9}]:[]];
+    // Round 7A, Codex review 5: an open create, and what was read back of its Ticket (`readBack`: its ID, then those merged into it).
+    if(query===psql.P100) {const readBack=(state as unknown as {readBack?:string[]}).readBack ?? [];
+      return [readBack.length?[{remote_object_id:null,conflict_snapshot_json:JSON.stringify({remote:{id:readBack[0],properties:{hs_merged_object_ids:readBack.slice(1).join(";")}}}),here:0}]:[]];}
+    if(query===psql.P115) return [[]];
+    if(query===psql.P102) return [scope.shared?.unsettled?[{sequence_no:1}]:[]];
+    // Round 7A review 3 (N02): no create of a project linked many-to-one is being confirmed here.
+    if(query===psql.P113) return [[]];
     if(query.startsWith("SELECT status FROM language_projects")) return [[{status:"制作中"}]];
+    if(query.startsWith("SELECT language_code FROM language_projects")) return [["en","zh"].includes(String(args[0])) && args[1]==="p"?[{language_code:args[0]==="en"?"en-US":"zh-CN"}]:[]];
     throw Error("Unexpected SQL in binding scope test");
   };
   const c={execute:access} as unknown as PoolConnection;
@@ -74,8 +88,77 @@ function fixture(mode="readonly_poll") {
   }};
   const lookup=async(body:ReturnType<typeof req>)=>(await bindTicket(actor,body,false,service)).confirmationTicket as string;
   const confirm=(body:ReturnType<typeof req>,token:string)=>bindTicket(actor,{...body,confirmationTicket:token},true,service);
-  return {state,project,c,lookup,confirm,service};
+  return {state,project,c,lookup,confirm,service,scope};
 }
+function scopedFixture(shape:"exclusive"|"shared"|"both") {
+  const f=fixture();
+  const row={connection_id:"conn",client_id:"client",confirmed_company_id:"10",external_project_id:"5001",
+    sync_state:"synced",raw_snapshot_json:'{"ticketIds":["77"]}',released_ticket_ids:"[]"};
+  if(shape!=="exclusive") f.scope.shared={...row,id:"many",binding_model:"shared",project_id:null};
+  if(shape!=="shared") f.state.projectLink={...row,id:"one",binding_model:"exclusive",project_id:"p"};
+  f.service.config.companyClients={};
+  return f;
+}
+const scope409=(e:unknown)=>e instanceof PublicError && e.status===409 && e.code==="HUBSPOT_SCOPE_CONFLICT";
+
+for(const change of [{external_project_id:"5002"},{sync_state:"pending_review"},{intake_flags_json:'["remote_ticket_overflow"]'},
+  {baseline_ticket_ids:'["99"]'},{unsettled:1}])test("manual confirmation cannot follow a changed shared scope "+JSON.stringify(change),async()=>{
+  const {scope,lookup,confirm,state}=scopedFixture("shared");
+  const body=req("77","en"),proof=await lookup(body);
+  Object.assign(scope.shared!,change);
+  await assert.rejects(confirm(body,proof),{status:409});
+  assert.equal(state.links.length,0);
+});
+
+test("binding checks confirmed company, members and released aliases for either scope and rejects conflicts",async()=>{
+  for(const shape of ["exclusive","shared"] as const) {
+    const {state,scope,lookup}=scopedFixture(shape);
+    assert.ok(await lookup(req("77",null)));
+    await assert.rejects(lookup(req("78",null)),{code:"TICKET_NOT_IN_PROJECT"});
+    (scope.shared ?? state.projectLink)!.released_ticket_ids='["99"]';
+    await assert.rejects(lookup(req("77",null)),{status:409});
+  }
+  await assert.rejects(scopedFixture("both").lookup(req("77",null)),scope409);
+});
+
+test("diff resolution follows the confirmed company in both scopes and returns scope 409 at either check",async()=>{
+  for(const shape of ["exclusive","shared","both","late"] as const) {
+    const {state,scope,service}=scopedFixture(shape==="late"?"shared":shape);
+    state.stage="4243065534";
+    const ticket={...await service.read("77"),projectIds:["5001"]};
+    state.links.push({id:"l",connection_id:"conn",external_object_id:"77",client_id:"client",project_id:"p",language_project_id:null,
+      revision:1,sync_state:"pending_review",intake_flags_json:"[]",raw_snapshot_json:JSON.stringify(ticket),hs_merged_object_ids:'["99"]',
+      conflict_snapshot_json:JSON.stringify({base:ticket,remote:ticket}),remote_modified_ms:Date.parse(ticket.properties.hs_lastmodifieddate!)});
+    if(shape==="both") {await assert.rejects(diffTicket(actor,"l",service),scope409);continue}
+    const view=await diffTicket(actor,"l",service);
+    // Two inspections precede the final company check.
+    if(shape==="late") scope.conflictAt=scope.locks+3;
+    const result=resolveTicket(actor,"l",{...view,decision:"keep_local",receiptId:crypto.randomUUID()},service);
+    if(shape==="late") await assert.rejects(result,scope409);
+    else assert.equal((await result).syncState,"synced");
+  }
+});
+
+test("live Project members use an unlocked external ID for either scope and reject conflicts before GET",async()=>{
+  for(const shape of ["exclusive","shared","both"] as const) {
+    const {scope,service}=scopedFixture(shape);
+    const ids:string[]=[];
+    const opts={...service,transport:{async readProject(id:string){ids.push(id);return {id,portalId:"1",archived:false,ticketIds:["77"]}}}};
+    const symbol=Symbol.for("lifewood.hubspot.sync");
+    const original=Reflect.get(globalThis,symbol);
+    try {
+      Reflect.set(globalThis,symbol,{opts});
+      if(shape==="both") await assert.rejects(readHubSpotProjectMembers("p"),{status:409});
+      else assert.deepEqual(await readHubSpotProjectMembers("p"),{externalProjectId:"5001",ticketIds:["77"]});
+      assert.deepEqual(ids,shape==="both"?[]:["5001"]);
+      assert.equal(scope.locks,0);
+    } finally {
+      if(original===undefined) Reflect.deleteProperty(globalThis,symbol);
+      else Reflect.set(globalThis,symbol,original);
+    }
+  }
+});
+
 test("platform summary advertises scoped reconciliation without exposing snapshots or jobs",async()=>{
   const {state,service,project}=fixture();
   state.pending=true;
@@ -145,6 +228,23 @@ test("PM staging summary exposes only approved Ticket fields even with an origin
   state.disabled=true;
   assert.deepEqual((await view()).links,[]);
 });
+// Many-to-one Spec, T4.6: where the language of a Ticket is checked when it is bound by hand. Recorded as it is today.
+test("a Ticket's language is held to the language task only when the project is linked to a HubSpot Project",async()=>{
+  // No HubSpot Project (a Ticket bound to a plain project, as in Ticket intake): bound whatever language the Ticket names.
+  const plain=fixture();plain.state.language="Japanese";
+  assert.ok(await plain.lookup(req("77","en")));
+  // Linked, one-to-one or many-to-one: a Ticket of another language is refused for that task; its own language passes,
+  // and so does a Ticket taken for the whole project.
+  for(const shape of ["exclusive","shared"] as const) {
+    const {state,lookup}=scopedFixture(shape);
+    state.language="Japanese";
+    await assert.rejects(lookup(req("77","en")),{status:409,code:"TICKET_LANGUAGE_MISMATCH"});
+    assert.ok(await lookup(req("77",null)));
+    state.language="English";
+    assert.ok(await lookup(req("77","en")));
+  }
+});
+
 test("manual historical binding supports disjoint languages, rejects overlap and preserves confirmation idempotency",async()=>{
   const {state,lookup,confirm}=fixture(), a=req("77","en");
   const token=await lookup(a), receipt=await confirm(a,token);
@@ -375,10 +475,13 @@ test("§9.17 with an intake scope a Ticket is never bound by hand to a project n
 
 test("a Ticket the PM released, or one an open AIGC create holds, is never bound by hand, through any alias",async()=>{
   const snapshot=JSON.stringify({primaryCompanyId:"10",ticketIds:["77"]});
-  for(const [name,patch] of [["primary released",{released:["77"]}],["merged alias released",{released:["99"]}],["alias held by an open create",{held:["99"]}]] as [string,{released?:string[];held?:string[]}][]) {
+  for(const [name,patch] of [["primary released",{released:["77"]}],["merged alias released",{released:["99"]}],["alias held by an open create",{held:["99"]}],
+    // Codex review 5: an open create knows the Ticket only by what was read back of it (a Ticket 99 was merged into).
+    ["alias read back by an open create",{readBack:["5005","99"]}]] as [string,{released?:string[];held?:string[];readBack?:string[]}][]) {
     const {state,lookup}=fixture();
     state.projectLink={id:"pl",project_id:"p",external_project_id:"5001",sync_state:"synced",raw_snapshot_json:snapshot,released_ticket_ids:JSON.stringify(patch.released??[])};
     state.held=patch.held??[];
+    (state as unknown as {readBack?:string[]}).readBack=patch.readBack;
     await assert.rejects(lookup(req("77","en")),{status:409},name);
     assert.equal(state.links.length,0,name);
   }
@@ -387,4 +490,32 @@ test("a Ticket the PM released, or one an open AIGC create holds, is never bound
   state.projectLink={id:"pl",project_id:"p",external_project_id:"5001",sync_state:"synced",raw_snapshot_json:snapshot,released_ticket_ids:"[]"};
   const a=req("77","en");await confirm(a,await lookup(a));
   assert.equal(state.links.length,1);
+});
+
+// Many-to-one Spec, round 4 (Codex review 1, finding 4): since a project can be taken off one HubSpot Project and linked to
+// another, the Tickets read live belong to the Project they were read from, and to no other.
+test("a Ticket is bound by hand only against the Tickets of the HubSpot Project the project is linked to at that moment",async()=>{
+  for(const shape of ["exclusive","shared"] as const) {
+    // Read from Project 5009 (the project was linked to it when the read started); the project is linked to 5001 now.
+    const moved=scopedFixture(shape);
+    Object.assign(moved.service,{projectMembers:async()=>({externalProjectId:"5009",ticketIds:["77"]})});
+    await assert.rejects(moved.lookup(req("77",null)),{status:409,code:"HUBSPOT_CONFLICT"},shape);
+    assert.deepEqual(moved.state.links,[]);
+    // The read found no linked Project, and one is there now.
+    const late=scopedFixture(shape);
+    Object.assign(late.service,{projectMembers:async()=>null});
+    await assert.rejects(late.lookup(req("77",null)),{status:409,code:"HUBSPOT_CONFLICT"},shape);
+    // The same Project: its live Tickets decide, not the stored ones.
+    const same=scopedFixture(shape);
+    Object.assign(same.service,{projectMembers:async()=>({externalProjectId:"5001",ticketIds:["78"]})});
+    await assert.rejects(same.lookup(req("77",null)),{code:"TICKET_NOT_IN_PROJECT"},shape);
+    assert.ok(await same.lookup(req("78",null)));
+    // Looked up against 5001, then linked to another Project before the PM confirmed: the confirmation is not carried over.
+    const late2=scopedFixture(shape),request=req("78",null);
+    Object.assign(late2.service,{projectMembers:async()=>({externalProjectId:"5001",ticketIds:["78"]})});
+    const looked=await late2.lookup(request);
+    Object.assign(late2.service,{projectMembers:async()=>({externalProjectId:"5009",ticketIds:["78"]})});
+    await assert.rejects(late2.confirm(request,looked),{status:409,code:"HUBSPOT_CONFLICT"},shape);
+    assert.deepEqual(late2.state.links,[]);
+  }
 });

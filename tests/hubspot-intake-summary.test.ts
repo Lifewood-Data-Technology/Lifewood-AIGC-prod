@@ -5,7 +5,7 @@ import { hubSpotPlatformSummary } from "../db/hubspot-platform.ts";
 import { hubspotProjectSql as psql } from "../db/hubspot-project-sql.ts";
 import { hubspotSql as sql } from "../db/hubspot-sql.ts";
 import { schemaForVersion } from "../scripts/mysql/verify-schema.mjs";
-import { currentSchemaVersion, readMigrations } from "../scripts/mysql/migrations.mjs";
+import { readMigrations } from "../scripts/mysql/migrations.mjs";
 import { hubspotProjectPipelineId, hubspotProjectStageIds } from "../lib/hubspot-contract.ts";
 
 type Row = Record<string, unknown>;
@@ -96,7 +96,6 @@ test("migration 0018 adds the company table and the link confirmation columns, a
 
 // Iteration A (2026-12-10): 0019 adds the nullable production start day to language tasks.
 test("migration 0019 adds the production start day to language tasks, absent from 0018", async () => {
-  assert.equal(currentSchemaVersion, "0019");
   type Schema = { tables: Record<string, { columns: Record<string, { notNull?: boolean }> }> };
   const before: Schema = schemaForVersion("0018"), after: Schema = schemaForVersion("0019");
   assert.equal(before.tables.language_projects.columns.production_start_date, undefined);

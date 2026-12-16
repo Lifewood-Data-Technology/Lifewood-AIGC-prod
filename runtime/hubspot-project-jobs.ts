@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { hubspotSql as sql } from "../db/hubspot-sql.ts";
 import { hubspotProjectSql as psql } from "../db/hubspot-project-sql.ts";
-import { calendarDay, companyForClient as mappedCompany, companyForLink, dateInstant, enqueueHubSpotTaskOrigin, hsAudit, hsConnection, hsRows, hsWrite, one, ownedConnection, validHubSpotId, writeScopeAllows, type HubSpotConfig } from "../db/hubspot-integration.ts";
+import { calendarDay, companyForClient as mappedCompany, companyForLink, dateInstant, enqueueHubSpotTaskOrigin, featureEnabled, hsAudit, hsConnection, hsRows, hsWrite, one, ownedConnection, validHubSpotId, writeScopeAllows, type HubSpotConfig } from "../db/hubspot-integration.ts";
 import { hashHubSpotProject, pendingProjectTickets, safeProject, type HubSpotProject } from "../db/hubspot-project.ts";
 import { hubspotProjectPipelineId, hubspotProjectStageIds, hubspotProjectStageName, hubspotStageName } from "../lib/hubspot-contract.ts";
 import { readHubSpotDeliveryProof } from "../db/hubspot-delivery.ts";
@@ -120,6 +120,10 @@ export async function projectCompletion(c:PoolConnection,link:RowDataPacket,time
   }
   return {ready:true,actualCompletionDate:latest};
 }
+async function eligibleForCompletion(c:PoolConnection,link:RowDataPacket) {
+  return link.binding_model==="exclusive" && link.origin==="aigc_origin" && Boolean(link.project_id) &&
+    (await hsRows(c,psql.P73,link.project_id)).length>0;
+}
 async function enqueueCompletions(c:PoolConnection,config:HubSpotConfig,conn:RowDataPacket,now:number) {
   if(!config.projectCompleteEnabled) return 0;
   let queued=0;
@@ -134,6 +138,7 @@ async function enqueueCompletions(c:PoolConnection,config:HubSpotConfig,conn:Row
       continue;
     }
     if(stage!=="Planning" && stage!=="Execution" && stage!=="Review") continue;
+    if(!await eligibleForCompletion(c,link)) continue;
     const result=await projectCompletion(c,link,config.timeZone);
     if(!result.ready) continue;
     one(await hsWrite(c,psql.P23,"project_complete",JSON.stringify({actualCompletionDate:result.actualCompletionDate,companyId:snapshotOf(link).primaryCompanyId}),now,link.id,link.revision));
@@ -142,13 +147,40 @@ async function enqueueCompletions(c:PoolConnection,config:HubSpotConfig,conn:Row
   }
   return queued;
 }
+// A live read may disagree with a stale ledger for several polls. Keep moving past a full page
+// even when every provisional link was withdrawn, or every locking scope check refused its row.
+const sharedAfter=new WeakMap<HubSpotWorkerOptions["db"],{created:string;id:string}>();
+async function enqueueSharedTickets({db,config}:HubSpotWorkerOptions,owner:string) {
+  const after=sharedAfter.get(db),allowed=JSON.stringify(config.writeProjectAllowlist??[]);
+  const result=await db.transaction(async c=>{
+    const {conn}=await ownedConnection(c,config,owner);
+    if(!writesAllowed(conn)) return {queued:0};
+    const page=(created="",id="")=>hsRows(c,psql.P103,conn.id,allowed,allowed,created,id);
+    let tasks=await page(after?.created,after?.id);
+    if(after && !tasks.length) tasks=await page();
+    let queued=0;
+    for(const task of tasks) {
+      if(await enqueueHubSpotTaskOrigin(c,config,task.project_id,task.id,task.client_id,task.project_link_id)!=null) queued++;
+    }
+    const last=tasks.at(-1);
+    return {queued,next:tasks.length===20 && last ? {created:String(last.created),id:String(last.id)} : undefined};
+  });
+  if(result.next) sharedAfter.set(db,result.next);
+  else sharedAfter.delete(db);
+  return result.queued;
+}
 export async function enqueueHubSpotProjectWork(options:HubSpotWorkerOptions,owner:string) {
   const {db,config}=options;
-  return db.transaction(async c=>{
+  const work=await db.transaction(async c=>{
     const {conn,now}=await ownedConnection(c,config,owner);
     if(!writesAllowed(conn)) return {deseret:0,tickets:0,completions:0};
     return {deseret:await enqueueDeseretProjects(c,config,conn,now),tickets:await enqueueTaskTickets(c,config,conn),completions:await enqueueCompletions(c,config,conn,now)};
   });
+  if(config.sharedTicketEnabled && featureEnabled(config,"create")) {
+    try {work.tickets+=await enqueueSharedTickets(options,owner)}
+    catch(error) {console.warn("HubSpot shared Ticket queue failed",{runId:owner,code:(error as {code?:string})?.code})}
+  }
+  return work;
 }
 
 /* ---------- single-slot Project outbox ---------- */
@@ -236,32 +268,47 @@ async function reconcileProjectOp(options:HubSpotWorkerOptions,owner:string,row:
 async function dispatchProjectOp(options:HubSpotWorkerOptions,owner:string,row:RowDataPacket) {
   const {db,config,transport}=options,token=randomUUID();
   if(row.op_state==="uncertain") return reconcileProjectOp(options,owner,row);
-  const claimed=await db.transaction(async c=>{
+  const claim=await db.transaction(async c=>{
     const {conn,now}=await ownedConnection(c,config,owner);
     // An expired lease without a dispatch marker may retry; with one it becomes uncertain (as J04), in any mode.
     await hsWrite(c,psql.P22,row.id,now);
     if(!writesAllowed(conn)) return null;
     // UAT guard: outside the write allowlist the op waits, recoverably, before it is claimed or checked.
     if(!writeScopeAllows(config,row.project_id)) {await hsWrite(c,psql.P47,now+900000,row.id);return null}
+    // Many-to-one Spec §12: with its switch off, a Project write not yet sent waits (nothing is read, sent or blocked) and
+    // goes on by itself, through every check below, when the switch is back.
+    if(!featureEnabled(config,String(row.op))) {await hsWrite(c,psql.P79,now+900000,row.id);return null}
     const changed=await hsWrite(c,psql.P18,token,now+leaseMs,row.id,now);
     if(!changed.affectedRows) return null;
     const [link]=await hsRows(c,psql.P06,row.id);
-    return link?.op_lease_owner===token ? link : null;
+    if(link?.op_lease_owner!==token) return null;
+    // Old queued completions can be ineligible even for a preflight GET. Recheck under lock below.
+    return {link,skipRead:link.op==="project_complete" && !await eligibleForCompletion(c,link)};
   });
-  if(!claimed) return false;
+  if(!claim) return false;
+  const {link:claimed,skipRead}=claim;
   const payload=JSON.parse(claimed.op_payload_json||"{}"),op=String(claimed.op);
-  let before:HubSpotProject|undefined,matches:HubSpotProject[]=[],readError=false;
+  let before:HubSpotProject|undefined,matches:HubSpotProject[]=[],readError=skipRead;
   try {
     if(op==="project_create") {
       await transport.prepareProjectCreate?.(deadline());
       matches=transport.findProjectByAigcId ? await transport.findProjectByAigcId(String(claimed.project_id),deadline()) : [];
     }
-    else if(transport.readProject) before=await transport.readProject(String(claimed.external_project_id),deadline());
+    else if(!skipRead && transport.readProject) before=await transport.readProject(String(claimed.external_project_id),deadline());
   } catch {readError=true}
   const decision=await db.transaction(async c=>{
     const {conn,now}=await ownedConnection(c,config,owner),[link]=await hsRows(c,psql.P06,claimed.id);
     if(!link || link.op_lease_owner!==token || link.op_state!=="running" || link.op_dispatched_ms!=null || Number(link.op_lease_until_ms)<=now) return null;
     const finish=async(state:string,code:string,next=now)=>{one(await hsWrite(c,psql.P20,state,code,next,link.id,token));return null};
+    if(op==="project_complete" && !await eligibleForCompletion(c,link)) {
+      await finish("blocked","COMPLETION_NOT_ELIGIBLE");
+      const [fresh]=await hsRows(c,psql.P06,link.id);
+      one(await hsWrite(c,psql.P41,fresh.id,fresh.revision));
+      await hsAudit(c,"hubspot.project_complete_withdrawn",link.id,JSON.stringify({
+        op,reason:"not_eligible",origin:link.origin,bindingModel:link.binding_model,
+      }),new Date(now).toISOString());
+      return null;
+    }
     const enabled=op==="project_create" ? config.deseretProjectEnabled && config.uniqueProjectPropertyVerified && config.deseretCompanyId && config.deseretDealId && transport.createProject
       : config.projectCompleteEnabled && transport.patchProject && transport.readProject;
     if(!writesAllowed(conn) || !enabled || !["synced","outbox_pending"].includes(String(link.sync_state))) return finish("blocked","LOCAL_SCOPE_CHANGED");
@@ -290,6 +337,7 @@ async function dispatchProjectOp(options:HubSpotWorkerOptions,owner:string,row:R
       one(await hsWrite(c,psql.P19,now,link.id,token,now));
       return {at:now,properties:createProperties(config,project,owners[0]) as Record<string,string>};
     }
+    if(before && before.properties.aigc_project_id!==String(link.project_id)) return finish("blocked","REMOTE_IDENTITY_CHANGED");
     const date=String(payload.actualCompletionDate||"");
     const completion=await projectCompletion(c,link,config.timeZone,before?.ticketIds);
     if(!completion.ready || completion.actualCompletionDate!==date) return finish("blocked","COMPLETION_CHANGED");

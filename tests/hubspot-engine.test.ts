@@ -18,8 +18,8 @@ test("lifecycle skips historical schemas, rejects partial migration, and cleans 
   const prepared:string[]=[];
   const c={async query(text:string){
     assert.match(text,/FROM information_schema\.TABLES\s+WHERE TABLE_SCHEMA=DATABASE\(\)/);
-    assert.match(text,/TABLE_NAME IN \('hubspot_connections','hubspot_object_links','hubspot_project_links','hubspot_company_clients'\)/);
-    return [kinds.map((kind,i)=>({name:["hubspot_connections","hubspot_object_links","hubspot_project_links"][i],kind}))];
+    assert.match(text,/TABLE_NAME IN \('hubspot_connections','hubspot_object_links','hubspot_project_links','hubspot_company_clients','hubspot_project_bindings','hubspot_link_operations'\)/);
+    return [kinds.map((kind,i)=>({name:["hubspot_connections","hubspot_object_links","hubspot_project_bindings","hubspot_project_links","hubspot_company_clients"][i],kind}))];
   },async execute(statement:string){
     prepared.push(statement);
     if(statement===sql.C01)return [[{mode:"off"}]];
@@ -31,6 +31,12 @@ test("lifecycle skips historical schemas, rejects partial migration, and cleans 
   const run=(action:"pause"|"prepare_delete"|"delete")=>applyHubSpotLifecycle(c,{projectId:"P"},action,modified);
   for(const action of ["pause","prepare_delete","delete"] as const) await run(action);
   for(kinds of [["BASE TABLE"],["BASE TABLE","VIEW"]])await assert.rejects(run("delete"),/Incomplete HubSpot 0014/);
+  // 0020's table as anything but a table (or without the tables it belongs to) is a partial migration too, never skipped.
+  kinds=["BASE TABLE","BASE TABLE","VIEW"];
+  await assert.rejects(run("delete"),/Incomplete HubSpot 0014/);
+  // connections, Ticket links and the link table are there; the ledger table the links point at is not.
+  kinds=["BASE TABLE","BASE TABLE","BASE TABLE"];
+  await assert.rejects(run("delete"),/Incomplete HubSpot 0020/);
   assert.deepEqual(prepared,[]);
   kinds=["BASE TABLE","BASE TABLE"];
   await run("pause");

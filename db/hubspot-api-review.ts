@@ -4,13 +4,12 @@ import { hubspotProjectSql as psql } from "./hubspot-project-sql.ts";
 import { hubspotSql as sql } from "./hubspot-sql.ts";
 import { carryHubSpotDocuments, hsConnection, hsNow, hsRows, hsWrite, one, validHubSpotId, writeScopeAllows, type HubSpotConfig, type HubSpotDatabase } from "./hubspot-integration.ts";
 import type { HubSpotProject } from "./hubspot-project.ts";
-import { activeProject, audit, conflict, forbidden, hidden, invalidField, recheck, type Actor } from "./hubspot-api-access.ts";
+import { hubspotProjectReviewFlags as sticky } from "../lib/hubspot-contract.ts";
+import { activeProject, audit, conflict, forbidden, hidden, invalidField, recheck, sharedProjectPm, type Actor } from "./hubspot-api-access.ts";
 import { companyDecision } from "./hubspot-companies.ts";
 import { visibleCustomerSql } from "./business-visibility.ts";
 import { PublicError } from "../lib/security-controls.ts";
 
-/** Review reasons that stay until a person resolves them (mirrors db/hubspot-project.ts). */
-const sticky=new Set(["legacy_ticket_intake","remote_changed_after_acceptance","remote_changed_after_planning","ownership_changed","external_stage_changed","local_request_missing","task_added_after_completion"]);
 const liveSales="SELECT email FROM accounts WHERE email=? AND access_group='client' AND status='active' AND must_change_password=0 AND NOT EXISTS (SELECT 1 FROM account_permissions d WHERE d.account_email=accounts.email AND d.permission_key='requests.create' AND d.allowed=0) FOR UPDATE";
 type Action="accept_new_company"|"restore_hubspot"|"reassign_request";
 type NewCustomer={name:string;legalName:string;salesEmail:string;region:string;industry:string};
@@ -33,23 +32,31 @@ export type ReviewDeps={db:HubSpotDatabase;config:HubSpotConfig;canManageCustome
   createCustomer?:(c:PoolConnection,actorEmail:string,input:NewCustomer,now:string)=>Promise<{clientId:string}>;
   wake?:()=>Promise<unknown>};
 
-/** The link under review for a company change, authorized like acknowledgeProjectReview (the project's PM, or the request's). */
+/** The link under review for a company change, authorized like acknowledgeProjectReview (the project's PM, or the request's;
+ * for a HubSpot Project shared by several AIGC projects, the PM of any of them). `projects` are the AIGC projects whose
+ * Tickets belong to this HubSpot Project. */
 async function reviewedLink(c:PoolConnection,actor:Actor,linkId:string,revision:number) {
   await recheck(c,actor);
   const [link]=await hsRows(c,psql.P06,linkId);
   if(!link || link.origin!=="hubspot" || !link.external_project_id) throw hidden();
   const [request]=link.request_id ? await hsRows(c,sql.B01,link.request_id) : [];
-  if(link.project_id) await activeProject(c,actor,String(link.project_id),null);
+  let projects:string[]=link.project_id ? [String(link.project_id)] : [],managed=projects;
+  if(link.binding_model==="shared") {
+    const members=await sharedProjectPm(c,actor,String(link.id));
+    projects=members.bindings.map(binding=>String(binding.project_id));managed=members.managed;
+  }
+  else if(link.project_id) await activeProject(c,actor,String(link.project_id),null);
   else if(request) {if(request.pm_email!=null && request.pm_email!==actor.email) throw hidden();}
   else throw hidden();
   const flags=JSON.parse(String(link.intake_flags_json)) as string[];
   if(link.sync_state!=="pending_review" || !flags.includes("ownership_changed") || Number(link.revision)!==revision) throw conflict();
   const current=(JSON.parse(String(link.raw_snapshot_json)) as HubSpotProject).primaryCompanyId;
-  return {link,request,flags,current:validHubSpotId(current)?current:null,confirmed:typeof link.confirmed_company_id==="string" && link.confirmed_company_id ? String(link.confirmed_company_id) : null};
+  return {link,request,flags,projects,managed,current:validHubSpotId(current)?current:null,confirmed:typeof link.confirmed_company_id==="string" && link.confirmed_company_id ? String(link.confirmed_company_id) : null};
 }
 function afterReview(link:RowDataPacket,flags:string[]) {
   const remaining=flags.filter(flag=>flag!=="ownership_changed");
-  const stillReview=remaining.some(flag=>sticky.has(flag));
+  // A Project HubSpot no longer has stays in review whatever else is settled: only a read that finds it again releases it.
+  const stillReview=remaining.some(flag=>sticky.has(flag) || flag==="remote_project_missing");
   return {flags:JSON.stringify(remaining),state:stillReview?"pending_review":"synced",conflict:stillReview?link.conflict_snapshot_json:null};
 }
 
@@ -66,6 +73,11 @@ export async function resolveCompanyChange(actor:Actor,linkId:string,raw:Record<
     if(!deps.setPrimaryCompany) throw new PublicError("HubSpot is unavailable.",503,"HUBSPOT_UNAVAILABLE");
     const target=await deps.db.transaction(async c=>{
       const r=await reviewedLink(c,actor,linkId,input.revision);
+      // Many-to-one Spec §6.4: this write is recorded nowhere while it is under way. A shared Project can be taken off and
+      // linked for another customer in that time, and the write would still land on it. Until the write is a recorded
+      // operation that taking off and linking wait for, the company of a shared Project is put right in HubSpot itself.
+      if(r.link.binding_model==="shared")
+        throw new PublicError("Correct the company of this HubSpot Project in HubSpot itself; AIGC resumes at the next sync.",409,"HUBSPOT_RESTORE_SHARED");
       if(!r.confirmed || !r.current || r.current===r.confirmed) throw conflict();
       // Review finding 3: a HubSpot write like any other — only with controlled writes on, inside the write scope.
       const conn=await hsConnection(c,config);
@@ -90,15 +102,23 @@ export async function resolveCompanyChange(actor:Actor,linkId:string,raw:Record<
       // Same customer only: another customer's company is never accepted silently.
       if(!mapped || mapped!==r.link.client_id) throw conflict();
       // Review finding 2: a company change does not move the Project's Tickets in HubSpot. While any linked Ticket still
-      // carries another company it would fall out of scope, so they are listed to be moved first.
-      if(r.link.project_id) {
+      // carries another company it would fall out of scope, so they are listed to be moved first. For a shared Project
+      // that means the Tickets of every linked project, not only the reviewer's own (many-to-one Spec §5). The reviewer is
+      // told the numbers of their own projects' Tickets, and only how many belong to other project managers (R6.5).
+      if(r.projects.length) {
         const left:string[]=[];
-        for(const row of await hsRows(c,psql.P65,r.link.project_id)) {
+        let others=0;
+        for(const projectId of r.projects) for(const row of await hsRows(c,psql.P65,projectId)) {
           let company:unknown=null;
           try {company=JSON.parse(String(row.raw_snapshot_json))?.primaryCompanyId;} catch {company=null;}
-          if(company!==r.current) left.push(String(row.external_object_id));
+          if(company===r.current) continue;
+          if(r.managed.includes(projectId)) left.push(String(row.external_object_id)); else others++;
         }
-        if(left.length) throw Object.assign(new PublicError("Move these HubSpot Tickets to the new company first: "+left.join(", ")+".",409,"HUBSPOT_TICKETS_ON_OLD_COMPANY"),{tickets:left});
+        if(left.length || others) {
+          const mine=left.length ? "Move these HubSpot Tickets to the new company first: "+left.join(", ")+"." : "";
+          const theirs=others ? (left.length ? " " : "")+others+" Ticket"+(others===1 ? "" : "s")+" of projects managed by other project managers must be moved to the new company first." : "";
+          throw Object.assign(new PublicError(mine+theirs,409,"HUBSPOT_TICKETS_ON_OLD_COMPANY"),{tickets:left,otherTickets:others});
+        }
       }
       one(await hsWrite(c,psql.P60,r.current,next.flags,next.state,next.conflict,r.link.id,r.link.revision));
       await audit(c,actor,"hubspot.project.accept_company",String(r.link.id),{from:r.confirmed,to:r.current,clientId:mapped});

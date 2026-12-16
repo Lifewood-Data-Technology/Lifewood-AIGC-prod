@@ -19,7 +19,11 @@ export function contractDatabase() {
       const normalized=expression.replace(/UNHEX\(SHA2\(CAST\((JSON_ARRAY\((?:[^()]|\([^()]*\))+\)) AS CHAR CHARACTER SET utf8mb4\),256\)\)/gi,"hubspot_hash($1)").replace(/\bIF\(/gi,"iif(");
       columns.push(`"${name}" BLOB GENERATED ALWAYS AS (${normalized}) STORED`);
     }
-    const checks = Object.values(table.checkConstraints).map(check => `CONSTRAINT "${check.name}" CHECK (${check.value.replace(/\bCHAR_LENGTH\(/gi,"length(")})`);
+    const checks = Object.values(table.checkConstraints).map(check => {
+      // SQLite returns lowercase JSON type names where MySQL returns ARRAY and OBJECT.
+      const value = check.value.replace(/\bCHAR_LENGTH\(/gi,"length(").replace(/\bJSON_TYPE\(\w+\)/gi,"upper($&)");
+      return `CONSTRAINT "${check.name}" CHECK (${value})`;
+    });
     const keys=Object.values(table.compositePrimaryKeys ?? {}).map(key=>"PRIMARY KEY ("+key.columns.join(",")+")");
     db.sqlite.exec(`CREATE TABLE "${table.name}" (${[...columns, ...keys, ...checks].join(", ")})`);
     for (const index of Object.values(table.indexes))

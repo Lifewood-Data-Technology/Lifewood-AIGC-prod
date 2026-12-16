@@ -5,16 +5,18 @@ import { getHubSpotConfig, readHubSpotProjectMembers, readHubSpotTicket } from "
 import { companyForLink, intakeScoped, dateInstant, lockTicketAliases, one, persistTicketAliases, safeTicket, ticketIds, verifiedIntake, type HubSpotConfig, type HubSpotDatabase, type HubSpotTicket } from "./hubspot-integration";
 import { hubspotSql as sql } from "./hubspot-sql";
 import { hubspotProjectSql as psql } from "./hubspot-project-sql";
-import { hashHubSpotProperties, hubspotStageName, mapHubSpotLanguage, sameHubSpotLanguage } from "../lib/hubspot-contract";
+import { hubspotProjectScope } from "./hubspot-project-scope";
+import { openCreateTickets } from "./hubspot-project";
+import { hashHubSpotProperties, hubspotStageName, hubspotTicketOverflowFlag, mapHubSpotLanguage, sameHubSpotLanguage } from "../lib/hubspot-contract";
 import { issueBindingTicket, verifyBindingTicket, type BindScope, type BindingClaims } from "../lib/hubspot-bind-ticket";
 import { PublicError } from "../lib/security-controls";
-import { activeProject, audit, conflict, connectionFor, forbidden, hidden, invalidField, localId, priorReceipt, recheck, recordReceipt, type Actor } from "./hubspot-api-access";
+import { activeProject, audit, conflict, connectionFor, forbidden, hidden, invalidField, localId, priorReceipt, publicScopeConflict, recheck, recordReceipt, type Actor } from "./hubspot-api-access";
 
 interface BindingService {
   db:HubSpotDatabase;
   read:(id:string)=>Promise<HubSpotTicket>;
   /** D-SYNC-1 review #5: the live Ticket IDs of the HubSpot Project bound to a local project, or null when none is bound. */
-  projectMembers?:(projectId:string)=>Promise<string[]|null>;
+  projectMembers?:(projectId:string)=>Promise<{externalProjectId:string;ticketIds:string[]}|null>;
   config:HubSpotConfig;
   key:string;
 }
@@ -30,13 +32,16 @@ function remoteInfo(ticket:HubSpotTicket,scope:BindScope,config:HubSpotConfig) {
   if(!Number.isSafeInteger(modifiedAt)) throw conflict();
   return {config,stage,modifiedAt,companyId:ticket.primaryCompanyId,clientId:"",aliases:ticketIds(ticket)};
 }
-async function bindState(c:PoolConnection,actor:Actor,scope:BindScope,ticket:HubSpotTicket,config:HubSpotConfig,overrideReason?:string,liveMembers?:string[]|null) {
+async function bindState(c:PoolConnection,actor:Actor,scope:BindScope,ticket:HubSpotTicket,config:HubSpotConfig,overrideReason?:string,liveMembers?:{externalProjectId:string;ticketIds:string[]}|null) {
   const remote=remoteInfo(ticket,scope,config);
   const connection=await connectionFor(c,remote.config.portalId,remote.config.pipelineId);
   await recheck(c,actor);
   const {project,client,language}=await activeProject(c,actor,scope.projectId,scope.languageProjectId);
   // D-SYNC-1 §9.11 (S2): a project bound to a HubSpot Project only accepts that Project's own Tickets, as last synced.
-  const [projectLink]=(await c.execute<RowDataPacket[]>(psql.P14,[project.id]))[0];
+  const projectLink=(await hubspotProjectScope(c,project.id,{lock:true}).catch(publicScopeConflict))?.projectLink;
+  // The live Tickets were read before this transaction, from the HubSpot Project the project was linked to then. If it is
+  // linked to another one by now (or to none, or only now), that list says nothing about this link: read again.
+  if(liveMembers!==undefined && (liveMembers?.externalProjectId ?? null)!==(projectLink?.external_project_id ? String(projectLink.external_project_id) : null)) throw conflict();
   // Plan v3 §3.3: the Ticket's company must be the one this project was confirmed for (or, without one, mapped to its customer).
   if(!companyForLink(remote.config,projectLink,remote.companyId,client.id)) throw hidden();
   remote.clientId=String(client.id);
@@ -49,7 +54,7 @@ async function bindState(c:PoolConnection,actor:Actor,scope:BindScope,ticket:Hub
   if(typeof originKey==="string" && originKey.length>0) throw conflict();
   if(projectLink) {
     // Live association (read before this transaction) wins over the last synced snapshot.
-    const members:unknown=liveMembers!==undefined ? liveMembers : JSON.parse(String(projectLink.raw_snapshot_json)).ticketIds;
+    const members:unknown=liveMembers!==undefined ? liveMembers?.ticketIds : JSON.parse(String(projectLink.raw_snapshot_json)).ticketIds;
     if(!Array.isArray(members) || !remote.aliases.some(id=>members.includes(id)))
       throw new PublicError("This Ticket does not belong to the linked HubSpot Project. Sync and check the Project in HubSpot.",409,"TICKET_NOT_IN_PROJECT");
     // A language task only takes a Ticket of the same production language.
@@ -81,9 +86,17 @@ async function bindState(c:PoolConnection,actor:Actor,scope:BindScope,ticket:Hub
   const ids=[ticket.id,...[...new Set([...remote.aliases,...previousAliases.map(a=>String(a.external_object_id))])].filter(id=>id!==ticket.id).sort()];
   if(ids.length>256) throw conflict();
   // An ID HubSpot returned to an open AIGC create belongs to that create, and a Ticket the PM released stays released,
-  // through any alias known now or earlier.
+  // through any alias known now or earlier. Codex review 5: so does a Ticket an open create knows only by what was read
+  // back of it, by any ID AIGC recorded for that Ticket.
   const released=new Set((JSON.parse(String(projectLink?.released_ticket_ids || "[]")) as unknown[]).map(String));
-  for(const id of ids) if(released.has(id) || (await c.execute<RowDataPacket[]>(psql.P43,[id]))[0].length) throw conflict();
+  if(projectLink?.binding_model==="shared") {
+    const flags:string[]=JSON.parse(String(projectLink.intake_flags_json || "[]"));
+    const baseline:string[]=JSON.parse(String(projectLink.baseline_ticket_ids || "[]"));
+    if(projectLink.sync_state!=="synced" || flags.includes(hubspotTicketOverflowFlag) || flags.includes("ownership_changed") ||
+      ids.some(id=>baseline.includes(id)) || (await c.execute<RowDataPacket[]>(psql.P102,[connection.id]))[0].length) throw conflict();
+  }
+  const creating=await openCreateTickets(c,String(connection.id));
+  for(const id of ids) if(released.has(id) || creating.has(id) || (await c.execute<RowDataPacket[]>(psql.P43,[id]))[0].length) throw conflict();
   const aliases:{externalId:string;deletedAt:string|null}[]=[];
   for(const externalId of ids) {
     const [[row]]=await c.execute<RowDataPacket[]>(sql.T01,[externalId]);
@@ -97,7 +110,8 @@ async function bindState(c:PoolConnection,actor:Actor,scope:BindScope,ticket:Hub
   if(occupied.some(row=>scope.languageProjectId===null || row.language_project_id===null || row.language_project_id===scope.languageProjectId)) throw conflict();
   const claims:BindingClaims={...scope,actor:actor.email,portalId:connection.portal_id,connectionRevision:Number(connection.revision),
     projectRevision:Number(project.revision),clientRevision:Number(client.revision),languageRevision:language?Number(language.revision):null,
-    identityHash:createHash("sha256").update(JSON.stringify([ticket.primaryCompanyId,[...remote.aliases].sort(),existing?.id ?? null,previousAliases.map(a=>[a.external_object_id,a.alias_kind]),aliases])).digest("hex"),...(overrideReason?{tombstoneOverrideReason:overrideReason}:{}),remoteHash:await hashHubSpotProperties(ticket.properties),modifiedAt:remote.modifiedAt,linkRevision:existing?Number(existing.revision):null};
+    identityHash:createHash("sha256").update(JSON.stringify([ticket.primaryCompanyId,[...remote.aliases].sort(),existing?.id ?? null,previousAliases.map(a=>[a.external_object_id,a.alias_kind]),aliases,
+      ...(projectLink?.binding_model==="shared" ? [projectLink.id,projectLink.external_project_id] : [])])).digest("hex"),...(overrideReason?{tombstoneOverrideReason:overrideReason}:{}),remoteHash:await hashHubSpotProperties(ticket.properties),modifiedAt:remote.modifiedAt,linkRevision:existing?Number(existing.revision):null};
   return {connection,existing,claims,remote,ids,overrideReview,previousAliases};
 }
 async function verifiedPrior(c:PoolConnection,actor:Actor,scope:BindScope,proof:ReturnType<typeof verifyBindingTicket>|null) {

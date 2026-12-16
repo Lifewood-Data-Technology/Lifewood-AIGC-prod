@@ -127,7 +127,7 @@ export async function browserLifecycle(h) {
    await assignment.locator(`.select-control:has(option[value="${email(role)}"])`).getByRole('combobox').click();
    await pm.getByRole('option',{name:new RegExp('Aurora '+role)}).click();
   }
-  await assignment.getByRole('button',{name:/下一步：确认安排|Next: confirm assignments/}).click();
+  // A first assignment saves in one step (094425a): there is no review step before the confirmation.
   await assignment.getByRole('button',{name:/确认分配并生效|Confirm assignment/}).click();
   // The confirmed assignment closes its own dialog; there is no separate "Done" step.
   await eventually(async()=>(await h.rows('SELECT editor_email,reviewer_email FROM language_projects WHERE id=?',[task.id]))[0].reviewer_email===email('qc'),'assignment saved');
@@ -189,6 +189,7 @@ export async function browserLifecycle(h) {
   await close.getByText(/请选择验收状态|Choose an acceptance status/).waitFor();
   assert.equal(await statusSelect.getAttribute('aria-invalid'),'true');
   assert.equal(dialogs.length,dialogsBefore,'An unchosen status blocks before any confirmation prompt');
+  assert.equal(await sales.locator('.sales-confirm-strip').count(),0,'An unchosen status never reaches the confirmation');
   assert.equal(await status(task.id),'待客户预览');assert.equal(mutations.includes('sales.customer_feedback'),false);
   await shot(sales,'05b-sales-status-required-zh-light-1440',close);
   await statusSelect.selectOption('Accepted');
@@ -197,8 +198,13 @@ export async function browserLifecycle(h) {
   assert.equal(clipped,false,'Acceptance status label is clipped');
   await shot(sales,'05c-sales-accepted-zh-light-1440',close);
   await actions.getByRole('button',{name:/确认客户通过|Confirm customer approval/}).click();
+  // The confirmation is a strip inside the form (30a0bb8), not a browser prompt: it states the HubSpot write and is confirmed there.
+  const strip=sales.locator('.sales-confirm-strip');await strip.waitFor();
+  assert.match(await strip.innerText(),/HubSpot/,'The confirmation states the HubSpot Completed write');
+  assert.equal(dialogs.length,dialogsBefore,'The confirmation is not a browser prompt');
+  assert.equal(await status(task.id),'待客户预览');assert.equal(mutations.includes('sales.customer_feedback'),false);
+  await strip.getByRole('button',{name:/^确认提交$|^Confirm and submit$/}).click();
   await eventually(async()=>await status(task.id)==='已交付','browser delivery');
-  assert.match(dialogs.at(-1)?.message??'',/HubSpot/,'The confirmation prompt states the HubSpot Completed write');
   assert.equal((await h.rows('SELECT sequence_no FROM hubspot_sync_jobs WHERE link_id=?',[link.id])).length,1,
    'HUBSPOT_CUSTOMER_CONFIRMATION_NO_OUTBOX: no state injection or API bypass is allowed to hide the ordinary-ticket completion gap');
   await eventually(async()=> (await h.rows("SELECT state FROM hubspot_sync_jobs WHERE link_id=? ORDER BY sequence_no DESC LIMIT 1",[link.id]))[0]?.state==='applied','browser Completed writeback',120000);

@@ -83,7 +83,25 @@ async function exercise(db, c, state) {
   await run('J04','tail-lease',until,tail,now,now);
   assert.equal((await run('J05','blocked','SCOPE',null,now,tail,'tail-lease',now)).affectedRows,1);
   assert.equal((await run('J03','conn',now,now)).length,0);
-  await run('J06','link'); await run('J07','link');
+  // J15 releases only the exact unsent update. Keep tail as the head until the usual cleanup.
+  const unsent=(await run('J01','link','unsent-start','update','{}',2,now)).insertId;
+  const sent=(await run('J01','link','sent-start','update','{}',2,now)).insertId;
+  assert.equal((await run('J15',unsent,'link')).affectedRows,0); // pending
+  // chk_5 forbids a superseded job with a dispatch marker. Use a leased, running write.
+  assert.equal((await run('J04','start-lease',until,sent,now,now)).affectedRows,1);
+  assert.equal((await run('J08',now,'ticket',sent,'start-lease',now)).affectedRows,1);
+  await run('J06','link');
+  assert.equal((await run('J02','link','tail'))[0].state,'superseded');
+  assert.equal((await run('J02','link','unsent-start'))[0].state,'superseded');
+  assert.equal((await run('J15',tail,'link')).affectedRows,0); // patch
+  assert.equal((await run('J15',sent,'link')).affectedRows,0);
+  assert.equal((await run('J15',unsent,'unassigned1')).affectedRows,0);
+  assert.equal((await run('J15',unsent,'link')).affectedRows,1);
+  assert.equal((await run('J02','link','unsent-start')).length,0);
+  assert.equal((await run('J02','link','tail'))[0].sequence_no,tail);
+  assert.equal((await run('L02','link'))[0].head_sequence_no,tail);
+  assert.equal((await run('J05','applied','APPLIED_VERIFIED',null,now,sent,'start-lease',now)).affectedRows,1);
+  await run('J07','link');
   await run('L11',null,'synced','link',tail);
   await run('E01','event','conn','ticket','key',digest,now,now);
   assert.deepEqual((await run('E02','conn','key'))[0].payload_hash,digest);

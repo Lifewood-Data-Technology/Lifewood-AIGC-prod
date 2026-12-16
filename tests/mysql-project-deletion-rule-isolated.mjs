@@ -99,7 +99,7 @@ async function productionWorkspaceWithStubbedBackend(){
  const {readFile}=await import('node:fs/promises'),{createRequire,isBuiltin}=await import('node:module'),{pathToFileURL}=await import('node:url'),ts=(await import('typescript')).default;
  const require=createRequire(import.meta.url),dataUrl=text=>`data:text/javascript;base64,${Buffer.from(text).toString('base64')}`;
  const stubs={
-  'db/backend.ts':dataUrl(`const f=()=>globalThis.__discardFixture;export async function productionWorkspaceContext(email,taskId){const x=f();if(email!==x.actor||taskId!==x.task)throw Error('unexpected context');return {db:x.db,actor:{email,access:'production'},task:{id:taskId,revision:1},access:{sql:'1=1',values:[]}};}export const deseretArchiveClosedStatuses=globalThis.__closedArchiveStatuses;export const workflowSubmissionDatabase=()=>f().db;export const productionStagingBucket=()=>({async delete(key){f().deleted.push(key);}});export const readableStorageFolders=()=>{throw Error('unused')};export const detectedUploadFile=readableStorageFolders,streamStoredObject=readableStorageFolders,ensureProductionWorkspaceFolders=readableStorageFolders,projectSummaryUpdateStatement=readableStorageFolders;`),
+  'db/backend.ts':dataUrl(`const f=()=>globalThis.__discardFixture;export async function productionWorkspaceContext(email,taskId){const x=f();if(email!==x.actor||taskId!==x.task)throw Error('unexpected context');return {db:x.db,actor:{email,access:'production'},task:{id:taskId,revision:1},access:{sql:'1=1',values:[]}};}export const deseretArchiveClosedStatuses=globalThis.__closedArchiveStatuses;export const productionBusinessDay=globalThis.__productionBusinessDay;export const workflowSubmissionDatabase=()=>f().db;export const productionStagingBucket=()=>({async delete(key){f().deleted.push(key);}});export const readableStorageFolders=()=>{throw Error('unused')};export const detectedUploadFile=readableStorageFolders,streamStoredObject=readableStorageFolders,ensureProductionWorkspaceFolders=readableStorageFolders,projectSummaryUpdateStatement=readableStorageFolders;`),
   // The real module would load the MySQL/Wasabi environment, which this test must not touch.
   'runtime/node-environment.ts':dataUrl('export const env={};export function waitUntil(promise){void promise.catch(()=>{});}'),
  };
@@ -123,7 +123,9 @@ async function productionWorkspaceWithStubbedBackend(){
 }
 
 test('MySQL: a wrong-file discard is rejected and leaves the target and unrelated temporary files intact',async()=>{
- globalThis.__closedArchiveStatuses=(await import("../db/backend.ts")).deseretArchiveClosedStatuses;
+ // 2026-12-14: production-workspace.ts has imported productionBusinessDay from ./backend since 6ca2dff (2026-12-10); the stub passes the real one through.
+ const backend=await import("../db/backend.ts");
+ globalThis.__closedArchiveStatuses=backend.deseretArchiveClosedStatuses;globalThis.__productionBusinessDay=backend.productionBusinessDay;
  const f=await fixture(),workspace=await productionWorkspaceWithStubbedBackend(),future=iso(Date.now()+6*1440*minute),deleted=[];
  globalThis.__discardFixture={db,actor:uploader,task:'task',deleted};
  await f.seed('language_projects',{id:'other-task',project_id:'project',video_id:'video',language:'French',language_code:'fr',status:'制作中'});

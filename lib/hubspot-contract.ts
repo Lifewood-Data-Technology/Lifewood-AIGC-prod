@@ -27,6 +27,14 @@ export const hubspotProjectPropertyNames = [
 ] as const;
 /** Business lines whose Projects belong to AIGC intake (spec §9.3 item 4). */
 export const hubspotProjectBusinessLines: ReadonlySet<string> = new Set(["AIGC","AEO / GEO"]);
+/** A HubSpot Project whose association list is too long (over 1000 before filtering), or whose shared snapshot was
+ * only partially readable. Cleared by the next complete read. While it is set, what the ledger knows of the Project
+ * (its company, its Tickets) may be out of date. */
+export const hubspotTicketOverflowFlag = "remote_ticket_overflow";
+/** Review reasons on a HubSpot Project link that stay until a person resolves them; stage and admission flags are worked out
+ * again on every read. The one list: the sync, the review actions and the removal of a link all read it from here. */
+export const hubspotProjectReviewFlags: ReadonlySet<string> = new Set(["legacy_ticket_intake","remote_changed_after_acceptance","remote_changed_after_planning",
+  "ownership_changed","external_stage_changed","local_request_missing","task_added_after_completion"]);
 export function hubspotStageName(id: unknown): HubSpotStage | null {
   for (const [stage, value] of Object.entries(hubspotStageIds)) if (value === id) return stage as HubSpotStage;
   return null;
@@ -148,15 +156,76 @@ export interface HubSpotLinkSummary {
   stage:HubSpotStage|null; syncState:HubSpotSyncState; flags:string[]; revision:number;
   description:ReturnType<typeof describeHubSpotTicket>; actions:HubSpotAction[];
 }
+/** Many-to-one Spec §10: a HubSpot Project as the "HubSpot Projects" page lists it. "unlinked": no AIGC project yet;
+ * "shared": linked to any number of AIGC projects of one customer; "exclusive": the earlier one-to-one link. After a change
+ * of its company that nobody reviewed yet, what HubSpot says (name, stage, company, Tickets) is left out. */
+export interface HubSpotLedgerProject {
+  readonly sharedTicketsPaused?:true;
+  readonly matchedClientId?:string|null;
+  readonly closedTicketCount?:number;readonly knownTicketCount?:number;readonly nonAigcCount?:number;
+  readonly id:string;readonly externalProjectId:string;readonly name:string|null;readonly stage:HubSpotProjectStage|null;readonly serviceType:string|null;
+  readonly dueDate:string|null;readonly ownerEmail:string|null;readonly companyId:string|null;readonly companyName:string|null;
+  readonly clientId:string|null;readonly clientName:string|null;readonly binding:"unlinked"|"shared"|"exclusive";readonly aigcCreated:boolean;
+  /** AIGC projects linked to it, and how many of them this account manages. `ownBindingCount` is counted for the list
+   * and the page of HubSpot Projects only: on a candidate (HubSpotProjectCandidate) it is always 0 and says nothing. */
+  readonly bindingCount:number;readonly ownBindingCount:number;readonly ticketCount:number;
+  readonly syncState:HubSpotSyncState;readonly flags:string[];readonly revision:number;readonly remoteModifiedMs:number|null;
+}
+/** A HubSpot Project offered when linking a project of one customer. `needsCompanyConfirmation`: its company is not this
+ * customer's by the settings, so the PM confirms it. `blocked`: why it cannot take a project right now (`tickets_unsettled`: a Ticket is
+ * being created in HubSpot and is not confirmed yet, so which of the Project's Tickets a first link would leave alone is
+ * not known; it can be chosen once that is settled). */
+export interface HubSpotProjectCandidate extends HubSpotLedgerProject {readonly needsCompanyConfirmation:boolean;readonly blocked:"on_hold"|"stage"|"tickets_unsettled"|null;
+  /** Only for a Project no AIGC project is linked to yet: the Tickets it had at its last sync (at most 50), shown before the
+   * first link is confirmed (design §11.4), without the Tickets of AIGC projects and requests, which are only counted
+   * (`ticketsElsewhere`). A linked Project's Tickets are on its own page. `baselineDigest` stands for all of the Tickets a
+   * first link would leave alone, the ones past the 50 that are named included: the page sends it back with the
+   * confirmation, and the server compares it with what HubSpot has then. None is sent while linking is switched off. */
+  readonly ticketIds?:string[];readonly ticketsElsewhere?:number;readonly baselineDigest?:string}
+/** A typed HubSpot Project ID (design §11.3), as the page, the candidates and taking a Project in read it: a number
+ * HubSpot could have given (no leading zero), of 6 to 38 digits. A shorter number is a word of a name. */
+export const hubspotProjectIdPattern=/^[1-9]\d{5,37}$/;
+/** Many-to-one Spec §10/§11.7: one HubSpot Project with the AIGC projects this account manages on it. Projects of other
+ * PMs are only counted. Tickets: `linked` belong to linked AIGC projects (or are being created for one), `baseline` were
+ * there before the first link, `added` appeared afterwards and belong to none, `released` are added ones a PM set aside. */
+export interface HubSpotProjectDetail {
+  readonly portalId:string;readonly syncedThroughMs:number|null;
+  readonly reviewChanges?:HubSpotProjectLinkSummary["reviewChanges"];
+  readonly project:HubSpotLedgerProject;
+  readonly bindingModel:"shared"|"exclusive";readonly bindingCount:number;readonly hiddenBindingCount:number;
+  readonly visibleBindings:{projectId:string;name:string;status:string;autoTicket:boolean;revision:number;boundAt:string;
+    languageCount:number;deliveredCount:number;ticketCount:number;
+    /** Tickets of this project exist in HubSpot (they stay there when the project is deleted or terminated). */
+    remoteTicketsRemain:boolean;
+    /** Language versions a Ticket is due for with automatic Tickets on (design §7.1): shown before the switch is turned on. */
+    terminatedOpenTickets:number;ticketCandidates:number;unbindBlocked:"HAS_TICKETS"|"OPEN_WRITES"|null}[];
+  /** `elsewhere`: Tickets of AIGC projects that are not linked to this HubSpot Project (counted, never named). `unsettled`:
+   * a create was sent and its Ticket is not known yet, so the added Tickets cannot be set aside for now. */
+  readonly ticketSummary:{total:number;linked:number;elsewhere:number;baseline:number;added:number;released:number;unsettled:boolean;baselineTicketIds:string[];addedTicketIds:string[]};
+  /** Tickets of the AIGC projects this account manages. */
+  readonly tickets:{ticketId:string;projectId:string;languageProjectId:string|null;syncState:HubSpotSyncState}[];
+  readonly actions:("bind")[];readonly bindBlocked:string|null;
+}
 /** D-SYNC-1 §9.3: a HubSpot Project as the intake unit. Raw snapshots never leave the server. */
 export interface HubSpotProjectLinkSummary {
   readonly id:string;readonly externalProjectId:string|null;readonly requestId:string|null;readonly projectId:string|null;readonly clientId:string|null;
   readonly name:string|null;readonly stage:HubSpotProjectStage|null;readonly syncState:HubSpotSyncState;readonly flags:string[];
   readonly externalDueDate:string|null;readonly languages:string|null;readonly ticketCount:number;readonly revision:number;
-  /** Ticket IDs associated with the Project at its last sync (S2 bind candidates). */
+  /** Many-to-one Spec §11.5. "shared": linked to any number of AIGC projects. `projectId` is then null and `boundProjects`
+   * lists the linked projects this account manages (a PM) or signs off (Sales); the others are only counted. */
+  readonly bindingModel?:"shared";
+  readonly boundProjects?:{projectId:string;autoTicket:boolean}[];readonly bindingCount?:number;
+  /** Ticket IDs associated with the Project at its last sync (S2 bind candidates). Always empty for a shared Project:
+   * its Tickets are read on its own page, sorted by who may see them. */
   readonly ticketIds:string[];
   /** Existing Tickets neither linked nor released: while any remain, AIGC creates no Ticket for the project. */
   readonly pendingTicketIds:string[];
+  /** Round 7A (Codex review 3, N02). A Ticket of a project that is linked many-to-one is named to that project's own
+   * people only. Where this Project lists such Tickets too, they are left out of `ticketIds` and `pendingTicketIds` and
+   * counted here: `ticketsElsewhere` of the first, `pendingElsewhere` of the second (they still wait, and still block).
+   * `ticketsUnsettled` / `pendingUnsettled` (Codex review 4): while a create of such a project was sent and knows nothing of
+   * its Ticket, a Ticket nobody in AIGC owns may be that one, and is counted here instead. Sent only when above zero. */
+  readonly ticketsElsewhere?:number;readonly pendingElsewhere?:number;readonly ticketsUnsettled?:number;readonly pendingUnsettled?:number;
   /** Under review: the Project inputs HubSpot changed since the reviewed base (hidden after an ownership change). */
   readonly reviewChanges?:{field:"hs_name"|"hs_description"|"hs_target_due_date"|"language";before:string|null;after:string|null}[];
   /** Single-slot Project write (S4 completion, S5 Deseret creation); null when none was queued. */
@@ -189,6 +258,7 @@ export interface HubSpotIntakeState {
   readonly canRemember:boolean;readonly shared:boolean;
 }
 export interface HubSpotPlatformSummary {
+  readonly ledger?:true;
   readonly projectLinks?:HubSpotProjectLinkSummary[];
   readonly createEnabled:boolean;
   readonly serverBusinessDate?:string;
@@ -202,6 +272,9 @@ export interface HubSpotPlatformSummary {
   /** For a PM with the HubSpot link permission: how many Projects wait in the staged list and how many were set aside,
    * counted in full (each list itself carries at most 200). */
   readonly stagedCounts?:{waiting:number;dismissed:number};
+  /** Many-to-one Spec §12: this account may link its projects to a HubSpot Project (the switch is on, HubSpot Projects are
+   * only recorded, and the account is a PM with the link permission). Absent otherwise, and the forms then show nothing new. */
+  readonly sharedBinding?:true;
 }
 
 export interface HubSpotDiffVersions {
@@ -210,7 +283,11 @@ export interface HubSpotDiffVersions {
 export type HubSpotDecision = "keep_local"|"accept_remote";
 export interface HubSpotDiffDTO extends HubSpotDiffVersions {
   base:HubSpotProperties; local:HubSpotProperties|null; remote:HubSpotProperties; actions:HubSpotDecision[];
+  /** Round 7A, Codex review 7 (N02-B): the Ticket this link's create received or read back is another AIGC project's or
+   * request's own. `hidden`: the caller cannot see that one, so neither its number nor its content is given. */
+  heldElsewhere?:HubSpotHeldElsewhere;
 }
+export type HubSpotHeldElsewhere="hidden"|"visible";
 export interface HubSpotResolveInput extends HubSpotDiffVersions {decision:HubSpotDecision; receiptId:string}
 export interface HubSpotResolutionDTO {
   receiptId:string; decision:HubSpotDecision; revision:number; planVersion:number; linkRevision:number;

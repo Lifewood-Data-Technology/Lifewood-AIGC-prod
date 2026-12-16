@@ -39,6 +39,7 @@ export const hubspotSql = {
   J12: "SELECT sequence_no FROM hubspot_sync_jobs WHERE link_id=? AND sequence_no>? AND state NOT IN ('applied','superseded','blocked','not_applied') ORDER BY sequence_no LIMIT 1",
   J13: "UPDATE hubspot_sync_jobs SET state=?,dispatched_ms=NULL,remote_object_id=NULL,result_code=?,next_ms=?,lease_owner=NULL,lease_until_ms=NULL WHERE sequence_no=? AND state='running' AND lease_owner=? AND lease_until_ms>? AND dispatched_ms=?",
   J14: "SELECT sequence_no FROM hubspot_sync_jobs WHERE link_id=? AND state='uncertain' ORDER BY sequence_no LIMIT 1",
+  J15: "DELETE FROM hubspot_sync_jobs WHERE sequence_no=? AND link_id=? AND operation='update' AND dispatched_ms IS NULL AND state='superseded'",
   K01: "SELECT FLOOR(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000) AS now_ms",
   L01: "SELECT link_id,alias_kind FROM hubspot_object_aliases WHERE __uq_alias=UNHEX(SHA2(CAST(JSON_ARRAY(?,?,?) AS CHAR CHARACTER SET utf8mb4),256)) FOR UPDATE",
   L02: "SELECT * FROM hubspot_object_links WHERE id=? FOR UPDATE",

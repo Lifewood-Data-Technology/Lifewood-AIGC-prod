@@ -22,12 +22,13 @@ export async function reviewedMysqlInventoryWithConnection(c,location=validateEn
   if(history.some((row,index)=>row.sha256!==migrations[index].digest))throw Error('SCHEMA_SCOPE_CHANGED');
   const statements=migrations.flatMap(migration=>migration.statements);
   await verifyTriggers(c,statements);
-  // The legacy demo cleaner has no lifecycle/tombstone authority. Keep these six verified
+  // The legacy demo cleaner has no lifecycle/tombstone authority. Keep all verified HubSpot
   // tables visible in the inventory and reject any integration history before scanning data.
   const protectedTables = [
     'hubspot_connections', 'hubspot_object_links', 'hubspot_object_aliases',
     'hubspot_sync_jobs', 'hubspot_webhook_events', 'hubspot_deleted_tombstones',
     'hubspot_action_receipts', 'hubspot_project_links', 'hubspot_company_clients',
+    'hubspot_project_bindings', 'hubspot_link_operations',
   ];
   for (const table of protectedTables) {
     const [present] = await c.query('SELECT 1 FROM '+table+' LIMIT 1');
