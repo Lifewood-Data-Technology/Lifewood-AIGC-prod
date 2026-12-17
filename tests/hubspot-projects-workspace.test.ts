@@ -539,7 +539,31 @@ it("the intake strip cannot offer the retired queue when ledger mode has linking
 it("an empty search page offers to clear the query and keeps list state on a direct visit",async()=>{
   mode="empty";await show("&hsView=dismissed&hsPage=2&hsQ=Missing&deseret=1");
   assert.match(calls[0].query,/view=dismissed&stage=all&q=Missing&page=2&deseret=1/);
-  assert.match(text(),/Project ID/);await click("清空搜索");assert.match(calls.at(-1)!.query,/view=dismissed&stage=all&q=&page=1&deseret=1/);
+  assert.match(text(),/Project ID/);const before=calls.length;await click("清空搜索");
+  // The other views are read ahead after it, so the read asked for is among the calls since the click.
+  assert.ok(calls.slice(before).some(call=>/view=dismissed&stage=all&q=&page=1&deseret=1/.test(call.query)));
+});
+// Louie 2026-12-17: a view read before shows at once while it is read again; the others are read ahead; a write forgets them.
+const listCalls=(from=0)=>calls.slice(from).filter(call=>call.url===api && call.method==="GET").map(call=>new URLSearchParams(call.query).get("view"));
+it("reads the other views ahead, once each, after the first page is shown",async()=>{
+  await show("");
+  assert.deepEqual(listCalls(),["all","linked","unlinked","dismissed"]);
+  const before=calls.length;await show("&hsView=unlinked&hsReady=1");assert.deepEqual(listCalls(before),["unlinked"],"not with the ready filter");
+});
+it("shows a view read ahead at once, marked as updating and inert, until it is read again",async()=>{
+  await show("");mode="slowList";
+  await click(/^已关联/);
+  assert.match(text(),/正在更新…/);assert.doesNotMatch(text(),/正在读取…/);
+  assert.ok(document.querySelector(".hs-ledger-scroll")!.hasAttribute("inert"));
+  assert.equal(document.querySelector(".hs-ledger-seg [aria-pressed=true]")?.textContent,"已关联51");
+  await React.act(async()=>releaseResponse());await flush();
+  assert.doesNotMatch(text(),/正在更新…/);assert.ok(!document.querySelector(".hs-ledger-scroll")!.hasAttribute("inert"));
+});
+it("forgets the views read ahead after a write and reads them again",async()=>{
+  await show("&hsView=dismissed");const before=calls.length;
+  await click("恢复");
+  assert.ok(writes("/restore").length===1);
+  assert.deepEqual([...new Set(listCalls(before))].sort(),["all","dismissed","linked","unlinked"]);
 });
 it("uses translated project and language names through English lookup and confirmation",async()=>{
   mode="translated";current.visibleBindings[0].name="春季推广";current.project.serviceType="new_service_code";

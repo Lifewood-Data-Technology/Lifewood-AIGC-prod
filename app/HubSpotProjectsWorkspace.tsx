@@ -20,6 +20,8 @@ type Props = {
   openProject?:(projectId:string)=>void;
 };
 const api="/api/integrations/hubspot/project-links";
+const listPath=(view:View,stage:StageFilter,q:string,page:number,ready:boolean)=>
+  api+"?"+new URLSearchParams({view,stage,q,page:String(page),deseret:"1",...(ready?{ready:"1"}:{})});
 // Round 10 (design §11.12.1): "all" is the first view and the default.
 const views=["all","linked","unlinked","dismissed"] as const;
 type View=typeof views[number];
@@ -112,8 +114,8 @@ function renderLedgerStatus(project:Pick<Project,"syncState"|"flags">,locale:Loc
   return <HubSpotSyncBadge state={state} locale={locale}/>;
 }
 const busyText=(locale:Locale)=><><span className="hs-spin" aria-hidden="true"/>{translate(locale)("处理中…","Working…")}</>;
-function Loading({locale}:{locale:Locale}){
-  return <div role="status" className="hs-ledger-loading"><span className="hs-spin"/>{translate(locale)("正在读取…","Loading…")}</div>;
+function Loading({locale,updating=false}:{locale:Locale;updating?:boolean}){
+  return <div role="status" className="hs-ledger-loading"><span className="hs-spin"/>{updating?translate(locale)("正在更新…","Updating…"):translate(locale)("正在读取…","Loading…")}</div>;
 }
 function Problem({locale,message,retry}:{locale:Locale;message:string;retry:()=>void}){
   return <Notice alert tone="bad" title={message}><button className="secondary-button" onClick={retry}>{translate(locale)("重新读取","Reload")}</button></Notice>;
@@ -157,7 +159,7 @@ export function HubSpotProjectsWorkspace(props:Props){
   const rawTab=params.get("hsTab"),tab:DetailTab|""=rawTab==="projects"||rawTab==="tickets"?rawTab:"";
   const location={section:"hubspot",hsView:view,hsStage:stage,hsReady:ready?"1":"",hsPage:String(page),hsQ:q};
   const go=(changes:Record<string,string>)=>navigate({...location,...changes});
-  const path=localId(id)?api+"/"+encodeURIComponent(id):api+"?"+new URLSearchParams({view,stage,q,page:String(page),deseret,...(ready?{ready:"1"}:{})});
+  const path=localId(id)?api+"/"+encodeURIComponent(id):listPath(view,stage,q,page,ready);
   return <section className="hs-ledger" onClickCapture={guard} onSubmitCapture={guard}>
     {expired?<Notice alert tone="bad" title={translate(props.locale)("登录已变化，请重新打开此页。","Your sign-in changed. Reopen this page.")}/>:
       <LedgerRead {...props} signedIn={signedIn} path={path} id={localId(id)?id:""} go={go} q={q} deseret={deseret==="1"} view={view} stage={stage} ready={ready} tab={tab}/>}
@@ -170,7 +172,14 @@ function LedgerRead(props:ReadProps){
   const [loaded,setLoaded]=useState<{path:string;value:Page|Detail;version:number}|null>(null),[error,setError]=useState(""),[version,setVersion]=useState(0);
   // `pending`: another page is being read (the old one is kept, inert). `stale`: the last read asked for, of this page or
   // another, has not returned; a read again of the same page keeps it usable (focus stays where it was).
-  const value=loaded?.value,pending=loaded?.path!==path,stale=pending || loaded?.version!==version;
+  const [cache,setCache]=useState<ReadonlyMap<string,Page|Detail>>(()=>new Map());
+  const cached=loaded?.path===path?undefined:cache.get(path);
+  const value=cached ?? loaded?.value,pending=loaded?.path!==path,stale=pending || loaded?.version!==version;
+  const remember=useCallback((at:string,data:Page|Detail)=>setCache(before=>{
+    const next=new Map(before);next.delete(at);next.set(at,data);
+    if(next.size>24)next.delete(next.keys().next().value!);
+    return next;
+  }),[]);
   const activePath=useRef(path),previousId=useRef(""),content=useRef<HTMLDivElement>(null);
   const [message,setMessage]=useState<Message|null>(null);
   const [route,setRoute]=useState({path,locale});
@@ -179,7 +188,7 @@ function LedgerRead(props:ReadProps){
     setRoute({path,locale});setError("");setVersion(v=>v+1);
   }
   const reload=()=>{if(activePath.current===path&&signedIn()){setError("");setVersion(v=>v+1);}};
-  const done=(text:string,undoId?:string)=>{if(signedIn()){if(activePath.current===path){setMessage({text,undoId});reload();}refresh();}};
+  const done=(text:string,undoId?:string)=>{setCache(new Map());if(signedIn()){if(activePath.current===path){setMessage({text,undoId});reload();}refresh();}};
   useLayoutEffect(()=>{activePath.current=path;},[path]);
   useLayoutEffect(()=>{
     if(pending||error)return;
@@ -210,16 +219,28 @@ function LedgerRead(props:ReadProps){
         // Design §11.12.6: a page newer than the server (or the other way round) is told to refresh, never shown unfiltered rows.
         :!id && (!result.ok ? result.status===422 : !!data) ? translate(locale)("页面已更新，请刷新后再试。","This page was updated. Refresh it and try again.")
         :translate(locale)("未能读取 HubSpot 项目，请检查连接后重新读取。","Could not read HubSpot projects. Check the connection and reload."));return;}
-      if(data)setLoaded({path,value:data,version});
+      if(data){remember(path,data);setLoaded({path,value:data,version});}
     });
     return ()=>{current=false;};
-  },[id,path,locale,signedIn,version]);
+  },[id,path,locale,signedIn,version,remember]);
+  // The other views of the first page, read one at a time once this one is shown (not with the "ready" filter): each one
+  // read is remembered, which runs this again for the next one not read yet.
+  const {stage,q,ready}=props,shown=!id && !error && loaded?.path===path && "rows" in loaded.value && loaded.value.page===1 && !ready;
+  const ahead=shown?views.map(other=>listPath(other,stage,q,1,false)).find(at=>at!==path && !cache.has(at)):undefined;
+  useEffect(()=>{
+    if(!ahead || !signedIn())return;
+    let live=true;
+    void hubspotRequest<Page>(ahead).then(result=>{
+      if(live && signedIn() && result.ok && validResponse(result.data,"",ahead))remember(ahead,result.data);
+    });
+    return ()=>{live=false;};
+  },[ahead,signedIn,remember]);
   const controls={reload,done};
   return <>
     {id && <div className="hs-detail-nav"><button type="button" className="hs-ledger-back" onClick={()=>go({})}>
       <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M10 3.5 5.5 8 10 12.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"/></svg>
       {t("返回列表","Back to list")}</button></div>}
-    {!error && pending && (value?<div className="hs-ledger-progress"><Loading locale={locale}/></div>:<Loading locale={locale}/>)}
+    {!error && pending && (value?<div className="hs-ledger-progress"><Loading locale={locale} updating={!!cached}/></div>:<Loading locale={locale}/>)}
     <div className="hs-ledger-content" ref={content} aria-busy={pending&&!error} inert={!error&&!!value&&pending&&(!!id||"project" in value)}>
       {value && "rows" in value && (!id||!error)?
         <><Flash message={message}/><List {...props} {...controls} pending={pending} stale={stale} readError={error} list={value}/></>:
