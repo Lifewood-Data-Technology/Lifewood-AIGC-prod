@@ -73,11 +73,11 @@ const summary = (extra: Row = {}) => ({ mode: "controlled_bidirectional", comple
 
 const pm = "pm@example.test";
 const mine = (id:string,name:string,extra:Row={}) => ({id,name,client_id:"c1",project_owner_email:pm,status:"制作中",...extra});
-const binding = (projectId:string,name:string,extra:Row={})=>({projectId,name,autoTicket:true,languageCount:2,deliveredCount:1,ticketCandidates:2,status:"制作中",unbindBlocked:null,...extra});
+const binding = (projectId:string,name:string,extra:Row={})=>({projectId,name,autoTicket:true,languageCount:2,deliveredCount:1,ticketCount:0,ticketCandidates:2,status:"制作中",unbindBlocked:null,...extra});
 const linkedProjects=[mine("p1","One"),mine("p2","Two"),mine("p5","Private",{project_owner_email:"other"})];
 const detail = () => {
   const visibleBindings=linkedProjects.filter(project=>project.project_owner_email===pm)
-    .map(project=>binding(project.id,project.name,project.id==="p2"?{unbindBlocked:"HAS_TICKETS",remoteTicketsRemain:true,terminatedOpenTickets:1}:{}));
+    .map(project=>binding(project.id,project.name,project.id==="p2"?{unbindBlocked:"HAS_TICKETS",ticketCount:1,remoteTicketsRemain:true,terminatedOpenTickets:1}:{}));
   return {
     project:candidate({bindingCount:linkedProjects.length,ownBindingCount:visibleBindings.length}), portalId:"1234", syncedThroughMs:1777000000000,
     bindingModel:"shared", bindingCount:linkedProjects.length, hiddenBindingCount:linkedProjects.length-visibleBindings.length,visibleBindings,
@@ -87,15 +87,18 @@ const detail = () => {
   };
 };
 const detailReads=()=>calls.filter(c=>c.url===api+"/link-1").length;
+// Round 10 (design §11.12.3): what the expanded row of link-1 reads.
+const card=(projectId:string,name:string,extra:Row={})=>({projectId,name,status:"制作中",videoCount:2,languageCount:4,deliveredCount:1,...extra});
+const cards={linkId:"link-1",mine:[card("p1","One")],others:[card("p5","Private",{ownerName:"Olivia"})],lockedCount:1,total:2,truncated:false};
 const unlinked=()=>candidate({binding:"unlinked",clientId:null,matchedClientId:"c1",bindingCount:0,ticketCount:0,ticketIds:[],baselineDigest:"a".repeat(64)});
 const listLink={...candidate({name:"Aurora package B"}),bindingModel:"shared",boundProjects:[{projectId:"p1",autoTicket:true}],ticketIds:[],pendingTicketIds:[],outbound:null};
-let current = detail(), mode = "", operationId = "", state = "", notices:string[] = [];
+let current = detail(), mode = "", operationId = "", state = "", notices:string[] = [], opened:string[] = [];
 let releaseResponse:()=>void;
 const writes = (end:string)=>calls.filter(c=>c.method!=="GET" && c.url.endsWith(end));
 const reply = (data:unknown,status=200)=>new Response(JSON.stringify(data),{status});
 beforeEach(async()=>{
   await React.act(async()=>root.render(null));
-  calls=[];current=detail();mode="";operationId="";state="";notices=[];
+  calls=[];current=detail();mode="";operationId="";state="";notices=[];opened=[];
   globalThis.fetch=async(input,init)=>{
     const {pathname:url,search:query,searchParams:q}=new URL(String(input),window.location.href);
     const method=init?.method??"GET",body=init?.body?JSON.parse(String(init.body)):null;
@@ -105,14 +108,29 @@ beforeEach(async()=>{
     if(url.endsWith("/dismiss"))return reply({linkId:"link-1",revision:8,syncState:"history_only"});
     if((mode==="slowList"&&url===api)||(mode==="slowRelease"&&url.endsWith("/release"))||(mode==="slowDetail"&&url===api+"/link-1"))
       await new Promise<void>(resolve=>{releaseResponse=resolve;});
-    if(url===api) return mode==="offline"?reply({},503):reply({view:mode==="wrongList"?"linked":q.get("view"),page:Number(q.get("page")),pageSize:50,counts:{linked:51,unlinked:3,dismissed:2},
-      hasMore:q.get("page")==="1",rows:mode==="empty"?[]:[{...current.project,closedTicketCount:mode==="cleanUnlinked"?0:1,knownTicketCount:mode==="cleanUnlinked"?1:2,nonAigcCount:mode==="cleanUnlinked"?0:2}],bindingEnabled:true,syncedThroughMs:1777000000000});
+    if(/^\/api\/integrations\/hubspot\/project-links\/link-\d\/summary-bindings$/.test(url)){
+      const linkId=url.split("/").at(-2);
+      if(mode==="slowCards")await new Promise<void>(resolve=>{releaseResponse=resolve;});
+      if(mode==="cardsGone")return reply({code:"HUBSPOT_NOT_FOUND"},404);
+      if(mode==="cardsForbidden")return reply({code:"HUBSPOT_FORBIDDEN"},403);
+      if(mode==="cardsMissing")return new Response("Not found",{status:404});
+      if(mode==="cardsOld")return reply({},422);
+      if(mode==="cardsWrong")return reply({...cards,linkId:"different"});
+      if(mode==="cardsIncomplete")return reply({...cards,mine:[{...cards.mine[0],projectId:undefined}]});
+      if(mode==="translated")return reply({...cards,mine:[...cards.mine,...Array.from({length:9},(_,i)=>card("extra"+i,"Extra "+i))],total:11});
+      return mode==="cardsFailed"?reply({},503):reply({...cards,linkId});
+    }
+    if(url===api) return mode==="offline"?reply({},503):mode==="oldServer"?reply({error:"Invalid field."},422):reply({view:mode==="wrongList"?"linked":q.get("view"),stage:q.get("stage"),ready:q.get("ready")==="1",
+      page:Number(q.get("page")),pageSize:50,counts:{linked:51,unlinked:3,dismissed:2,views:{all:54,linked:51,unlinked:3,dismissed:2},stages:{all:54,active:50,completed:4},ready:mode==="ready"?2:0},
+      hasMore:q.get("page")==="1",rows:mode==="empty"?[]:[{...current.project,closedTicketCount:mode==="cleanUnlinked"?0:1,knownTicketCount:mode==="cleanUnlinked"?1:2,nonAigcCount:mode==="cleanUnlinked"?0:2},
+        ...(mode==="twoRows"?[{...current.project,id:"link-2",externalProjectId:"501000002",name:"Second package",closedTicketCount:0,knownTicketCount:0,nonAigcCount:0}]:[])],bindingEnabled:true,syncedThroughMs:1777000000000});
     if(url===api+"/ingest"){
       if(mode==="ingestFailed")return reply({},503);
       if(mode==="slowIngest")await new Promise<void>(resolve=>{releaseResponse=resolve;});
       return reply({linkId:"link-1",created:true,project:current.project});
     }
     if(url.endsWith("/restore") && mode==="closed")return reply({linkId:"link-1",revision:8,listed:false});
+    if(url===api+"/link-1"&&mode==="detailFailed")return reply({},503);
     if(url===api+"/link-1")return reply(mode==="partial"?{...current,ticketSummary:{},visibleBindings:[]}:current);
     if(url.endsWith("/operations") && method==="GET"){
       const projectId=q.get("projectId")!;
@@ -173,6 +191,7 @@ beforeEach(async()=>{
       return reply({operationId,operationState:state,projectId:body.projectId,version:91,current:state==="linked"?{status:"linked",autoTicket:true}:{status:"unlinked"}});
     }
     if(method==="PATCH"){
+      if(mode==="patchFailed")return reply({},503);
       if(mode==="undoConflict" && body.autoTicket)return reply({code:"HUBSPOT_CONFLICT"},409);
       if(body.autoTicket&&body.confirmedCandidates===2)return reply({code:"HUBSPOT_TICKET_PREVIEW_CHANGED",candidates:4},409);
       current.visibleBindings[0].autoTicket=body.autoTicket;
@@ -192,19 +211,27 @@ function Harness({locale,allowed}:{locale:"zh"|"en";allowed:boolean}){
   const platform={account:{email:pm,name:"PM",access:"project"},permissions:{"projects.manage":true},hubspot,clients:[{id:"c1",name:"Acme"}],
     projects:[...linkedProjects.map(project=>({...project})),mine("p3","Three"),mine("p4","Four"),mine("p6","Closed",{status:"已归档"}),mine("p7","Foreign",{client_id:"c2"}),
       ...Array.from({length:mode==="many"?19:0},(_,i)=>mine("m"+i,"Extra "+i))],
-    languages:[{id:"l2",project_id:"p2",status:"已终止",production_start_date:"2026-05-04",language:"English"},{id:"l1",project_id:"p1",status:"制作中",language:mode==="translated"?"泰语":"Thai",language_code:"th-TH"}],
-    videos:[],team:[],checkpoints:[],checkpointFiles:[],assignmentHistory:[],handovers:[],fileRecords:[],fileVersions:[],folders:[],audit:[],workflowStatuses:[]};
+    languages:[{id:"l2",project_id:"p2",status:"已终止",production_start_date:"2026-05-04",language:"English"},{id:"l1",project_id:"p1",video_id:"v1",status:"制作中",language:mode==="translated"?"泰语":"Thai",language_code:"th-TH"}],
+    videos:mode==="layers"?[{id:"v1",project_id:"p1",name:"Episode 1"}]:[],team:[],checkpoints:[],checkpointFiles:[],assignmentHistory:[],handovers:[],fileRecords:[],fileVersions:[],folders:[],audit:[],workflowStatuses:[]};
   if(mode==="translated")Object.assign(platform.projects[0],{name:"春季推广",name_en:"Spring promotion"});
   function go(params:Record<string,string>){window.history.pushState({},"","/?"+new URLSearchParams({view:"projects",...params}));setQuery(window.location.search);}
-  return React.createElement(Workspace,{platform,locale,refreshPlatform:async()=>platform,onOpen:()=>{},onBack:()=>{},mutate:async()=>null,renderFile:()=>null,toast:(s:string)=>notices.push(s),
+  return React.createElement(Workspace,{platform,locale,refreshPlatform:async()=>platform,onOpen:(id:string)=>opened.push(id),onBack:()=>{},mutate:async()=>null,renderFile:()=>null,toast:(s:string)=>notices.push(s),
     listSection:new URLSearchParams(query).get("section")==="hubspot"?"hubspot":"projects",onListSection:section=>go({section}),hubspotQuery:query,onHubSpotLocation:go,
     intakeQueue:{count:0,render:()=>null}});
 }
-async function show(params="&hsId=link-1",locale:"zh"|"en"="zh",allowed=true){
+async function show(params="&hsId=link-1&hsTab=projects",locale:"zh"|"en"="zh",allowed=true){
   window.history.replaceState({},"","/?view=projects&section=hubspot"+params);
   await render(React.createElement(Harness,{locale,allowed}));
 }
 const dialog=()=>document.querySelector<HTMLElement>('dialog[open],[role=dialog]')!;
+const showTickets=(locale:"zh"|"en"="zh")=>show("&hsId=link-1&hsTab=tickets",locale);
+const rowOf=(name:string)=>[...document.querySelectorAll<HTMLElement>(".hs-ledger tbody tr")].find(tr=>text(tr).includes(name))!;
+/** Opens the "More" menu of a row (design §11.13), then picks an item when asked. */
+async function openMenu(scope:ParentNode=document){
+  const trigger=scope.querySelector<HTMLButtonElement>(".row-menu-trigger");assert.ok(trigger,"missing menu");
+  await React.act(async()=>trigger.click());await flush();
+}
+async function fromMenu(label:string,scope:ParentNode=document){await openMenu(scope);await click(label,document.querySelector("[role=menu]")!);}
 it("keeps the toolbar and list during navigation and returns focus to the originating row",async()=>{
   await show("");
   const tab=button(/^未关联/)!;
@@ -216,10 +243,8 @@ it("keeps the toolbar and list during navigation and returns focus to the origin
   assert.ok(document.activeElement===tab);
   const search=document.querySelector<HTMLInputElement>("input[type=search]")!;
   search.focus();await setValue(search,"Acme");await click("搜索");assert.ok(document.activeElement===search);
-  const deseret=document.querySelector<HTMLInputElement>("input[role=switch]")!;
-  deseret.focus();await toggle(deseret);assert.ok(document.activeElement===deseret);
   button("下一页")!.focus();await click("下一页");assert.ok(document.activeElement===button("上一页"));
-  mode="slowDetail";await click("查看");assert.ok(tab.isConnected);
+  mode="slowDetail";await click("Spring Campaign");assert.ok(tab.isConnected);
   mode="";await React.act(async()=>releaseResponse());await flush();
   assert.ok(document.activeElement===document.querySelector(".hs-ledger h2"));
   await click("返回列表");assert.ok(document.activeElement===button("Spring Campaign"));
@@ -236,7 +261,8 @@ it("keeps the selected tab available on read failure and ignores an older respon
 });
 it("returns to the current view tab if the original row has disappeared",async()=>{
   await show("");await click("Spring Campaign");mode="empty";await click("返回列表");
-  assert.ok(document.activeElement===button(/^已关联/));
+  // Round 10: the default view is "All".
+  assert.ok(document.activeElement===button(/^全部/));
 });
 it("keeps the ledger line readable and navigable while new linking is off",async()=>{
   mode="linkingOff";await show("");await click("项目列表");
@@ -245,9 +271,10 @@ it("keeps the ledger line readable and navigable while new linking is off",async
 });
 it("groups row actions with responsive spacing and clips the project label inside its focus ring",async()=>{
   await show("&hsView=unlinked");
-  assert.ok(button("查看")!.closest(".hs-ledger-actions")?.contains(button("忽略")!));
-  await click("查看");
-  assert.ok(button("无需关联")!.closest(".hs-ledger-actions")?.contains(button("关联到语言版本")!));
+  // Round 10 (Codex review F11): a row opens by its name or anywhere on it; there is no separate View button.
+  assert.ok(button("忽略")!.closest(".hs-ledger-actions"));assert.ok(!button("查看"));
+  await click("Spring Campaign");
+  assert.ok(button("关联到语言版本")!.closest(".hs-ledger-actions")?.querySelector(".row-menu-trigger"));
   const css=readFileSync(new URL("../app/hubspot-integration.css",import.meta.url),"utf8");
   assert.match(css,/\.hs-ledger-actions\s*\{[^}]*display:\s*flex;[^}]*gap:\s*8px/);
   assert.match(css,/@media \(max-width: 640px\)[^{]*\{[^@]*\.hs-ledger-actions\s*\{[^}]*flex-direction:\s*column/);
@@ -269,9 +296,9 @@ it("focuses and submits single fields, showing retry only after a failed request
   assert.deepEqual(writes("/dismiss")[0]?.body,{revision:7,reason:"duplicate"});
 });
 it("requires explicit confirmation before irreversible release and blocks cancellation during the write",async()=>{
-  await show();await click("无需关联");assert.equal(writes("/release").length,0);
+  await showTickets();await fromMenu("无需关联");assert.equal(writes("/release").length,0);
   assert.match(text(dialog()),/#13.*AIGC.*不能撤回/);await click("取消");assert.equal(writes("/release").length,0);
-  mode="slowRelease";await click("无需关联");await click("确认无需关联",dialog());
+  mode="slowRelease";await fromMenu("无需关联");await click("确认无需关联",dialog());
   assert.ok(button("取消",dialog())?.disabled);await key(dialog(),"Escape");assert.ok(dialog());
   await React.act(async()=>{dialog().dispatchEvent(new window.Event("cancel",{cancelable:true}));});
   assert.ok(dialog());await React.act(async()=>releaseResponse());await flush();
@@ -285,7 +312,7 @@ it("warns before disabling automatic tickets when the switch cannot be turned ba
   assert.ok(!button("撤销"));
 });
 it("uses warning styling and names both sides before unlinking",async()=>{
-  await show();assert.ok(button("解除关联")!.classList.contains("danger-text"));
+  await show();await openMenu(rowOf("One"));assert.ok(button("解除关联")!.classList.contains("danger"));
   await click("解除关联");assert.match(text(dialog()),/One.*Spring Campaign/);
 });
 it("gates the third section and removes the old queue only for ledger intake",async()=>{
@@ -293,12 +320,13 @@ it("gates the third section and removes the old queue only for ledger intake",as
   assert.ok(P.hubspotQueueView(summary({sharedBinding:undefined,intakeUnit:"project"})));
   assert.equal(P.hubspotQueueView(summary({ledger:true,intakeUnit:"project",sharedBinding:undefined})),null);
 });
-it("lists counts, search, paging, Deseret and detail in the address",async()=>{
+it("lists counts, search, paging and detail in the address, always with the Projects AIGC made for Deseret",async()=>{
   await show("");assert.ok(button("HubSpot 项目"));assert.match(text(),/已关联\s*51.*未关联\s*3.*已忽略\s*2/);
   assert.match(text(),/非 AIGC 创建 2 张/);assert.match(text(),/部分工单状态未获取/);
   await setValue(document.querySelector('input[type=search]'),"Acme");await click("搜索");await click("下一页");
   assert.match(window.location.search,/hsPage=2/);assert.match(window.location.search,/hsQ=Acme/);
-  await toggle(document.querySelector('input[role=switch]'));assert.match(window.location.search,/deseret=1/);
+  // Louie 2026-12-17: no switch; every read includes them, and the address does not carry it.
+  assert.equal(document.querySelector('.hs-ledger-head input[role=switch]'),null);assert.match(calls.at(-1)!.query,/deseret=1/);assert.doesNotMatch(window.location.search,/deseret/);
   await click("Spring Campaign");assert.match(window.location.search,/hsId=link-1/);assert.match(window.location.search,/hsQ=Acme/);
   await click("返回列表");assert.match(calls.at(-1)!.query,/q=Acme/);
 });
@@ -328,7 +356,12 @@ it("counts other managers, confirms unbinding and explains blockers",async()=>{
   await show("");await click("项目列表");assert.match(text(document.querySelector(".pm-project-list")!),/Private/);
   await show();assert.match(text(),/另有 1 个项目由其他项目经理负责/);assert.doesNotMatch(text(),/Private|结项/);
   assert.equal(document.querySelectorAll(".hs-ledger table:first-of-type tbody tr [role=switch]").length,2);
-  assert.match(text(),/已有工单，无法解除关联/);await click("解除关联");assert.equal(writes("/p1").length,0);await click("确认解除关联");
+  // Design §11.13: the Ticket count of each own project, and why one cannot be unlinked, in its menu.
+  assert.match(text(rowOf("Two")),/工单 1/);assert.match(text(rowOf("One")),/工单 0/);
+  await openMenu(rowOf("Two"));const blocked=document.querySelector<HTMLButtonElement>("[role=menu] .hs-menu-blocked")!;
+  assert.match(text(blocked),/解除关联.*已有工单，不能解除/);assert.equal(blocked.getAttribute("aria-disabled"),"true");
+  await React.act(async()=>blocked.click());await flush();assert.ok(!dialog());
+  await fromMenu("解除关联",rowOf("One"));assert.equal(writes("/p1").length,0);await click("确认解除关联");
   assert.equal(writes("/p1")[0].method,"DELETE");
 });
 it("turns off immediately, undo asks for a count, stale count requires another confirmation",async()=>{
@@ -337,11 +370,13 @@ it("turns off immediately, undo asks for a count, stale count requires another c
   await click("确认开启");assert.deepEqual(writes("/p1").map(c=>c.body?.confirmedCandidates),[undefined,2,4]);
   assert.deepEqual(writes("/p1").map(c=>c.body?.revision),[7,8,8]);
 });
-it("does not call a manually linked ticket AIGC-created",async()=>{
-  mode="manual";await show();
-  const row=[...document.querySelectorAll(".hs-ledger tr")].find(tr=>text(tr).includes("#11"))!;
-  assert.match(text(row),/手动关联/);
-  assert.doesNotMatch(text(row),/AIGC 创建/);
+it("finds the project of a Ticket by its number instead of listing linked Tickets again (R6.13)",async()=>{
+  await showTickets();assert.doesNotMatch(text(),/#11/);
+  await setValue(document.querySelector('input[aria-label="搜索工单"]'),"#11");
+  const row=rowOf("#11");assert.match(text(row),/#11.*已关联.*已关联到 Two · English/i);
+  await click(/已关联到 Two/,row);assert.deepEqual(opened,["p2"]);
+  await setValue(document.querySelector('input[aria-label="搜索工单"]'),"12");assert.match(text(rowOf("#12")),/关联前已有/);
+  await setValue(document.querySelector('input[aria-label="搜索工单"]'),"999");assert.match(text(),/没有匹配的工单/);
 });
 it("does not tell a PM to handle a terminated ticket when its stage is unknown",async()=>{
   mode="noSnapshot";await show();
@@ -355,7 +390,7 @@ it("does not present a hidden project ticket total as a confirmed zero",async()=
 for(const action of ["dismiss","restore","confirm"])it("does not report success for a broken "+action+" response",async()=>{
   mode="brokenWrite";
   if(action==="confirm"){
-    await show();await click("关联到语言版本");await toggle(dialog().querySelector('input[type=radio]'));
+    await showTickets();await click("关联到语言版本");await toggle(dialog().querySelector('input[type=radio]'));
     await click("查询核对");await toggle(dialog().querySelector('input[type=checkbox]'));await click("确认关联");
   }else if(action==="dismiss"){
     await show("&hsView=unlinked");await click("忽略");await setValue(dialog().querySelector("textarea"),"duplicate");await click("确认忽略");
@@ -373,14 +408,18 @@ it("explains a global creation pause before saving the per-project switch",async
   assert.doesNotMatch(text(dialog()),/将为 2 个语言版本创建工单/);
 });
 it("separates tickets, compares dates, preselects a manual link and releases just one ID",async()=>{
-  await show();assert.equal(document.querySelectorAll(".hs-ledger details").length,3);
-  for(const phrase of ["本期不处理","对应任务已终止，工单待处理","开始日期不一致","2026-05-04","2026-05-05","删除"])assert.ok(text().includes(phrase),phrase);
+  await showTickets();
+  const groups=document.querySelector(".hs-ticket-tools .hs-ledger-seg")!;
+  assert.deepEqual([...groups.querySelectorAll("button")].map(b=>b.textContent),["待处理1","关联前已有1"]);
+  assert.match(text(),/#13/);assert.doesNotMatch(text(),/#12|#11/);
+  await click(/^关联前已有/);assert.match(text(),/本期不处理.*#12/);assert.ok(!button("关联到语言版本"));
+  await click("待处理1");
   await click("关联到语言版本");assert.equal(dialog().querySelector<HTMLInputElement>('input[inputmode=numeric]')?.value,"13");
   await toggle(dialog().querySelector('input[type=radio]'));await click("查询核对");assert.equal(writes("/lookup")[0].body?.languageProjectId,"l1");
-  await click("取消");await click("无需关联");await click("确认无需关联",dialog());assert.deepEqual(writes("/release")[0].body,{revision:7,ticketIds:["13"]});
+  await click("取消");await fromMenu("无需关联");await click("确认无需关联",dialog());assert.deepEqual(writes("/release")[0].body,{revision:7,ticketIds:["13"]});
 });
 it("renders an English page without raw status or service codes and withholds unsettled actions",async()=>{
-  current.ticketSummary.unsettled=true;current.project.serviceType="video_generation";await show("&hsId=link-1","en");
+  current.ticketSummary.unsettled=true;current.project.serviceType="video_generation";await showTickets("en");
   assert.match(text(),/Link AIGC projects/);assert.doesNotMatch(text(),/[\u4e00-\u9fff]|video_generation|HAS_TICKETS|No link needed/);
   assert.match(text(),/being created/);
 });
@@ -444,8 +483,9 @@ for(const scenario of ["delay","lateSetting"])it("verifies every late automatic 
   assert.ok(detailReads()>2);assert.match(text(),/Three/);
 });
 it("hides ticket actions for a manager with no member of their own",async()=>{
-  current.visibleBindings=[];await show();
-  assert.ok(!button("无需关联"));assert.ok(!button("关联到语言版本"));
+  current.visibleBindings=[];await showTickets();
+  assert.ok(!button("关联到语言版本"));assert.ok(!document.querySelector(".hs-tab-panel .row-menu-trigger"));
+  assert.match(text(),/需由负责关联项目的项目经理处理/);
 });
 it("shows the zero-count path without opening a confirmation dialog",async()=>{
   current.visibleBindings[0].autoTicket=false;current.visibleBindings[0].ticketCandidates=0;
@@ -481,7 +521,7 @@ it("a PM without stagedCounts never receives detail even with a forged URL",asyn
   await show("&hsId=link-1","en",false);assert.ok(!button("HubSpot projects"));assert.equal(calls.length,0);
 });
 it("the manual ticket lookup and confirmation keep the ticket and selected language",async()=>{
-  await show();await click("关联到语言版本");await toggle(dialog().querySelector('input[type=radio]'));
+  await showTickets();await click("关联到语言版本");await toggle(dialog().querySelector('input[type=radio]'));
   await click("查询核对");await toggle(dialog().querySelector('input[type=checkbox]'));await click("确认关联");
   assert.deepEqual(writes("/confirm")[0].body,{ticketId:"13",projectId:"p1",languageProjectId:"l1",confirmationTicket:"proof"});
 });
@@ -496,12 +536,12 @@ it("the intake strip cannot offer the retired queue when ledger mode has linking
 });
 it("an empty search page offers to clear the query and keeps list state on a direct visit",async()=>{
   mode="empty";await show("&hsView=dismissed&hsPage=2&hsQ=Missing&deseret=1");
-  assert.match(calls[0].query,/view=dismissed&q=Missing&page=2&deseret=1/);
-  assert.match(text(),/Project ID/);await click("清空搜索");assert.match(calls.at(-1)!.query,/view=dismissed&q=&page=1&deseret=1/);
+  assert.match(calls[0].query,/view=dismissed&stage=all&q=Missing&page=2&deseret=1/);
+  assert.match(text(),/Project ID/);await click("清空搜索");assert.match(calls.at(-1)!.query,/view=dismissed&stage=all&q=&page=1&deseret=1/);
 });
 it("uses translated project and language names through English lookup and confirmation",async()=>{
   mode="translated";current.visibleBindings[0].name="春季推广";current.project.serviceType="new_service_code";
-  await show("&hsId=link-1","en");
+  await showTickets("en");
   await click("Link to a language version");await toggle(dialog().querySelector('input[type=radio]'));await click("Look up");
   assert.doesNotMatch(text(),/[\u4e00-\u9fff]|new_service_code|th-TH/);
   assert.match(text(dialog()),/Spring promotion.*Thai/);
@@ -648,7 +688,8 @@ it("opens no operation for zero or 21 projects",async()=>{
 });
 it("explains undo conflicts and pending unbind writes",async()=>{
   mode="undoConflict";Object.assign(current.visibleBindings[0],{unbindBlocked:"OPEN_WRITES",ticketCandidates:0});
-  await show();assert.match(text(),/有写入尚未完成，稍后再解除关联/);assert.ok(!button("解除关联"));
+  await show();await openMenu(rowOf("One"));assert.match(text(document.querySelector("[role=menu]")!),/有写入未完成，请稍后/);
+  await key(document.querySelector("[role=menu]")!,"Escape");assert.equal(document.activeElement,rowOf("One").querySelector(".row-menu-trigger"));
   await toggle(document.querySelector("[role=switch]"));await click("撤销");
   assert.equal(writes("/p1")[1].body?.revision,8);assert.match(text(),/项目或工单已变更，请重新读取后再操作/);
 });
@@ -660,10 +701,11 @@ for(const [code,reason] of [["recycled",/回收/],["request_intake",/需求受�
 });
 for(const action of ["retry","navigate","restore","switch","release"])it("stops and explains a changed login on "+action,async()=>{
   if(action==="retry")mode="offline";
-  await show(action==="restore"?"&hsView=dismissed":action==="retry"||action==="navigate"?"":"&hsId=link-1");
+  await show(action==="restore"?"&hsView=dismissed":action==="retry"||action==="navigate"?"":action==="release"?"&hsId=link-1&hsTab=tickets":undefined);
   const before=calls.length;(await import("../lib/tab-session.ts")).beginTabSignIn();
   if(action==="switch")await toggle(document.querySelector("[role=switch]"));
-  else await click(action==="retry"?"重新读取":action==="navigate"?"Spring Campaign":action==="restore"?"恢复":"无需关联");
+  else if(action==="release")await React.act(async()=>document.querySelector<HTMLButtonElement>(".row-menu-trigger")!.click());
+  else await click(action==="retry"?"重新读取":action==="navigate"?"Spring Campaign":"恢复");
   assert.equal(calls.length,before);assert.match(text(),/登录已变化，请重新打开此页/);assert.ok(!document.querySelector(".hs-spin"));
 });
 it("shows unlinked ticket guidance without contradictory empty groups or legacy missing-details badges",async()=>{
@@ -682,19 +724,17 @@ it("shows unlinked ticket guidance without contradictory empty groups or legacy 
   assert.equal(tipBtn.getAttribute("aria-expanded"),"true");
   await click("Spring Campaign");
   assert.doesNotMatch(text(),/资料待补齐/);
-  assert.equal(document.querySelectorAll(".hs-ledger details").length,0);
-  assert.match(text(),/HubSpot 名下当前已有 1 张工单/);
-  assert.match(text(),/AIGC 工单管道/);
+  // Design §11.13: an unlinked Project has no tabs, only how to link it and what the first link does with its Tickets.
+  assert.equal(document.querySelector(".hs-ledger [role=tablist]"),null);
+  assert.match(text(),/已有 1 张工单（只统计 AIGC 工单管道）。首次关联时，它们会归入「关联前已有」/);
 });
 it("an unlinked Project whose company changed does not claim it has no tickets",async()=>{
   current.project=candidate({binding:"unlinked",syncState:"pending_review",flags:["ownership_changed"],clientId:null,matchedClientId:"c1",bindingCount:0,ticketCount:2});
   current.visibleBindings=[];current.tickets=[];
   current.ticketSummary={total:2,linked:0,added:0,baseline:0,elsewhere:0,released:0,unsettled:false,baselineTicketIds:[],addedTicketIds:[]};
   await show("&hsId=link-1");
-  const tickets=document.querySelector(".hs-tickets-section")!;
-  assert.match(text(tickets.querySelector("h3")!),/工单 · —/);
-  assert.doesNotMatch(text(tickets),/暂无工单/);
-  assert.match(text(tickets),/复核前不显示工单数量/);
+  assert.doesNotMatch(text(),/暂无工单|已有 2 张/);
+  assert.match(text(),/复核前不显示工单数量/);
 });
 it("only a Project a PM set aside is named ignored; an old history-only row keeps its own name",async()=>{
   current.project=candidate({binding:"unlinked",syncState:"history_only",flags:["dismissed_in_aigc"],clientId:null,bindingCount:0,ticketCount:0});
@@ -715,10 +755,242 @@ it("an unlinked Project offers linking once, from the header",async()=>{
 });
 it("hides empty-list pagination and names the target view in empty-state guidance",async()=>{
   mode="empty";
-  await show("");
+  await show("&hsView=linked");
   assert.doesNotMatch(text(),/第 1 页 · 每页 50 行/);
   assert.doesNotMatch(text(),/切换视图/);
   assert.ok(button("查看未关联项目（3）"));
   await click("查看未关联项目（3）");
   assert.match(window.location.search,/hsView=unlinked/);
+});
+
+// Round 10 (design §11.12.6): the "All" view, the stage filter, the ready hint, the expanded rows and the detail additions.
+it("opens on All, counts stages within the view, and leads from the ready hint to the rows that could be linked",async()=>{
+  mode="ready";await show("");
+  assert.match(calls[0].query,/view=all&stage=all&q=&page=1&deseret=1/);
+  const [viewGroup,stageGroup]=[...document.querySelectorAll<HTMLElement>(".hs-ledger-seg")];
+  assert.equal(viewGroup.getAttribute("aria-label"),"关联状态");assert.equal(stageGroup.getAttribute("aria-label"),"阶段");
+  assert.equal(viewGroup.querySelector("[aria-pressed=true]")!.textContent,"全部54");
+  assert.deepEqual([...stageGroup.querySelectorAll("button")].map(b=>b.textContent),["全部54","进行中50","已完结4"]);
+  // The link state is said in the All view; there is no View button.
+  assert.match(text(document.querySelector(".hs-ledger tbody tr")!),/已关联/);assert.ok(!document.querySelector(".hs-ledger-actions"));
+  assert.match(text(),/有 2 个 HubSpot 项目待关联/);
+  button("查看")!.focus();await click("查看");
+  assert.equal(document.activeElement,viewGroup.querySelector("[aria-pressed=true]"));
+  assert.match(window.location.search,/hsView=unlinked/);assert.match(window.location.search,/hsReady=1/);
+  assert.match(calls.at(-1)!.query,/view=unlinked&stage=all&q=&page=1&deseret=1&ready=1/);
+  assert.doesNotMatch(text(),/待关联\s*查看|有 2 个 HubSpot 项目待关联/);
+  assert.ok(button("忽略"));
+  const remove=document.querySelector<HTMLButtonElement>(".hs-filter-chip button")!;
+  remove.focus();await toggle(remove);
+  assert.equal(document.activeElement,viewGroup.querySelector("[aria-pressed=true]"));
+  assert.doesNotMatch(window.location.search,/hsReady=1/);
+  await click(/^进行中/);
+  assert.match(window.location.search,/hsStage=active/);assert.match(calls.at(-1)!.query,/stage=active/);
+});
+it("a page newer than its server asks to be refreshed instead of listing unfiltered rows",async()=>{
+  mode="oldServer";await show("");
+  assert.match(text(),/页面已更新，请刷新后再试/);assert.ok(!button("Spring Campaign"));
+});
+it("a row lists its AIGC projects in place, read once on demand, own first and other PMs' read only",async()=>{
+  await show("");
+  assert.equal(calls.filter(c=>c.url.endsWith("/summary-bindings")).length,0);
+  const toggle=document.querySelector<HTMLButtonElement>(".hs-expand-btn")!;
+  assert.equal(toggle.hasAttribute("aria-controls"),false);
+  assert.equal(toggle.getAttribute("aria-label"),"「Spring Campaign」的 AIGC 项目（3）");
+  await React.act(async()=>toggle.click());await flush();
+  assert.equal(toggle.getAttribute("aria-expanded"),"true");assert.doesNotMatch(window.location.search,/hsId/);
+  const panel=document.getElementById(toggle.getAttribute("aria-controls")!)!;
+  const [own,other]=[...panel.querySelectorAll(".hs-bind-card")];
+  assert.match(text(own),/One.*我负责.*视频 2 · 语言 4 · 已交付 1/);
+  assert.match(text(other),/Private.*只读.*Olivia/);
+  // Louie 2026-12-17 (R6.5, 1.2): another PM's project is text only; one's own opens in the workspace.
+  assert.equal(other.querySelectorAll("button,a").length,0);
+  await click("One",own);assert.deepEqual(opened,["p1"]);
+  assert.match(text(panel),/另有 1 个项目暂不可见/);assert.match(text(panel.querySelector("[role=status]")!),/共 2 个 AIGC 项目/);
+  assert.ok(!button(/查看全部/,panel));
+  // Read once: closing and opening again asks nothing more; another stage collapses the rows.
+  await React.act(async()=>toggle.click());await React.act(async()=>toggle.click());await flush();
+  assert.equal(calls.filter(c=>c.url.endsWith("/summary-bindings")).length,1);
+  await click(/^已完结/);
+  assert.equal(document.querySelector(".hs-expand-btn")!.getAttribute("aria-expanded"),"false");
+  // A failed read says so inside the row and can be tried again.
+  mode="cardsFailed";await React.act(async()=>document.querySelector<HTMLButtonElement>(".hs-expand-btn")!.click());await flush();
+  assert.match(text(document.querySelector(".hs-expand-row")!),/未能读取关联的 AIGC 项目/);
+  mode="";await click("重试");
+  assert.match(text(document.querySelector(".hs-expand-row")!),/Olivia/);
+});
+it("summary errors distinguish business refusals from missing routes and incompatible replies",async()=>{
+  for(const scenario of ["cardsGone","cardsForbidden","cardsMissing","cardsOld","cardsWrong","cardsIncomplete"]){
+    mode=scenario;await show("");await toggle(document.querySelector(".hs-expand-btn"));
+    const panel=document.querySelector(".hs-expand-panel")!;
+    assert.match(text(panel),["cardsGone","cardsForbidden"].includes(mode)?/已无权查看/:/页面已更新，请刷新后再试。/,mode);
+    assert.ok(!button("重试",panel));
+  }
+  mode="cardsMissing";await show("","en");await toggle(document.querySelector(".hs-expand-btn"));
+  assert.match(text(),/This page was updated. Refresh it and try again./);
+});
+it("a same-path search immediately drops cached cards and a late answer during the new read",async()=>{
+  for(const slow of [false,true]){
+    mode=slow?"slowCards":"";await show("");await toggle(document.querySelector(".hs-expand-btn"));
+    const releaseCards=releaseResponse;
+    if(!slow)assert.match(text(),/Olivia/);
+    mode="slowList";await click("搜索");
+    assert.equal(document.querySelector(".hs-expand-row"),null);
+    if(slow){await React.act(async()=>releaseCards());await flush();}
+    assert.doesNotMatch(text(),/Olivia/);
+    mode="";await React.act(async()=>releaseResponse());await flush();
+    assert.equal(document.querySelector(".hs-expand-row"),null);
+    const before=calls.length;await toggle(document.querySelector(".hs-expand-btn"));
+    assert.equal(calls.length,before+1);assert.match(text(),/Olivia/);
+  }
+});
+it("the preview shows three projects in local names and leads to the rest on the detail",async()=>{
+  mode="translated";await show("","en");await toggle(document.querySelector(".hs-expand-btn"));
+  assert.ok(button("Spring promotion"));assert.equal(document.querySelectorAll(".hs-bind-card").length,3);
+  assert.doesNotMatch(text(document.querySelector(".hs-expand-panel")!),/Private/);
+  await click(/^View all 11/);
+  assert.match(window.location.search,/hsId=link-1/);assert.match(window.location.search,/hsTab=projects/);
+  assert.equal(document.querySelector(".hs-ledger [role=tab][aria-selected=true]")?.textContent,"Linked projects3");
+});
+it("opens one row at a time",async()=>{
+  mode="twoRows";await show("");
+  const [first,second]=[...document.querySelectorAll<HTMLButtonElement>(".hs-expand-btn")];
+  await toggle(first);assert.equal(first.getAttribute("aria-expanded"),"true");
+  await toggle(second);
+  assert.deepEqual([first,second].map(b=>b.getAttribute("aria-expanded")),["false","true"]);
+  assert.equal(document.querySelectorAll(".hs-expand-row").length,1);
+});
+it("the detail splits linked projects and Tickets into tabs, mine and other managers' apart, with titles where they may be shown",async()=>{
+  Object.assign(current,{otherBindings:[card("p5","Private",{ownerName:"Olivia"})],otherBindingTotal:1,videoCounts:{p1:1,p2:0},
+    ticketMeta:{"12":{subject:"Kickoff",stage:"In Progress"},"13":{hidden:true}}});
+  await show();
+  assert.doesNotMatch(text(),/另有 1 个项目由其他项目经理负责|Private/);
+  const scope=document.querySelector(".hs-scope-seg")!;
+  assert.deepEqual([...scope.querySelectorAll("button")].map(b=>b.textContent),["我负责2","其他负责人1"]);
+  assert.match(text(rowOf("One")),/视频 1 · 语言 2 · 已交付 1 · 工单 0/);
+  // No third layer: the project's own page has its videos, versions and Tickets.
+  assert.equal(document.querySelector(".hs-tab-panel .hs-expand-btn"),null);
+  await click("One",rowOf("One"));assert.deepEqual(opened,["p1"]);
+  await click(/^其他负责人/);
+  const other=rowOf("Private");
+  assert.match(text(other),/Private.*只读.*Olivia.*视频 2 · 语言 4 · 已交付 1/);assert.doesNotMatch(text(other),/工单/);
+  assert.equal(other.querySelectorAll("button,input,a").length,0);
+  await click(/^待处理工单/);assert.match(window.location.search,/hsTab=tickets/);
+  assert.match(text(rowOf("#13")),/#13\s*—/);
+  await click(/^关联前已有/);assert.match(text(rowOf("#12")),/#12.*Kickoff.*进行中/);
+});
+it("opens on the Tickets a PM can act on, otherwise on the linked projects, and moves between tabs by keyboard",async()=>{
+  await show("&hsId=link-1");
+  const selected=()=>document.querySelector<HTMLButtonElement>(".hs-ledger [role=tab][aria-selected=true]")!;
+  assert.equal(selected().textContent,"待处理工单1");assert.match(text(document.querySelector("[role=tabpanel]")!),/#13/);
+  selected().focus();await key(selected(),"ArrowLeft");
+  assert.equal(selected().textContent,"关联项目3");assert.equal(document.activeElement,selected());assert.match(window.location.search,/hsTab=projects/);
+  current=detail();current.ticketSummary.addedTicketIds=[];await show("&hsId=link-1");
+  assert.equal(selected().textContent,"关联项目3");
+});
+it("searches and pages the linked projects and the Tickets only once they are long",async()=>{
+  current.visibleBindings.push(...Array.from({length:10},(_,i)=>binding("x"+i,"Extra "+i)));
+  current.ticketSummary.addedTicketIds=Array.from({length:25},(_,i)=>String(3000+i));current.ticketSummary.added=25;
+  await show();
+  assert.equal(document.querySelectorAll(".hs-tab-panel tbody tr").length,10);assert.match(text(),/第 1 \/ 2 页/);
+  await click("下一页");assert.equal(document.querySelectorAll(".hs-tab-panel tbody tr").length,2);
+  await setValue(document.querySelector('input[aria-label="搜索关联项目"]'),"extra 9");
+  assert.deepEqual([...document.querySelectorAll(".hs-tab-panel tbody tr")].map(tr=>text(tr).split("视频")[0]),["Extra 9"]);
+  assert.doesNotMatch(text(),/第 1 \/ 2 页/);
+  await showTickets();assert.equal(document.querySelectorAll(".hs-tab-panel tbody tr").length,20);
+  await click("下一页");assert.equal(document.querySelectorAll(".hs-tab-panel tbody tr").length,5);
+  current=detail();await show();assert.equal(document.querySelector('input[aria-label="搜索关联项目"]'),null);
+});
+it("the automatic ticket switch is a real switch that says why it cannot be turned on",async()=>{
+  mode="linkingOff";current.visibleBindings[0].autoTicket=false;await show();
+  const off=rowOf("One").querySelector<HTMLInputElement>("input[role=switch]")!;
+  assert.equal(off.getAttribute("aria-label"),"One · 自动创建工单");assert.equal(off.checked,false);assert.equal(off.disabled,true);
+  assert.match(text(rowOf("One")),/关/);assert.ok(rowOf("One").querySelector(".hs-tip-btn"));
+  const on=rowOf("Two").querySelector<HTMLInputElement>("input[role=switch]")!;assert.equal(on.checked,true);assert.equal(on.disabled,false);
+});
+it("the HubSpot projects section leaves out the project list's own header actions",async()=>{
+  await show("");assert.ok(!button("人员负载"));assert.ok(!button("新增项目"));
+  await click("项目列表");assert.ok(button("人员负载"));assert.ok(button("新增项目"));
+});
+it("the AIGC project page keeps the start-date and terminated-task notes of its Tickets",async()=>{
+  const ticket={id:"t-11",projectId:"p2",languageProjectId:"l2",ticketId:"11",startDate:"2026-05-05",stage:"In Progress",bindingMode:"aigc_origin",
+    syncState:"synced",flags:[],actions:[],subject:"Film"};
+  await render(React.createElement(P.HubSpotProjectLinks,{summary:summary({links:[ticket]}),project:mine("p2","Two"),
+    languages:[{id:"l2",project_id:"p2",status:"已终止",production_start_date:"2026-05-04",language:"English"}],locale:"zh",refresh:()=>{},accountEmail:pm}));
+  if(button("展开工单"))await click("展开工单");
+  assert.match(text(),/开始日期不一致 · AIGC 2026-05-04 · HubSpot 2026-05-05/);
+  assert.match(text(),/对应任务已终止，工单待处理/);
+});
+it("other PMs are counted even if own projects fill the cap, and exclusive Tickets have no shared remainder",async()=>{
+  Object.assign(current,{otherBindings:[],otherBindingTotal:3});
+  await show();await click(/^其他负责人3/);
+  assert.match(text(document.querySelector("[role=tabpanel]")!),/另有 3 个未列出/);
+  current.ticketSummary.total=8;await showTickets();
+  assert.match(text(),/共 8 张工单（只统计 AIGC 工单管道）。另有 6 张已归属 AIGC 项目或已标为无需关联，可按工单号搜索。/);
+});
+it("a server before round 10 still says how many projects other PMs have",async()=>{
+  await show();
+  assert.match(text(),/另有 1 个项目由其他项目经理负责/);assert.ok(!document.querySelector(".hs-scope-seg"));
+});
+
+// T10.0 (Codex review F13): the 5-second message timer, held here so the tests need not wait for it.
+function messageTimers(){
+  const real=window.setTimeout,clear=window.clearTimeout,held:(()=>void)[]=[];
+  window.clearTimeout=((id?:number)=>{if(id===-1)held.pop();else clear(id);}) as typeof window.clearTimeout;
+  window.setTimeout=((fn:()=>void,ms?:number,...rest:unknown[])=>ms===5000?(held.push(fn),-1):real(fn,ms,...rest)) as typeof window.setTimeout;
+  return {held,restore:()=>{window.setTimeout=real;window.clearTimeout=clear;}};
+}
+it("the Undo stays five seconds from when the detail has been read again, however long the read takes",async()=>{
+  const timers=messageTimers();
+  try{
+    await show();
+    mode="slowDetail";await toggle(document.querySelector("[role=switch]"));
+    assert.equal(timers.held.length,0,"no countdown while the detail is still being read");
+    mode="";await React.act(async()=>releaseResponse());await flush();
+    assert.ok(button("撤销"));assert.equal(timers.held.length,1);
+    await React.act(async()=>timers.held[0]());assert.ok(!button("撤销"));
+  }finally{timers.restore();}
+});
+it("locale re-reads suspend Undo until the latest response, even when the locale switches back",async()=>{
+  const timers=messageTimers();
+  try{
+    await show();await toggle(document.querySelector("[role=switch]"));
+    assert.equal(timers.held.length,1);
+    mode="slowDetail";
+    const change=async(locale:"zh"|"en")=>{await React.act(async()=>root.render(React.createElement(Harness,{locale,allowed:true})));await flush();};
+    await change("en");const earlier=releaseResponse;
+    assert.equal(timers.held.length,0);
+    await change("zh");const latest=releaseResponse;
+    assert.notEqual(earlier,latest);assert.equal(timers.held.length,0);
+    await React.act(async()=>earlier());await flush();assert.equal(timers.held.length,0);
+    mode="";await React.act(async()=>latest());await flush();
+    assert.ok(button("撤销"));assert.equal(timers.held.length,1);
+    await React.act(async()=>timers.held[0]());assert.ok(!button("撤销"));
+  }finally{timers.restore();}
+});
+it("a failed read again keeps the Undo until the detail is back",async()=>{
+  const timers=messageTimers();
+  try{
+    await show();
+    mode="detailFailed";await toggle(document.querySelector("[role=switch]"));
+    assert.ok(document.querySelector("[role=alert]"));assert.equal(timers.held.length,0);
+    mode="";await click("重新读取");
+    assert.ok(button("撤销"));assert.equal(timers.held.length,1);
+  }finally{timers.restore();}
+});
+it("a failed switch offers no Undo and starts no countdown",async()=>{
+  const timers=messageTimers();
+  try{
+    await show();
+    mode="patchFailed";await toggle(document.querySelector("[role=switch]"));
+    assert.ok(!button("撤销"));assert.equal(timers.held.length,0);
+    assert.equal(current.visibleBindings[0].autoTicket,true);
+  }finally{timers.restore();}
+});it("a read again of the same detail keeps it usable, so focus stays on the switch just used",async()=>{
+  await show();
+  const content=document.querySelector(".hs-ledger-content")!;
+  mode="slowDetail";await toggle(document.querySelector("[role=switch]"));
+  assert.equal(content.hasAttribute("inert"),false);assert.equal(document.querySelector(".hs-ledger-progress"),null);
+  mode="";await React.act(async()=>releaseResponse());await flush();
+  assert.ok(button("撤销"));
 });

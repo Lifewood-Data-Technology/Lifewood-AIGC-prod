@@ -1,21 +1,22 @@
 // Many-to-one Spec §10 (requirements R1, R5, R6): what the "HubSpot Projects" page and the project selector read, and
 // taking one HubSpot Project into the ledger by its ID. Everything is filtered on the server by what the account may see:
-// the AIGC projects of other PMs are counted, never listed. Lists use the stored snapshot; only taking a Project in reads
+// other PMs' shared projects have read-only summaries. Lists use the stored snapshot; only taking a Project in reads
 // HubSpot. Raw snapshots never leave the server.
 import { randomUUID } from "node:crypto";
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
-import type { HubSpotLedgerProject, HubSpotProjectCandidate, HubSpotProjectDetail, HubSpotSyncState } from "../lib/hubspot-contract.ts";
-import { hubspotProjectBusinessLines, hubspotProjectIdPattern, hubspotProjectStageName, hubspotTicketOverflowFlag } from "../lib/hubspot-contract.ts";
+import type { HubSpotLedgerProject, HubSpotOtherBindingSummary, HubSpotOwnBindingSummary, HubSpotProjectBindingSummaries, HubSpotProjectCandidate, HubSpotProjectDetail,
+  HubSpotProjectListView, HubSpotProjectStageFilter, HubSpotSyncState, HubSpotTicketMeta } from "../lib/hubspot-contract.ts";
+import { hubspotProjectBusinessLines, hubspotProjectIdPattern, hubspotProjectStageName, hubspotStageName, hubspotTicketOverflowFlag } from "../lib/hubspot-contract.ts";
 import { hubspotSql as sql } from "./hubspot-sql.ts";
 import { hubspotProjectSql as psql } from "./hubspot-project-sql.ts";
-import { hsNow, hsRows, hsWrite, one, validHubSpotId, type HubSpotConfig } from "./hubspot-integration.ts";
+import { companyForLink, hsNow, hsRows, hsWrite, one, validHubSpotId, type HubSpotConfig } from "./hubspot-integration.ts";
 import { projectReviewChanges, verifiedProjectIntake } from "./hubspot-project.ts";
 import { audit, forbidden, hidden, invalidField, localId, recheck, type Actor } from "./hubspot-api-access.ts";
 import { baselineDigest, bindingEnabled, disabled, HubSpotBindRefused, linkable, readLinkableProject, settled, sharedTicketGroups, ticketsOfAigc, unavailable, unsettledCreate, type BindingDeps } from "./hubspot-api-bindings.ts";
 import { companySetting, visibleProjectLink } from "./hubspot-platform.ts";
 import { PublicError } from "../lib/security-controls.ts";
 
-export type ProjectListView="linked"|"unlinked"|"dismissed";
+export type ProjectListView=HubSpotProjectListView;
 const pageSize=50,candidateLimit=50,candidateBatch=300,candidateScan=3000;
 const text=(value:unknown)=>typeof value==="string" && value.trim()!=="" ? value : null;
 const flagsOf=(row:Readonly<Record<string,unknown>>)=>JSON.parse(String(row.intake_flags_json || "[]")) as string[];
@@ -186,32 +187,126 @@ export async function ingestProjectById(actor:Actor,input:Record<string,unknown>
   }));
 }
 
-function listQuery(query:{view?:unknown;q?:unknown;page?:unknown;deseret?:unknown}) {
-  const view=query.view ?? "linked",page=query.page ?? 1,deseret=query.deseret ?? "0";
-  if(view!=="linked" && view!=="unlinked" && view!=="dismissed") throw invalidField();
+function listQuery(query:{view?:unknown;stage?:unknown;ready?:unknown;q?:unknown;page?:unknown;deseret?:unknown}) {
+  // Round 10 (design §11.12.1): "all" is the default view; a stage filter; `ready` only with the unlinked view.
+  const view=query.view ?? "all",stage=query.stage ?? "all",ready=query.ready ?? "0",page=query.page ?? 1,deseret=query.deseret ?? "0";
+  if(view!=="all" && view!=="linked" && view!=="unlinked" && view!=="dismissed") throw invalidField();
+  if(stage!=="all" && stage!=="active" && stage!=="completed") throw invalidField();
+  if((ready!=="0" && ready!=="1") || (ready==="1" && view!=="unlinked")) throw invalidField();
   const pageNumber=typeof page==="number" ? page : typeof page==="string" && /^[1-9]\d{0,3}$/.test(page) ? Number(page) : NaN;
   if(!Number.isSafeInteger(pageNumber) || pageNumber<1 || pageNumber>9999) throw invalidField();
   if(deseret!=="0" && deseret!=="1" && typeof deseret!=="boolean") throw invalidField();
-  return {view:view as ProjectListView,page:pageNumber,q:searchTerm(query.q),deseret:deseret===true || deseret==="1" ? "1" : "0"};
+  return {view:view as ProjectListView,stage:stage as HubSpotProjectStageFilter,ready:ready as "0"|"1",page:pageNumber,q:searchTerm(query.q),deseret:deseret===true || deseret==="1" ? "1" : "0"};
 }
-/** One page of the "HubSpot Projects" list (design §11.6): three views with their counts, a search over name, customer
- * and Project ID, 50 rows a page, read from the stored snapshot. */
-export async function hubspotProjectList(actor:Actor,query:{view?:unknown;q?:unknown;page?:unknown;deseret?:unknown},deps:BindingDeps) {
+type StageCounts={all:number;active:number;completed:number};
+/** The counts of the list (design §11.12.2): of each view, and of each stage within the view asked for. `linked`,
+ * `unlinked` and `dismissed` stay for a page of before round 10. Neither the search nor the stage filter changes them. */
+function listCounts(row:RowDataPacket|undefined,view:ProjectListView,enabled:boolean) {
+  const n=(key:string)=>Number(row?.[key] ?? 0);
+  const of=(prefix:string):StageCounts=>({all:n(prefix),active:n(prefix+"_active"),completed:n(prefix+"_completed")});
+  const linked=of("linked"),unlinked=of("unlinked"),dismissed=of("dismissed");
+  const all={all:linked.all+unlinked.all,active:linked.active+unlinked.active,completed:linked.completed+unlinked.completed};
+  return {linked:linked.all,unlinked:unlinked.all,dismissed:dismissed.all,views:{all:all.all,linked:linked.all,unlinked:unlinked.all,dismissed:dismissed.all},
+    stages:{all,linked,unlinked,dismissed}[view],ready:enabled ? n("ready") : 0};
+}
+/** One page of the "HubSpot Projects" list (design §11.6, §11.12): four views with their counts, a stage filter, a search
+ * over name, customer and Project ID, 50 rows a page, read from the stored snapshot. */
+export async function hubspotProjectList(actor:Actor,query:{view?:unknown;stage?:unknown;ready?:unknown;q?:unknown;page?:unknown;deseret?:unknown},deps:BindingDeps) {
   if(actor.role!=="project") throw forbidden();
-  const {view,page,q,deseret}=listQuery(query),{config}=deps,enabled=bindingEnabled(config);
-  const empty={syncedThroughMs:null,view,page,pageSize,hasMore:false,counts:{linked:0,unlinked:0,dismissed:0} as Record<ProjectListView,number>,rows:[] as HubSpotLedgerProject[],bindingEnabled:enabled};
+  const {view,stage,ready,page,q,deseret}=listQuery(query),{config}=deps,enabled=bindingEnabled(config);
+  const empty={syncedThroughMs:null,view,stage,ready:ready==="1",page,pageSize,hasMore:false,counts:listCounts(undefined,view,enabled),rows:[] as HubSpotLedgerProject[],bindingEnabled:enabled};
   if(config.intakeUnit!=="project") return empty;
   return deps.db.transaction(async c=>{
     await recheck(c,actor);
     const conn=await openConnection(c,config);
     if(!conn) return empty;
-    const lower=q.toLowerCase(),offset=String((page-1)*pageSize);
-    const rows=view==="linked" ? await hsRows(c,psql.P91,actor.email,conn.id,deseret,actor.email,q,q,lower,lower,offset)
-      : await hsRows(c,view==="unlinked" ? psql.P92 : psql.P93,conn.id,q,q,lower,offset);
-    const [counts]=await hsRows(c,psql.P94,conn.id,deseret,actor.email,conn.id,conn.id);
-    return {...empty,syncedThroughMs:syncedThrough(conn),hasMore:rows.length>pageSize,rows:rows.slice(0,pageSize).map(row=>ledgerProject(row,config)),
-      counts:{linked:Number(counts?.linked ?? 0),unlinked:Number(counts?.unlinked ?? 0),dismissed:Number(counts?.dismissed ?? 0)}};
+    const lower=q.toLowerCase(),offset=String((page-1)*pageSize),pipeline=config.projectPipelineId ?? "";
+    let rows:RowDataPacket[],hasMore:boolean;
+    if(ready==="1" && !enabled) { rows=[];hasMore=false; }
+    else if(view==="all") {
+      // Design §11.12.1: the page is chosen by ID over both parts first; only its rows are then read and counted for.
+      const chosen=await hsRows(c,psql.P116,conn.id,deseret,actor.email,q,q,lower,lower,stage,stage,conn.id,q,q,lower,stage,stage,offset);
+      const shown=chosen.slice(0,pageSize),ids=(seg:string)=>JSON.stringify(shown.filter(row=>row.seg===seg).map(row=>String(row.id)));
+      const read=new Map<string,RowDataPacket>();
+      if(shown.some(row=>row.seg==="linked")) for(const row of await hsRows(c,psql.P117,actor.email,conn.id,deseret,actor.email,ids("linked"))) read.set(String(row.id),row);
+      if(shown.some(row=>row.seg==="unlinked")) for(const row of await hsRows(c,psql.P118,conn.id,ids("unlinked"))) read.set(String(row.id),row);
+      // The order is the page's (P116): a join does not keep it.
+      rows=shown.map(row=>read.get(String(row.id))).filter((row):row is RowDataPacket=>Boolean(row));
+      hasMore=chosen.length>pageSize;
+    }
+    else {
+      rows=view==="linked" ? await hsRows(c,psql.P91,actor.email,conn.id,deseret,actor.email,q,q,lower,lower,stage,stage,offset)
+        : view==="unlinked" ? await hsRows(c,psql.P92,conn.id,q,q,lower,stage,stage,ready,pipeline,offset)
+        : await hsRows(c,psql.P93,conn.id,q,q,lower,stage,stage,offset);
+      hasMore=rows.length>pageSize;
+    }
+    const [counts]=await hsRows(c,psql.P94,conn.id,deseret,actor.email,pipeline,conn.id,conn.id);
+    return {...empty,syncedThroughMs:syncedThrough(conn),hasMore,rows:rows.slice(0,pageSize).map(row=>ledgerProject(row,config)),
+      counts:listCounts(counts,view,enabled)};
   });
+}
+
+const summaryLimit=200;
+const parsed=(value:unknown)=>value==null ? null : typeof value==="string" ? JSON.parse(value) as unknown : value;
+const byName=(a:{name:string;projectId:string},b:{name:string;projectId:string})=>a.name<b.name ? -1 : a.name>b.name ? 1 : a.projectId<b.projectId ? -1 : a.projectId>b.projectId ? 1 : 0;
+/** Design §11.12.3: the linked projects of P119/P120, built field by field (no row is passed on as it is). The account's
+ * own come first and take their places first; a project under a deletion lock is only counted. */
+function bindingSummaries(rows:RowDataPacket[],email:string) {
+  const live=rows.filter(row=>!Number(row.locked));
+  const own=(row:RowDataPacket):HubSpotOwnBindingSummary=>({projectId:String(row.project_id),name:String(row.name),status:String(row.status),
+    videoCount:Number(row.video_count),languageCount:Number(row.language_count),deliveredCount:Number(row.delivered_count)});
+  const mine=live.filter(row=>row.project_owner_email===email).map(own).sort(byName);
+  // Q14: the PM's name only; with no account of that e-mail, none (never the e-mail instead).
+  const others=live.filter(row=>row.project_owner_email!==email).map((row):HubSpotOtherBindingSummary=>({...own(row),ownerName:String(row.owner_name).includes("@") ? null : text(row.owner_name)})).sort(byName);
+  const keptMine=mine.slice(0,summaryLimit),keptOthers=others.slice(0,summaryLimit-keptMine.length);
+  return {mine:keptMine,others:keptOthers,otherTotal:others.length,lockedCount:rows.length-live.length,total:live.length,truncated:live.length>keptMine.length+keptOthers.length,
+    videos:Object.fromEntries(mine.map(binding=>[binding.projectId,binding.videoCount]))};
+}
+/** The linked AIGC projects of one HubSpot Project, as the list's expanded row shows them (design §11.12.3). Read only;
+ * who may ask is who may open the Project's detail. Of a shared Project every PM who may link sees the projects of other
+ * PMs too (Q16, decided 2026-12-17: "PM 能看到所有的项目"), without anything about their Tickets. */
+export async function projectBindingSummaries(actor:Actor,linkId:string,deps:BindingDeps):Promise<HubSpotProjectBindingSummaries> {
+  if(actor.role!=="project") throw forbidden();
+  const id=localId(linkId),{config}=deps;
+  if(config.intakeUnit!=="project") throw hidden();
+  return deps.db.transaction(async c=>{
+    await recheck(c,actor);
+    const conn=await openConnection(c,config);
+    const [row]=conn ? await hsRows(c,psql.P72,id) : [];
+    if(!row || row.connection_id!==conn!.id || !row.external_project_id || !(await visibleProjectLink(c,actor,row,true))) throw hidden();
+    // A one-to-one link is seen by the PM of its project only, and shows that project; a request or nothing shows none.
+    const rows=row.binding_model==="shared" ? await hsRows(c,psql.P119,id,id,id)
+      : row.project_id ? (await hsRows(c,psql.P120,row.project_id,row.project_id,row.project_id)).filter(project=>project.project_owner_email===actor.email) : [];
+    const {mine,others,lockedCount,total,truncated}=bindingSummaries(rows,actor.email);
+    return {linkId:id,mine,others,lockedCount,total,truncated};
+  });
+}
+/** Design §11.12.5: the title and stage of the baseline and added Tickets the detail names, from their local snapshots.
+ * Keyed by the ID the detail names, and only after the same checks a Ticket read is held to: this connection, no AIGC
+ * project or request and no create of one, the Project's active customer, no deletion lock, no change of company
+ * waiting for a review, and HubSpot associating it with this Project. Anything else is hidden, not left out: the page
+ * then says it is not shown, rather than that there is no snapshot. */
+async function ticketMetaOf(c:PoolConnection,row:RowDataPacket,config:HubSpotConfig,client:RowDataPacket|undefined,baselineIds:string[],addedIds:string[]) {
+  const wanted=[...baselineIds,...addedIds],meta:Record<string,HubSpotTicketMeta>={};
+  if(!wanted.length) return meta;
+  const asked=new Set(wanted),connectionId=String(row.connection_id);
+  const before=new Set(JSON.parse(String(row.baseline_ticket_ids || "[]")) as string[]),aside=new Set(JSON.parse(String(row.released_ticket_ids || "[]")) as string[]);
+  for(const ticket of await hsRows(c,psql.P121,JSON.stringify(wanted),connectionId)) {
+    const ticketId=String(ticket.ticket_id);
+    if(!asked.has(ticketId)) continue;
+    const flags=parsed(ticket.intake_flags_json),projects=parsed(ticket.project_ids),aliases=parsed(ticket.alias_ids);
+    const ids=[String(ticket.external_object_id ?? ""),...(Array.isArray(aliases) ? aliases.map(String) : [])];
+    // A merge into a baseline or released ID is ambiguous in either direction.
+    const merged=ids.some(other=>other!==ticketId && (before.has(other) || aside.has(other)));
+    const shown=ticket.connection_id===connectionId && ticket.project_id==null && ticket.request_id==null && Number(ticket.creating)===0 &&
+      ticket.sync_state==="staging" && client?.id && ticket.client_id===client.id && ticket.client_id===row.client_id &&
+      companyForLink(config,row,text(ticket.primary_company_id),ticket.client_id) &&
+      Array.isArray(flags) && Array.isArray(aliases) && aliases.includes(ticketId) && !!ticket.external_object_id &&
+      !flags.includes("ownership_changed") && !flags.includes("merged_collision") &&
+      Array.isArray(projects) && projects.map(String).includes(String(row.external_project_id)) && !merged;
+    meta[ticketId]=shown ? {subject:text(ticket.subject),stage:hubspotStageName(ticket.stage_id)} : {hidden:true};
+  }
+  return meta;
 }
 
 /** One HubSpot Project as its detail page shows it (design §11.7). */
@@ -239,12 +334,18 @@ export async function hubspotProjectDetail(actor:Actor,linkId:string,deps:Bindin
     // settled, or, for the last linked project, a write to the Project itself that was sent and is not settled.
     const projectWrite=all.length===1 && row.op_dispatched_ms!=null && row.op_state!=="applied";
     const unbindBlocked=(binding:RowDataPacket)=>Number(binding.ticket_count)>0 ? "HAS_TICKETS" as const : Number(binding.open_writes)>0 || projectWrite ? "OPEN_WRITES" as const : null;
-    let matchedClientId=project.clientId;
+    const clientId=project.binding==="unlinked" && !client ? null : project.clientId;
+    let matchedClientId=clientId;
     if(project.binding==="unlinked" && project.companyId) {
       const stored=new Map((await hsRows(c,psql.P51)).map(r=>[String(r.company_id),{kind:String(r.kind),clientId:r.client_id==null ? null : String(r.client_id)}]));
-      matchedClientId=companySetting(project.companyId,config,stored).clientId;
+      const mapped=companySetting(project.companyId,config,stored).clientId;
+      matchedClientId=mapped && (await hsRows(c,psql.P99,mapped)).length ? mapped : null;
     }
-    return {project:{...project,matchedClientId},portalId:config.portalId,syncedThroughMs:syncedThrough(conn!),bindingModel:shared ? "shared" : "exclusive",bindingCount:all.length,hiddenBindingCount:all.length-mine.length,
+    // Round 10 (design §11.12.4–5): the projects of other PMs, read only, and the titles of the Tickets named here.
+    const summaries=shared ? bindingSummaries(await hsRows(c,psql.P119,id,id,id),actor.email) : null;
+    const addedIds=groups.unsettled ? [] : groups.added;
+    const ticketMeta=shared && !hide ? await ticketMetaOf(c,row,config,client,groups.baseline,addedIds) : {};
+    return {project:{...project,clientId,matchedClientId},portalId:config.portalId,syncedThroughMs:syncedThrough(conn!),bindingModel:shared ? "shared" : "exclusive",bindingCount:all.length,hiddenBindingCount:all.length-mine.length,
       // The staged queue in the workspace summary is capped. Its absence cannot block a review here.
       ...(project.syncState==="pending_review" && !hide && (!shared || mine.length)
         ? {reviewChanges:projectReviewChanges(row.conflict_snapshot_json)} : {}),
@@ -254,7 +355,8 @@ export async function hubspotProjectDetail(actor:Actor,linkId:string,deps:Bindin
         ticketCandidates:Number(binding.candidate_count),unbindBlocked:unbindBlocked(binding)})),
       ticketSummary:{total:groups.ticketIds.length,linked:groups.linked.length,elsewhere:groups.elsewhere.length,baseline:groups.baseline.length,added:groups.added.length,
         // While a create is unsettled a new Ticket may be another PM's: it is counted, and named once that is known.
-        released:groups.released.length,unsettled:groups.unsettled,baselineTicketIds:groups.baseline,addedTicketIds:groups.unsettled ? [] : groups.added},
+        released:groups.released.length,unsettled:groups.unsettled,baselineTicketIds:groups.baseline,addedTicketIds:addedIds},
+      otherBindings:summaries?.others ?? [],otherBindingTotal:summaries?.otherTotal ?? 0,videoCounts:summaries?.videos ?? {},ticketMeta,
       tickets:groups.links.filter(link=>own.has(String(link.project_id))).map(link=>({ticketId:String(link.external_object_id),projectId:String(link.project_id),
         languageProjectId:link.language_project_id==null ? null : String(link.language_project_id),syncState:String(link.sync_state) as HubSpotSyncState})),
       actions:blocked ? [] : ["bind"],bindBlocked:blocked};

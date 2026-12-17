@@ -1,4 +1,4 @@
-import { hubspotProjectStageIds as stages, hubspotStageIds, hubspotTicketOverflowFlag } from "../lib/hubspot-contract.ts";
+import { hubspotProjectBusinessLines, hubspotProjectStageIds as stages, hubspotStageIds, hubspotTicketOverflowFlag } from "../lib/hubspot-contract.ts";
 
 /** Fixed statement texts for Project links. Kept apart from the 0014 registry, whose coverage is asserted statement by statement. */
 /** An unlinked Project with nothing left to do in AIGC: cancelled or completed in HubSpot, archived, or gone (the Project
@@ -59,18 +59,58 @@ const ticketStats = `(SELECT JSON_OBJECT(
   WHERE b.id=l.id) AS ticket_stats,`;
 // The stored mappings include environment imports. Resolve before pagination and keep the existing queue
 // predicates on a single row source. Never match a customer by a company still under ownership review.
-const waitingRows = "SELECT l.*," + ticketStats + `0 AS binding_count,0 AS own_count FROM (
-  SELECT w.*,c.name AS client_name FROM hubspot_project_links w
+const waitingSource = `(
+  SELECT w.*,c.name AS client_name,(m.company_id IS NULL OR c.id IS NOT NULL) AS mapping_available FROM hubspot_project_links w
   LEFT JOIN hubspot_company_clients m ON m.connection_id=w.connection_id AND m.kind='customer'
     AND NOT JSON_CONTAINS(w.intake_flags_json,'"ownership_changed"')
     AND m.company_id=JSON_UNQUOTE(JSON_EXTRACT(w.raw_snapshot_json,'$.primaryCompanyId')) COLLATE utf8mb4_0900_bin
   LEFT JOIN clients c ON c.id=m.client_id AND c.deleted_at IS NULL AND c.status<>'Disabled'
     AND NOT EXISTS (SELECT 1 FROM business_deletion_locks d WHERE d.scope_id=CONCAT('customer:',c.id))
-) l WHERE `;
+) l`;
+const waitingRows = "SELECT l.*," + ticketStats + "0 AS binding_count,0 AS own_count FROM " + waitingSource + " WHERE ";
 const waitingName = "CONCAT_WS(' ', " + projectName + ",LOWER(l.client_name),IF(JSON_CONTAINS(l.intake_flags_json,'\"ownership_changed\"'),'',LOWER(JSON_UNQUOTE(JSON_EXTRACT(l.raw_snapshot_json,'$.primaryCompanyName')))))";
 const bindingCount = "(SELECT COUNT(*) FROM hubspot_project_bindings b JOIN projects bp ON bp.id=b.project_id AND bp.client_id=b.client_id AND bp.deleted_at IS NULL WHERE b.project_link_id=l.id AND b.connection_id=l.connection_id AND b.client_id=l.client_id AND l.binding_model='shared') AS binding_count";
 // HubSpot Projects an AIGC project of one customer could be linked to (P98, P110).
 const candidateRows = "SELECT l.*,(SELECT cl.name FROM clients cl WHERE cl.id=l.client_id) AS client_name," + bindingCount + ",0 AS own_count FROM hubspot_project_links l WHERE l.connection_id=? AND l.origin='hubspot' AND l.external_project_id IS NOT NULL AND ((l.binding_model='shared' AND l.client_id=?) OR (l.binding_model='exclusive' AND l.client_id IS NULL AND l.request_id IS NULL AND l.project_id IS NULL AND l.sync_state='staging' AND NOT " + closedInHubSpot + "))";
+// Round 10 (design §11.12.1–2): one definition of a ledger row's stage wherever the list filters or counts by it. After a
+// change of company nobody reviewed, HubSpot's stage is not shown (remoteHidden), so it is NULL here too: neither a filter
+// nor a count can then tell it.
+const visibleStage = "IF(JSON_CONTAINS(l.intake_flags_json,'\"ownership_changed\"'),NULL,JSON_UNQUOTE(JSON_EXTRACT(l.raw_snapshot_json,'$.properties.hs_pipeline_stage')) COLLATE utf8mb4_0900_bin)";
+const stageIn = (...names:(keyof typeof stages)[]) => visibleStage + " IN ('" + names.map(name=>stages[name]).join("','") + "')";
+const activeStage = stageIn("Planning","Execution","Review","On Hold"), completedStage = stageIn("Completed","Cancelled");
+// Parameters: the stage filter twice ('all', 'active' or 'completed'). A row of no known stage is only under 'all'.
+const stageFilter = " AND (?='all' OR IF(?='active'," + activeStage + "," + completedStage + "))";
+const jsonEmpty = (path:string) => "IFNULL(JSON_TYPE(JSON_EXTRACT(l.raw_snapshot_json,'" + path + "')) COLLATE utf8mb4_0900_bin='NULL' OR JSON_UNQUOTE(JSON_EXTRACT(l.raw_snapshot_json,'" + path + "')) COLLATE utf8mb4_0900_bin='',1)";
+// Design §11.12.2: an unlinked Project that could take a project as last synced (offered() in hubspot-api-binding-reads.ts,
+// with what the selector further asks: not on hold for a review, not over the Ticket limit, a primary company). Whether
+// this PM has a project to link is not asked (Q15). Parameter: the Project pipeline.
+const readyToLink = "(l.mapping_available AND l.sync_state='staging' AND l.origin='hubspot' AND NOT JSON_CONTAINS(l.intake_flags_json,'\"ownership_changed\"')" +
+  " AND NOT JSON_CONTAINS(l.intake_flags_json,'\"" + hubspotTicketOverflowFlag + "\"') AND " + stageIn("Planning","Execution","Review") +
+  " AND JSON_UNQUOTE(JSON_EXTRACT(l.raw_snapshot_json,'$.properties.hs_pipeline')) COLLATE utf8mb4_0900_bin=?" +
+  " AND JSON_UNQUOTE(JSON_EXTRACT(l.raw_snapshot_json,'$.properties.business_line')) COLLATE utf8mb4_0900_bin IN ('" + [...hubspotProjectBusinessLines].join("','") + "')" +
+  " AND " + jsonEmpty("$.properties.aigc_project_id") + " AND NOT " + jsonEmpty("$.primaryCompanyId") + ")";
+const linkedSearch = " AND (?='' OR l.external_project_id=? OR LOCATE(?," + projectName + ")>0 OR LOCATE(?,LOWER(cl.name))>0)";
+const waitingSearch = " AND (?='' OR l.external_project_id=? OR LOCATE(?," + waitingName + ")>0)";
+const linkedRows = "SELECT l.*," + ticketStats + "cl.name AS client_name," + bindingCount + ",(SELECT COUNT(*) FROM hubspot_project_bindings b JOIN projects p ON p.id=b.project_id AND p.client_id=b.client_id AND p.deleted_at IS NULL WHERE b.project_link_id=l.id AND b.connection_id=l.connection_id AND b.client_id=l.client_id AND l.binding_model='shared' AND p.project_owner_email=?) AS own_count FROM hubspot_project_links l JOIN clients cl ON cl.id=l.client_id AND cl.deleted_at IS NULL WHERE " + linkedView;
+// The rows of one page by their IDs (a JSON array), found by primary key: a JSON_CONTAINS test on each row of the connection
+// read every row (Codex R07; MySQL 8.4 plan, T10.8: 255 ms over 10,000 rows, 4 ms this way).
+const pageIds = " AND l.id IN (SELECT ids.id FROM JSON_TABLE(CAST(? AS JSON),'$[*]' COLUMNS (id VARCHAR(255) COLLATE utf8mb4_0900_bin PATH '$')) ids)";
+// Per view: every row, those of an active stage, of a closed stage (and, unlinked, those that could be linked now).
+const stageCounts = (prefix:string) => `COUNT(*) AS ${prefix},COUNT(CASE WHEN ${activeStage} THEN 1 END) AS ${prefix}_active,COUNT(CASE WHEN ${completedStage} THEN 1 END) AS ${prefix}_completed`;
+// Design §11.12.3: what the list and the detail show of the AIGC projects linked to one HubSpot Project, the projects of
+// other PMs included (read only). The videos and language versions are counted per project in one pass each, over the
+// projects in `scope` only, and never joined to each other (that would multiply the counts).
+const bindingSummary = (scope:string) => `SELECT p.id AS project_id,p.name,p.status,p.project_owner_email,acc.name AS owner_name,
+  EXISTS (SELECT 1 FROM business_deletion_locks d WHERE d.scope_id IN (CONCAT('project:',p.id),CONCAT('customer:',p.client_id))) AS locked,
+  IFNULL(v.video_count,0) AS video_count,IFNULL(lg.language_count,0) AS language_count,IFNULL(lg.delivered_count,0) AS delivered_count
+  FROM projects p
+  LEFT JOIN accounts acc ON acc.email=p.project_owner_email
+  LEFT JOIN (SELECT pv.project_id,COUNT(*) AS video_count FROM project_videos pv WHERE pv.project_id IN (${scope}) GROUP BY pv.project_id) v ON v.project_id=p.id
+  LEFT JOIN (SELECT lp.project_id,SUM(lp.status<>'已终止') AS language_count,SUM(lp.status IN ('已交付','已归档')) AS delivered_count
+    FROM language_projects lp WHERE lp.project_id IN (${scope}) GROUP BY lp.project_id) lg ON lg.project_id=p.id
+  WHERE p.deleted_at IS NULL AND p.id IN (${scope})`;
+// As P95: the projects linked to a shared HubSpot Project, of its customer and connection, not deleted.
+const sharedScope = "SELECT b.project_id FROM hubspot_project_bindings b JOIN hubspot_project_links hl ON hl.id=b.project_link_id AND hl.connection_id=b.connection_id AND hl.client_id=b.client_id AND hl.binding_model='shared' JOIN projects bp ON bp.id=b.project_id AND bp.client_id=b.client_id AND bp.deleted_at IS NULL WHERE b.project_link_id=?";
 export const hubspotProjectSql = {
   P108: `UPDATE hubspot_sync_jobs SET expected_revision=?,payload_json=JSON_SET(payload_json,'$.before',CAST(? AS JSON))
     WHERE link_id=? AND sequence_no=? AND idempotency_key=? AND expected_revision=? AND operation='note'
@@ -164,12 +204,42 @@ export const hubspotProjectSql = {
   P89: "SELECT sequence_no FROM hubspot_sync_jobs WHERE link_id=? AND dispatched_ms IS NOT NULL AND state IN ('running','uncertain') LIMIT 1",
   /** For how many language versions of a linked project a Ticket is due (design §7.1), as the detail page shows it. */
   P90: "SELECT COUNT(*) AS n FROM language_projects lp JOIN projects p ON p.id=lp.project_id AND p.deleted_at IS NULL WHERE lp.project_id=? AND " + projectRuns + " AND " + ticketDue,
-  // The pages of the three views (50 rows and one more, to know whether another page follows), and their counts.
-  // Parameters of the search: the term, the term as a Project ID, the lower-cased term (twice for the linked view).
-  P91: "SELECT l.*," + ticketStats + "cl.name AS client_name," + bindingCount + ",(SELECT COUNT(*) FROM hubspot_project_bindings b JOIN projects p ON p.id=b.project_id AND p.client_id=b.client_id AND p.deleted_at IS NULL WHERE b.project_link_id=l.id AND b.connection_id=l.connection_id AND b.client_id=l.client_id AND l.binding_model='shared' AND p.project_owner_email=?) AS own_count FROM hubspot_project_links l JOIN clients cl ON cl.id=l.client_id AND cl.deleted_at IS NULL WHERE " + linkedView + " AND (?='' OR l.external_project_id=? OR LOCATE(?," + projectName + ")>0 OR LOCATE(?,LOWER(cl.name))>0) ORDER BY l.remote_modified_ms DESC,l.id LIMIT 51 OFFSET ?",
-  P92: waitingRows + waitingQueue + " AND (?='' OR l.external_project_id=? OR LOCATE(?," + waitingName + ")>0) ORDER BY l.remote_modified_ms DESC,l.id LIMIT 51 OFFSET ?",
-  P93: waitingRows + dismissedQueue + " AND (?='' OR l.external_project_id=? OR LOCATE(?," + waitingName + ")>0) ORDER BY l.remote_modified_ms DESC,l.id LIMIT 51 OFFSET ?",
-  P94: "SELECT (SELECT COUNT(*) FROM hubspot_project_links l JOIN clients cl ON cl.id=l.client_id AND cl.deleted_at IS NULL WHERE " + linkedView + ") AS linked,(SELECT COUNT(*) FROM hubspot_project_links WHERE " + waitingQueue + ") AS unlinked,(SELECT COUNT(*) FROM hubspot_project_links WHERE " + dismissedQueue + ") AS dismissed",
+  // The pages of the views (50 rows and one more, to know whether another page follows), and their counts.
+  // Parameters of the search: the term, the term as a Project ID, the lower-cased term (twice for the linked view); then
+  // the stage filter (twice); for the unlinked view whether only the Projects that could be linked now are asked for, and
+  // the Project pipeline.
+  P91: linkedRows + linkedSearch + stageFilter + " ORDER BY l.remote_modified_ms DESC,l.id LIMIT 51 OFFSET ?",
+  P92: waitingRows + waitingQueue + waitingSearch + stageFilter + " AND (?='0' OR " + readyToLink + ") ORDER BY l.remote_modified_ms DESC,l.id LIMIT 51 OFFSET ?",
+  P93: waitingRows + dismissedQueue + waitingSearch + stageFilter + " ORDER BY l.remote_modified_ms DESC,l.id LIMIT 51 OFFSET ?",
+  // Design §11.12.2: the rows of each view, of each view by stage, and the unlinked ones that could be linked now. Neither
+  // the search nor the stage filter changes them. Parameters: the connection, Deseret, the account (linked); the
+  // Project pipeline, the connection (unlinked); the connection (dismissed).
+  P94: "SELECT * FROM (SELECT " + stageCounts("linked") + " FROM hubspot_project_links l JOIN clients cl ON cl.id=l.client_id AND cl.deleted_at IS NULL WHERE " + linkedView + ") a" +
+    " CROSS JOIN (SELECT " + stageCounts("unlinked") + ",COUNT(CASE WHEN " + readyToLink + " THEN 1 END) AS ready FROM " + waitingSource + " WHERE " + waitingQueue + ") b" +
+    " CROSS JOIN (SELECT " + stageCounts("dismissed") + " FROM hubspot_project_links l WHERE " + dismissedQueue + ") c",
+  // Design §11.12.1, the "All" view: the linked and the unlinked rows of one page, chosen by ID before anything is counted
+  // for them (no row is in both: a linked row has a customer or a project, an unlinked one neither). P117 and P118 then read
+  // those rows; the caller keeps this order. Parameters: as P91 without the account of own_count, then as P92 without the
+  // ready filter, then the offset.
+  P116: "SELECT u.seg,u.id FROM (SELECT 'linked' AS seg,l.id,l.remote_modified_ms FROM hubspot_project_links l JOIN clients cl ON cl.id=l.client_id AND cl.deleted_at IS NULL WHERE " + linkedView + linkedSearch + stageFilter +
+    " UNION ALL SELECT 'unlinked' AS seg,l.id,l.remote_modified_ms FROM " + waitingSource + " WHERE " + waitingQueue + waitingSearch + stageFilter + ") u ORDER BY u.remote_modified_ms DESC,u.id LIMIT 51 OFFSET ?",
+  P117: linkedRows + pageIds,
+  P118: waitingRows + waitingQueue + pageIds,
+  // Design §11.12.3: the projects linked to a shared HubSpot Project (the link's ID three times), and the one project of a
+  // one-to-one link (its ID three times).
+  P119: bindingSummary(sharedScope),
+  P120: bindingSummary("SELECT ?"),
+  // Design §11.12.5: what the detail shows of each Ticket it names (baseline and added ones only), by the very ID it names:
+  // the Ticket link that ID belongs to on this connection, whatever ID the link is known by now. The caller decides whether
+  // it may be shown; nothing here filters by owner, and the IDs the Ticket answers to are only compared, never returned.
+  P121: `SELECT t.ticket_id,o.connection_id,o.client_id,o.project_id,o.request_id,o.sync_state,o.intake_flags_json,o.external_object_id,
+    JSON_UNQUOTE(JSON_EXTRACT(o.raw_snapshot_json,'$.primaryCompanyId')) AS primary_company_id,
+    JSON_UNQUOTE(JSON_EXTRACT(o.raw_snapshot_json,'$.properties.subject')) AS subject,JSON_UNQUOTE(JSON_EXTRACT(o.raw_snapshot_json,'$.properties.hs_pipeline_stage')) AS stage_id,
+    JSON_EXTRACT(o.raw_snapshot_json,'$.projectIds') AS project_ids,(SELECT JSON_ARRAYAGG(x.external_object_id) FROM hubspot_object_aliases x WHERE x.link_id=o.id) AS alias_ids,
+    EXISTS (SELECT 1 FROM hubspot_sync_jobs j WHERE j.link_id=o.id AND j.operation='create' AND j.state IN ('pending','retry','running','uncertain')) AS creating
+    FROM JSON_TABLE(?,'$[*]' COLUMNS (ticket_id VARCHAR(255) PATH '$')) t
+    JOIN hubspot_object_aliases a ON a.__uq_alias=UNHEX(SHA2(CAST(JSON_ARRAY(?,'ticket',t.ticket_id) AS CHAR CHARACTER SET utf8mb4),256))
+    JOIN hubspot_object_links o ON o.id=a.link_id`,
   /** The AIGC projects linked to one HubSpot Project, with what the detail page shows of each. The caller lists only the
    * projects its account manages and counts the rest. */
   P95: "SELECT b.project_id,b.auto_ticket,b.revision,b.bound_at,p.name,p.status,p.project_owner_email,EXISTS (SELECT 1 FROM business_deletion_locks d WHERE d.scope_id=CONCAT('project:',p.id)) AS locked,(SELECT COUNT(*) FROM language_projects lp WHERE lp.project_id=p.id AND lp.status<>'已终止') AS language_count,(SELECT COUNT(*) FROM language_projects lp WHERE lp.project_id=p.id AND lp.status IN ('已交付','已归档')) AS delivered_count,(SELECT COUNT(*) FROM hubspot_object_links o WHERE o.project_id=p.id AND o.external_object_id IS NOT NULL) AS ticket_count," + terminatedOpenTickets + ",(SELECT COUNT(*) FROM language_projects lp WHERE lp.project_id=p.id AND " + projectRuns + " AND " + ticketDue + ") AS candidate_count,(SELECT COUNT(*) FROM hubspot_sync_jobs j JOIN hubspot_object_links o ON o.id=j.link_id WHERE o.project_id=p.id AND j.dispatched_ms IS NOT NULL AND j.state IN ('running','uncertain')) AS open_writes FROM hubspot_project_bindings b JOIN hubspot_project_links hl ON hl.id=b.project_link_id AND hl.connection_id=b.connection_id AND hl.client_id=b.client_id AND hl.binding_model='shared' JOIN projects p ON p.id=b.project_id AND p.client_id=b.client_id AND p.deleted_at IS NULL WHERE b.project_link_id=? ORDER BY b.project_id",

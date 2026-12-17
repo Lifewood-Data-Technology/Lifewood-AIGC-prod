@@ -27,7 +27,10 @@ const suite=mode=>withHubSpotHarness(async h=>{
  const spring=crm.seedProject({id:'930000005',name:'Aurora spring campaign',stage:'Planning'});
  const now=new Date().toISOString();
  await insertInto(h.db,'clients',{id:'hs-client-2',name:'Nimbus Media',owner_email:email('sales'),status:'Active',revision:1});
- // A second project manager, who may link as well (cross-PM check).
+ // A PM with no bind permission, and one who may link.
+ await insertInto(h.db,'accounts',{id:'hs-pm3',email:email('pm3'),name:'Aurora pm3',initials:'P3',access_group:'project',status:'active',must_change_password:0,management_revision:1});
+ await h.db.execute('INSERT INTO account_credentials(email,password_hash,password_salt,iterations,updated_at) SELECT ?,password_hash,password_salt,iterations,updated_at FROM account_credentials WHERE email=?',[email('pm3'),email('pm')]);
+ await insertInto(h.db,'account_permissions',{id:'uat-pm3-bind',account_email:email('pm3'),permission_key:'integrations.hubspot.bind',allowed:0,updated_by:email('admin'),updated_at:now});
  await insertInto(h.db,'accounts',{id:'hs-pm2',email:email('pm2'),name:'Aurora pm2',initials:'P2',access_group:'project',status:'active',must_change_password:0,management_revision:1});
  await h.db.execute('INSERT INTO account_credentials(email,password_hash,password_salt,iterations,updated_at) SELECT ?,password_hash,password_salt,iterations,updated_at FROM account_credentials WHERE email=?',[email('pm2'),email('pm')]);
  await insertInto(h.db,'account_permissions',{id:'uat-pm2-bind',account_email:email('pm2'),permission_key:'integrations.hubspot.bind',allowed:1,updated_by:email('admin'),updated_at:now});
@@ -208,7 +211,7 @@ const suite=mode=>withHubSpotHarness(async h=>{
    assert.deepEqual([own(mine,films.id),own(other,theirs.projectId)],[ids(mineTickets),ids(theirTickets)]);
    for(const [who,summary,foreign] of [['pm',mine,[theirs.projectId,...ids(theirTickets)]],['pm2',other,[films.id,...ids(mineTickets)]]])
     for(const id of foreign)assert.equal(JSON.stringify(summary).includes(id),false,`${who} is not told of the other PM's ${id} (${where(summary,id).join(', ')})`);
-   // Neither the HubSpot Project's page data nor the candidates name them either; the other's project is only counted.
+   // The shared detail names the other project only in the read-only summary. Ticket details remain private.
    for(const [who,send,foreign,mineHere] of [['pm',path=>pm.evaluate(async url=>{const response=await fetch(url,{headers:{'x-lifewood-tab':sessionStorage.getItem('lifewood-tab-proof-v2')??''}});return {status:response.status,body:await response.json()};},path),[theirs.projectId,...ids(theirTickets)],films.id],
      ['pm2',async path=>{const response=await actors.pm2.send(path);return {status:response.status,body:await response.json()};},[films.id,...ids(mineTickets)],theirs.projectId]]) {
     const {status:detailStatus,body:detail}=await send(api+'/'+offer.id),{status:listStatus,body:list}=await send(api+'/candidates?clientId=hs-client');
@@ -217,13 +220,18 @@ const suite=mode=>withHubSpotHarness(async h=>{
     const target=list.candidates.find(candidate=>candidate.id===offer.id);
     assert.deepEqual([target?.binding,target?.bindingCount,'ticketIds' in (target??{}),'baselineDigest' in (target??{})],['shared',2,false,false],who+': the candidates list the shared Project, with no Tickets to confirm');
     assert.deepEqual([detail.bindingCount,detail.hiddenBindingCount,(detail.visibleBindings??[]).map(b=>b.projectId)],[2,1,[mineHere]],who+': the HubSpot Project page '+JSON.stringify(detail).slice(0,300));
-    for(const id of foreign)assert.equal(JSON.stringify([detail,list]).includes(id),false,`${who}: the HubSpot Project page and the candidates do not name ${id}`);
+    const {otherBindings,...privateDetail}=detail;
+    assert.deepEqual(otherBindings.map(b=>b.projectId),[foreign[0]]);
+    // Design §11.13: the detail no longer reads the language versions' Tickets (they are on the project's own page).
+    assert.equal('languageTickets' in detail,false);
+    for(const id of foreign)assert.equal(JSON.stringify([privateDetail,list]).includes(id),false,who+' private data: '+id);
+    for(const id of foreign.slice(1))assert.equal(JSON.stringify(otherBindings).includes(id),false);
    }
    // Sales signs off both projects and sees the Tickets of both, as for any project it signs off.
    assert.deepEqual([...own(sales,films.id),...own(sales,theirs.projectId)].sort(),[...ids(mineTickets),...ids(theirTickets)].sort());
    assert.equal(await salesPage.locator('.hs-pl-field, .pm-hubspot-line').count(),0);
    assert.deepEqual(errors,[],'Browser JS exceptions');assert.equal(external.length,0,'Browser attempted an unexpected external request');
-   h.check('two PMs each have Tickets under one HubSpot Project: each is given their own, and neither the other\'s project nor its Tickets');
+   h.check('two PMs each have Tickets under one HubSpot Project: each sees only their own Ticket details');
    return;
   }
   h.step('the field waits for a customer');
@@ -642,6 +650,12 @@ const suite=mode=>withHubSpotHarness(async h=>{
   assert.deepEqual(h.report.handMadeTicketsInIntakeQueue,{pm:7,pm2:7,sales:0});
   assert.equal(shared(editor),undefined,'An editor sees no HubSpot Project');
   for(const path of [api+'/candidates?clientId=hs-client',api+'/'+offer.id])assert.equal((await actors.editor.send(path)).status,403);
+  const summariesPath=api+'/'+offer.id+'/summary-bindings';
+  assert.equal((await actors.pm2.send(summariesPath)).status,200);
+  for(const role of ['pm3','editor','qc','admin','outsider']){
+   const denied=await (actors[role]??await h.login(role)).send(summariesPath);
+   assert.equal(denied.status,403,role);
+  }
   // The list shows the other PM's project, as it always did. R6.5: which HubSpot Project it belongs to is not told,
   // so its row says nothing about HubSpot (not "未关联", which would be false), and 「未关联」 does not list it.
   await listRow(pm,'Aurora second PM').waitFor({timeout:30000});
@@ -662,7 +676,19 @@ const suite=mode=>withHubSpotHarness(async h=>{
   // The list counts every AIGC project linked to it (four of this PM, one of the other PM): numbers only, names on the detail.
   const packageCells=projectsPage.locator('.hs-ledger-row',{hasText:'Aurora package B'}).locator('td');
   assert.deepEqual([(await packageCells.nth(5).innerText()).trim(),(await packageCells.nth(6).innerText()).trim()],['5','0 / 7'],'AIGC projects and Tickets (closed / total)');
+  // Round 10 (R6.5, Q16/Q17): the row opens in place; the other PM's project is named, read only, with its owner's name and no email.
+  const expand7b=projectsPage.locator('.hs-ledger-row',{hasText:'Aurora package B'}).locator('.hs-expand-btn');
+  await expand7b.click();
+  const cards7b=pm.locator('#'+await expand7b.getAttribute('aria-controls'));
+  // Design §11.13: at most three, the PM's own first; the rest, the other PM's included, are on the detail.
+  await cards7b.locator('.hs-bind-card').first().waitFor({timeout:30000});
+  assert.equal(await cards7b.locator('.hs-bind-card').count(),3,'Three projects previewed');
+  assert.equal(await cards7b.locator('.hs-bind-card',{hasText:'我负责'}).count(),3,'Own projects first');
+  assert.doesNotMatch(await cards7b.innerText(),/@|Aurora second PM/,'Owners are never named by email; the other PM\'s project is on the detail');
+  assert.match(await cards7b.getByRole('button',{name:/查看全部 5 个/}).innerText(),/查看全部 5 个/,'The preview leads to all five');
+  assert.equal(new URL(pm.url()).searchParams.get('hsId'),null,'Opening a row stays on the list');
   await shot(pm,'7b-01-list-linked');
+  await expand7b.click();
   const search=projectsPage.locator('input[aria-label="搜索项目"]');
   await search.fill('package');await search.press('Enter');
   await eventually(async()=>new URL(pm.url()).search.includes('package'),'the search is kept in the address',15000);
@@ -670,11 +696,25 @@ const suite=mode=>withHubSpotHarness(async h=>{
   assert.equal(await pm.locator('.hs-ledger input[aria-label="搜索项目"]').inputValue(),'package','A reload keeps the search');
   await pm.locator('.hs-ledger .hs-ledger-row',{hasText:'Aurora package B'}).click();
   const detail=pm.locator('.hs-ledger');
-  await detail.getByText('已关联的 AIGC 项目').waitFor({timeout:30000});
-  const detailText=await detail.innerText();
-  assert.match(detailText,/另有 1 个项目由其他项目经理负责/,'The other PM\'s project is only counted');
-  assert.doesNotMatch(detailText,/Aurora second PM/,'The other PM\'s project is not named');
-  assert.match(detailText,/关联前已存在[\s\S]*本期不处理/,'The Tickets made before the first link are left alone');
+  // Design §11.13: the detail has two tabs, linked projects and Tickets to handle.
+  const tabs7b=detail.getByRole('tablist');await tabs7b.waitFor({timeout:30000});
+  await tabs7b.getByRole('tab',{name:/^关联项目/}).click();
+  const panel7b=detail.getByRole('tabpanel');
+  // R6.5: the other PM's project is named once, under "other managers", read only and without a link; its Tickets stay hidden.
+  const scope7b=panel7b.locator('.hs-scope-seg');
+  assert.match(await scope7b.innerText(),/我负责\s*\d+[\s\S]*其他负责人\s*1/,'Mine and the other managers\' projects apart');
+  assert.doesNotMatch(await detail.innerText(),/另有 1 个项目由其他项目经理负责|Aurora second PM/,'Not shown until asked for');
+  await scope7b.getByRole('button',{name:/其他负责人/}).click();
+  const otherRow7b=panel7b.locator('tr',{hasText:'Aurora second PM'});
+  assert.match(await otherRow7b.innerText(),/Aurora second PM[\s\S]*只读/,'Named, read only');
+  assert.doesNotMatch(await otherRow7b.innerText(),/@/,'Its owner is named, never by email');
+  assert.equal(await otherRow7b.locator('button, input, a').count(),0,'No actions or link on it');
+  await scope7b.getByRole('button',{name:/我负责/}).click();
+  assert.equal(await panel7b.locator('.hs-expand-btn').count(),0,'No third layer: the project\'s own page has its Tickets');
+  await tabs7b.getByRole('tab',{name:/^待处理工单/}).click();
+  await panel7b.getByRole('button',{name:/^关联前已有/}).click();
+  assert.match(await panel7b.innerText(),/本期不处理/,'The Tickets made before the first link are left alone');
+  await tabs7b.getByRole('tab',{name:/^关联项目/}).click();
   assert.equal(await detail.getByRole('button',{name:/结项/}).count(),0,'No close-out here: that is round 8');
   await shot(pm,'7b-02-detail');
   // Link one more of the PM's projects of this customer through the multi-select dialog.
@@ -693,8 +733,9 @@ const suite=mode=>withHubSpotHarness(async h=>{
   await pm.getByRole('button',{name:'撤销'}).waitFor({timeout:30000});
   await eventually(async()=>(await bindingOf(unknownProject.id))?.auto_ticket===0,'automatic Tickets off',30000);
   await shot(pm,'7b-04-auto-ticket-off-undo');
-  // Unlink it again: confirmed first.
-  await row7b.getByRole('button',{name:'解除关联'}).click();
+  // Unlink it again, from the row's menu: confirmed first.
+  await row7b.getByRole('button',{name:'更多'}).click();
+  await pm.getByRole('menuitem',{name:'解除关联'}).click();
   await pm.getByRole('button',{name:'确认解除关联'}).waitFor({timeout:15000});
   await shot(pm,'7b-05-unlink-confirm');
   await pm.getByRole('button',{name:'确认解除关联'}).click();
@@ -714,7 +755,7 @@ const suite=mode=>withHubSpotHarness(async h=>{
   await pm.locator('.hs-ledger .hs-ledger-row',{hasText:'Aurora spring campaign'}).waitFor({timeout:30000});
   await shot(pm,'7b-06-ignored');
   await pm.locator('.hs-ledger .hs-ledger-row',{hasText:'Aurora spring campaign'}).getByRole('button',{name:'恢复'}).click();
-  await pm.locator('.hs-ledger').getByText('已恢复到未关联列表。').waitFor({timeout:30000});
+  await pm.locator('.hs-ledger').getByText('已恢复到未关联列表，对所有项目经理生效。',{exact:true}).waitFor({timeout:30000});
   // The old queue is gone in ledger mode.
   await nav(pm,'/?view=projects&section=intake');
   assert.equal(await pm.getByRole('button',{name:/HubSpot 待补齐/}).count(),0,'No 「HubSpot 待补齐」 in ledger mode');
@@ -727,12 +768,12 @@ const suite=mode=>withHubSpotHarness(async h=>{
   await pm.setViewportSize({width:390,height:844});
   await shot(pm,'7b-07-en-dark-narrow-list');
   await pm.locator('.hs-ledger .hs-ledger-row',{hasText:'Aurora package B'}).click();
-  await pm.locator('.hs-ledger').getByText('Linked AIGC projects').waitFor({timeout:30000});
+  await pm.locator('.hs-ledger').getByRole('tab',{name:/^Linked projects/}).waitFor({timeout:30000});
   assert.doesNotMatch(await pm.locator('.hs-ledger').innerText(),/[一-鿿]/,'No Chinese left in the English detail');
   await shot(pm,'7b-08-en-dark-narrow-detail');
   await pm.setViewportSize({width:1440,height:900});
   await pm.locator('button.language-button').click();await pm.getByRole('button',{name:/切换明暗主题|Toggle theme/}).click();
-  h.check('the HubSpot Projects page: views, search kept in the address, detail with the other PM only counted, multi-select link, automatic Tickets off with undo, unlink, ignore and restore, no old queue, English, dark and narrow');
+  h.check('the HubSpot Projects page: views, rows opened in place, search kept in the address, detail with the other PM named read only, multi-select link, automatic Tickets off with undo, unlink, ignore and restore, no old queue, English, dark and narrow');
 
   assert.deepEqual(errors,[],'Browser JS exceptions');assert.equal(external.length,0,'Browser attempted an unexpected external request');
   assert.equal(h.fake.writes.length,0,'Nothing was written to HubSpot');

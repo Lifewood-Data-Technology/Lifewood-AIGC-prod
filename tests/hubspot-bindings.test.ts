@@ -8,10 +8,10 @@ import {HUBSPOT_WAKE_DELAY_MS,setHubSpotOutboundWaker,type HubSpotConfig} from "
 import {hubspotProjectSql as psql,safeProject,type HubSpotProject} from "../db/hubspot-project.ts";
 import {bindProjects as bindRaw,baselineDigest,setProjectAutoTicket,projectLinkState,unbindProject,HubSpotBindRefused,openLinkOperation,settleLinkOperation,linkOperationOf} from "../db/hubspot-api-bindings.ts";
 import {linkOperationSql as osql,linkOperationTtlMs,projectsDigest} from "../db/hubspot-link-operations.ts";
-import {hubspotProjectDetail,hubspotProjectList,ingestProjectById,projectCandidates} from "../db/hubspot-api-binding-reads.ts";
+import {hubspotProjectDetail,hubspotProjectList,ingestProjectById,projectBindingSummaries,projectCandidates} from "../db/hubspot-api-binding-reads.ts";
 import {releaseExistingTickets} from "../db/hubspot-api-project.ts";
 import {readHubSpotConfig} from "../runtime/hubspot-transport.ts";
-import {hubspotProjectPipelineId,hubspotProjectStageIds} from "../lib/hubspot-contract.ts";
+import {hubspotProjectPipelineId,hubspotProjectStageIds,hubspotStageIds} from "../lib/hubspot-contract.ts";
 
 type Row=Record<string,unknown>;
 const config:HubSpotConfig={portalId:"700",pipelineId:"31",timeZone:"Asia/Shanghai",companyClients:{"22":"client","30":"other"},ownerEmails:{"91":"sales"},
@@ -39,13 +39,15 @@ interface State {links:Row[];bindings:Row[];projects:Row[];clients:Row[];deseret
    * what a link writes compare whole). */
   ops:Row[];opWrites:string[];
   /** The list statements are checked on real MySQL; here they answer with these rows and record what they were asked. */
-  listRows:Row[];listAsked:[string,unknown[]][];counts:Row}
+  listRows:Row[];listAsked:[string,unknown[]][];counts:Row;
+  /** Round 10: project_videos rows, and the names of accounts by e-mail. */
+  videos:Row[];owners:Record<string,string>}
 /** In-memory stand-in for the statements the link API uses. Unknown statements fail loudly; a ledger row is held to the shape
  * rule of ck_hs_project_model (migration 0020) after every change. */
 function fakeDb(patch:Partial<State>={}) {
   const s:State={links:[],bindings:[],projects:[],clients:[{id:"client",owner_email:"sales",status:"Active"},{id:"other",owner_email:"sales",status:"Active"}],deseret:[],tickets:[],
     jobs:[],aliases:[],companies:[],languages:[],requests:[],locks:[],audits:[],writes:[],trace:[],mode:"controlled_bidirectional",listRows:[],listAsked:[],counts:{linked:0,unlinked:0,dismissed:0},
-    ops:[],opWrites:[],...patch};
+    ops:[],opWrites:[],videos:[],owners:{},...patch};
   // As in P98: while a change of company waits for a review (ownership_changed) the name is not searched by.
   const nameOf=(l:Row)=>String(l.intake_flags_json ?? "").includes('"ownership_changed"') ? "" : String(JSON.parse(String(l.raw_snapshot_json)).properties?.hs_name ?? "").toLowerCase();
   const counted=(l:Row)=>({...l,client_name:s.clients.find(client=>client.id===l.client_id)?.name ?? null,binding_count:s.bindings.filter(b=>b.project_link_id===l.id).length,own_count:0});
@@ -126,7 +128,7 @@ function fakeDb(patch:Partial<State>={}) {
       if(statement===sql.J12) return [s.jobs.filter(j=>j.link_id===args[0] && Number(j.sequence_no)>Number(args[1]) && !["applied","superseded","blocked","not_applied"].includes(String(j.state))).slice(0,1).map(j=>({sequence_no:j.sequence_no}))];
       if(statement===psql.P01) return copy(s.links.filter(l=>l.connection_id===args[0] && l.external_project_id===args[1]));
       if(statement===psql.P51) return copy(s.companies);
-      if(statement===psql.P99) return [s.clients.filter(client=>client.id===args[0] && client.status!=="Disabled" && !s.locks.includes("customer:"+client.id)).map(client=>({id:client.id,name:client.name ?? null}))];
+      if(statement===psql.P99) return [s.clients.filter(client=>client.id===args[0] && !client.deleted_at && client.status!=="Disabled" && !s.locks.includes("customer:"+client.id)).map(client=>({id:client.id,name:client.name ?? null}))];
       if(statement===psql.P98) return [s.links.filter(l=>l.origin==="hubspot" && ((l.binding_model==="shared" && l.client_id===args[1]) ||
         (l.binding_model==="exclusive" && !l.client_id && !l.request_id && !l.project_id && l.sync_state==="staging")) &&
         (args[2]==="" || l.external_project_id===args[3] || nameOf(l).includes(String(args[4])))).sort((a,b)=>Number(b.binding_model==="shared")-Number(a.binding_model==="shared"))
@@ -135,6 +137,26 @@ function fakeDb(patch:Partial<State>={}) {
         (l.binding_model==="exclusive" && !l.client_id && !l.request_id && !l.project_id && l.sync_state==="staging")) && l.connection_id===args[2] && l.external_project_id===args[3]).slice(0,1).map(counted)];
       if(statement===psql.P91 || statement===psql.P92 || statement===psql.P93) {s.listAsked.push([statement,args]);return copy(s.listRows);}
       if(statement===psql.P94) return [[s.counts]];
+      // Round 10: the "All" view chooses its page by ID (P116), then reads those rows (P117 linked, P118 unlinked).
+      if(statement===psql.P116) {s.listAsked.push([statement,args]);return [s.listRows.map(row=>({seg:row.binding_model==="shared" || row.project_id || row.request_id ? "linked" : "unlinked",id:row.id}))];}
+      if(statement===psql.P117 || statement===psql.P118) {s.listAsked.push([statement,args]);const ids=JSON.parse(String(args.at(-1))) as string[];return copy(s.listRows.filter(row=>ids.includes(String(row.id))).reverse());}
+      if(statement===psql.P119 || statement===psql.P120) {
+        const ids=statement===psql.P119 ? s.bindings.filter(b=>b.project_link_id===args[0]).map(b=>b.project_id) : [args[0]];
+        return [s.projects.filter(p=>ids.includes(p.id) && !p.deleted_at).map(p=>({project_id:p.id,name:p.name,status:p.status,project_owner_email:p.project_owner_email,
+          owner_name:s.owners[String(p.project_owner_email)] ?? null,locked:s.locks.includes("project:"+p.id) || s.locks.includes("customer:"+p.client_id) ? 1 : 0,
+          video_count:s.videos.filter(v=>v.project_id===p.id).length,language_count:String(s.languages.filter(l=>l.project_id===p.id && l.status!=="已终止").length),
+          delivered_count:String(s.languages.filter(l=>l.project_id===p.id && ["已交付","已归档"].includes(String(l.status))).length)}))];
+      }
+      // As P121: the Ticket link each ID belongs to on this connection (by any ID it answers to), with its snapshot.
+      if(statement===psql.P121) return [(JSON.parse(String(args[0])) as string[]).flatMap(ticketId=>{
+        const linkId=s.aliases.find(a=>a.external_object_id===ticketId)?.link_id,t=s.tickets.find(row=>row.id===linkId);
+        if(!t) return [];
+        const raw=JSON.parse(String(t.raw_snapshot_json ?? "{}"));
+        return [{ticket_id:ticketId,primary_company_id:raw.primaryCompanyId,connection_id:t.connection_id,client_id:t.client_id,project_id:t.project_id,request_id:t.request_id,sync_state:t.sync_state,
+          intake_flags_json:t.intake_flags_json ?? "[]",external_object_id:t.external_object_id,subject:raw.properties?.subject ?? null,stage_id:raw.properties?.hs_pipeline_stage ?? null,
+          project_ids:raw.projectIds===undefined ? null : JSON.stringify(raw.projectIds),alias_ids:JSON.stringify(s.aliases.filter(a=>a.link_id===t.id).map(a=>a.external_object_id)),
+          creating:s.jobs.some(j=>j.link_id===t.id && j.operation==="create" && ["pending","retry","running","uncertain"].includes(String(j.state))) ? 1 : 0}];
+      })];
       if(statement===psql.P95) return [s.bindings.filter(b=>b.project_link_id===args[0]).map(b=>({b,p:s.projects.find(project=>project.id===b.project_id && !project.deleted_at)})).filter(row=>row.p).map(({b,p})=>({
         project_id:b.project_id,auto_ticket:b.auto_ticket,revision:b.revision,bound_at:b.bound_at,name:p!.name,status:p!.status,project_owner_email:p!.project_owner_email,
         locked:s.locks.includes("project:"+b.project_id) ? 1 : 0,language_count:s.languages.filter(l=>l.project_id===b.project_id && l.status!=="已终止").length,
@@ -700,12 +722,12 @@ test("a held shared snapshot cannot be used to release a ticket",async()=>{
 
 test("the list counts a direct project, but not a request, as one AIGC project",async()=>{
   const f=fakeDb({listRows:[unlinked({project_id:"p1",binding_count:0}),unlinked({request_id:"r1",binding_count:0})]});
-  assert.deepEqual((await hubspotProjectList(pm,{},deps(f))).rows.map(row=>row.bindingCount),[1,0]);
+  assert.deepEqual((await hubspotProjectList(pm,{view:"linked"},deps(f))).rows.map(row=>row.bindingCount),[1,0]);
 });
 
 test("a missing ticket snapshot is not proof of a missing AIGC origin key",async()=>{
   const f=fakeDb({listRows:[shared({ticket_stats:'{"closed":0,"known":0,"created":0,"nonAigc":0}'})]});
-  const {rows}=await hubspotProjectList(pm,{},deps(f));
+  const {rows}=await hubspotProjectList(pm,{view:"linked"},deps(f));
   assert.equal(rows[0].nonAigcCount,0);
   for(const statement of [psql.P91,psql.P92,psql.P93])assert.match(statement,/properties\.aigc_origin_key/);
 });
@@ -721,7 +743,7 @@ test("ticket counts collate JSON strings before comparing them with MySQL connec
 
 test("ledger page reads sync coverage, customer match and ticket counts without returning snapshots",async()=>{
   const f=fakeDb({links:[unlinked()],listRows:[shared({ticket_stats:'{"closed":1,"known":1,"nonAigc":1}'})]});
-  const detail=await hubspotProjectDetail(pm,"L",deps(f)), list=await hubspotProjectList(pm,{},deps(f));
+  const detail=await hubspotProjectDetail(pm,"L",deps(f)), list=await hubspotProjectList(pm,{view:"linked"},deps(f));
   assert.deepEqual([detail.portalId,detail.project.matchedClientId,detail.syncedThroughMs],["700","client",null]);
   assert.deepEqual([list.rows[0].closedTicketCount,list.rows[0].knownTicketCount,list.rows[0].nonAigcCount],[1,1,1]);
   assert.ok(!JSON.stringify(list).includes("raw_snapshot"));
@@ -760,30 +782,194 @@ test("both unlinked lists search the mapped customer as well as the snapshot com
     assert.match(statement,/LOWER\(l\.client_name\)/);
   }
   const f=fakeDb({listRows:[shared({intake_flags_json:'["ownership_changed"]',ticket_stats:'{"closed":1,"known":1,"created":1}'})]});
-  const {rows}=await hubspotProjectList(pm,{},deps(f));
+  const {rows}=await hubspotProjectList(pm,{view:"linked"},deps(f));
   assert.equal(rows[0].closedTicketCount,undefined);
 });
 
 test("the list asks for one view, one page and one search, and says whether another page follows",async()=>{
   const rows=Array.from({length:51},(_,i)=>({...shared({id:"R"+String(i).padStart(2,"0"),external_project_id:String(8000+i),raw_snapshot_json:snapshot(String(8000+i),"22",{},["1","2"])}),client_name:"Clinic",binding_count:3,own_count:1}));
   const f=fakeDb({listRows:rows,counts:{linked:"60",unlinked:"3",dismissed:"1"}});
-  const first=await hubspotProjectList(pm,{},deps(f));
-  assert.deepEqual([first.view,first.page,first.pageSize,first.hasMore,first.rows.length,first.counts,first.bindingEnabled],["linked",1,50,true,50,{linked:60,unlinked:3,dismissed:1},true]);
+  const first=await hubspotProjectList(pm,{view:"linked"},deps(f));
+  assert.deepEqual([first.view,first.page,first.pageSize,first.hasMore,first.rows.length,first.counts,first.bindingEnabled],["linked",1,50,true,50,{linked:60,unlinked:3,dismissed:1,views:{all:63,linked:60,unlinked:3,dismissed:1},stages:{all:60,active:0,completed:0},ready:0},true]);
   assert.deepEqual(first.rows[0],{id:"R00",externalProjectId:"8000",name:"Project 8000",stage:"Execution",serviceType:null,dueDate:"2026-12-20T00:00:00Z",ownerEmail:null,companyId:"22",companyName:null,
     clientId:"client",clientName:"Clinic",binding:"shared",aigcCreated:false,bindingCount:3,ownBindingCount:1,ticketCount:2,syncState:"synced",flags:[],revision:3,remoteModifiedMs:Date.parse(modified)});
   // Linked view: Projects AIGC made for Deseret only on request; own count and one-to-one links by this account.
-  assert.deepEqual(f.s.listAsked[0],[psql.P91,["pm@example.test","conn","0","pm@example.test","","","","","0"]]);
+  assert.deepEqual(f.s.listAsked[0],[psql.P91,["pm@example.test","conn","0","pm@example.test","","","","","all","all","0"]]);
   f.s.listRows=rows.slice(0,2);
   const second=await hubspotProjectList(pm,{view:"linked",q:" Clinic ",page:"3",deseret:"1"},deps(f,project(),{sharedBindingEnabled:false}));
   assert.deepEqual([second.page,second.hasMore,second.rows.length,second.bindingEnabled],[3,false,2,false]);
-  assert.deepEqual(f.s.listAsked[1],[psql.P91,["pm@example.test","conn","1","pm@example.test","Clinic","Clinic","clinic","clinic","100"]]);
+  assert.deepEqual(f.s.listAsked[1],[psql.P91,["pm@example.test","conn","1","pm@example.test","Clinic","Clinic","clinic","clinic","all","all","100"]]);
   await hubspotProjectList(pm,{view:"unlinked",q:"8001",page:2},deps(f));
   await hubspotProjectList(pm,{view:"dismissed"},deps(f));
-  assert.deepEqual(f.s.listAsked.slice(2),[[psql.P92,["conn","8001","8001","8001","50"]],[psql.P93,["conn","","","","0"]]]);
-  for(const query of [{view:"all"},{page:0},{page:"1.5"},{page:"x"},{q:"x".repeat(101)},{q:5},{deseret:"yes"}]) await assert.rejects(hubspotProjectList(pm,query as never,deps(f)),{status:422});
+  assert.deepEqual(f.s.listAsked.slice(2),[[psql.P92,["conn","8001","8001","8001","all","all","0",hubspotProjectPipelineId,"50"]],[psql.P93,["conn","","","","all","all","0"]]]);
+  for(const query of [{view:"everything"},{stage:"done"},{ready:"1"},{view:"linked",ready:"1"},{view:"unlinked",ready:"yes"},{page:0},{page:"1.5"},{page:"x"},{q:"x".repeat(101)},{q:5},{deseret:"yes"}]) await assert.rejects(hubspotProjectList(pm,query as never,deps(f)),{status:422});
   await assert.rejects(hubspotProjectList(sales,{},deps(f)),{status:403});
   const off=await hubspotProjectList(pm,{},deps(fakeDb({listRows:rows,mode:"off"})));
-  assert.deepEqual([off.rows,off.counts,off.hasMore],[[],{linked:0,unlinked:0,dismissed:0},false]);
+  assert.deepEqual([off.view,off.rows,off.counts,off.hasMore],["all",[],{linked:0,unlinked:0,dismissed:0,views:{all:0,linked:0,unlinked:0,dismissed:0},stages:{all:0,active:0,completed:0},ready:0},false]);
+});
+
+// Round 10 (design §11.12.1–2): the "All" view, the stage filter and the two layers of counts.
+const listCounts={linked:"5",linked_active:"3",linked_completed:"1",unlinked:"4",unlinked_active:"4",unlinked_completed:"0",ready:"2",dismissed:"1",dismissed_active:"0",dismissed_completed:"1"};
+test("the All view chooses its page by ID over linked and unlinked rows, keeps that order, and reads only those rows",async()=>{
+  const row=(id:string,linked:boolean)=>({...(linked ? shared({id,external_project_id:"8"+id}) : unlinked({id,external_project_id:"8"+id})),client_name:linked ? "Clinic" : null,binding_count:linked ? 2 : 0,own_count:linked ? 1 : 0});
+  const f=fakeDb({listRows:[row("A",true),row("B",false),row("C",true),row("D",false)],counts:listCounts});
+  const all=await hubspotProjectList(pm,{stage:"active",q:" Clinic "},deps(f));
+  assert.deepEqual([all.view,all.stage,all.ready,all.hasMore],["all","active",false,false]);
+  // P117 and P118 answer in another order; the page keeps the order P116 chose.
+  assert.deepEqual(all.rows.map(r=>[r.id,r.binding]),[["A","shared"],["B","unlinked"],["C","shared"],["D","unlinked"]]);
+  assert.deepEqual(f.s.listAsked.map(([statement,args])=>[statement===psql.P116 ? "P116" : statement===psql.P117 ? "P117" : "P118",args]),[
+    ["P116",["conn","0","pm@example.test","Clinic","Clinic","clinic","clinic","active","active","conn","Clinic","Clinic","clinic","active","active","0"]],
+    ["P117",["pm@example.test","conn","0","pm@example.test",'["A","C"]']],["P118",["conn",'["B","D"]']]]);
+  // Counts: of each view, and of each stage within the view asked for; neither the search nor the stage changes them.
+  assert.deepEqual(all.counts,{linked:5,unlinked:4,dismissed:1,views:{all:9,linked:5,unlinked:4,dismissed:1},stages:{all:9,active:7,completed:1},ready:2});
+  assert.deepEqual((await hubspotProjectList(pm,{view:"linked"},deps(f))).counts.stages,{all:5,active:3,completed:1});
+  assert.deepEqual((await hubspotProjectList(pm,{view:"dismissed",stage:"completed"},deps(f))).counts.stages,{all:1,active:0,completed:1});
+  // What could be linked is not offered while linking is switched off.
+  assert.equal((await hubspotProjectList(pm,{},deps(f,project(),{sharedBindingEnabled:false}))).counts.ready,0);
+  const disabled=await hubspotProjectList(pm,{view:"unlinked",ready:"1"},deps(f,project(),{sharedBindingEnabled:false}));
+  assert.deepEqual([disabled.counts.ready,disabled.counts.unlinked,disabled.rows,disabled.hasMore],[0,4,[],false]);
+  // The unlinked view asks for the Projects that could be linked now with the same condition as the count.
+  f.s.listAsked=[];
+  await hubspotProjectList(pm,{view:"unlinked",ready:"1"},deps(f));
+  assert.deepEqual(f.s.listAsked[0],[psql.P92,["conn","","","","all","all","1",hubspotProjectPipelineId,"0"]]);
+  // 51 rows chosen: 50 shown, and another page follows; nothing is read for the 51st.
+  const many=Array.from({length:51},(_,i)=>row("R"+String(i).padStart(2,"0"),i%2===0));
+  const g=fakeDb({listRows:many,counts:listCounts}),page=await hubspotProjectList(pm,{},deps(g));
+  assert.deepEqual([page.rows.length,page.hasMore],[50,true]);
+  assert.ok(!g.s.listAsked.slice(1).some(([,args])=>String(args.at(-1)).includes("R50")));
+});
+
+test("the stage of a Project whose company changed is not filtered or counted by, and what could be linked is decided as the selector does",()=>{
+  const hiddenStage="IF(JSON_CONTAINS(l.intake_flags_json,'\"ownership_changed\"'),NULL,JSON_UNQUOTE(JSON_EXTRACT(l.raw_snapshot_json,'$.properties.hs_pipeline_stage')) COLLATE utf8mb4_0900_bin)";
+  for(const [id,statement] of Object.entries({P91:psql.P91,P92:psql.P92,P93:psql.P93,P94:psql.P94,P116:psql.P116})) {
+    assert.ok(statement.includes(hiddenStage),id);
+    // No other reading of the Project's stage.
+    assert.equal(statement.split("l.raw_snapshot_json,'$.properties.hs_pipeline_stage'").length-1,statement.split(hiddenStage).length-1,id);
+  }
+  // One condition for the count and the filter: not on hold, not over the Ticket limit, an AIGC business line, the
+  // Project pipeline, not made by AIGC, a primary company.
+  const ready=psql.P92.slice(psql.P92.indexOf("(?='0' OR ")+10,psql.P92.lastIndexOf(") ORDER BY"));
+  assert.ok(psql.P94.includes("COUNT(CASE WHEN "+ready+" THEN 1 END) AS ready"));
+  for(const part of ["l.sync_state='staging'","remote_ticket_overflow","'$.properties.hs_pipeline')) COLLATE utf8mb4_0900_bin=?","IN ('AIGC','AEO / GEO')","$.properties.aigc_project_id","$.primaryCompanyId"])
+    assert.ok(ready.includes(part),part);
+  for(const statement of [psql.P92,psql.P94]){
+    assert.match(statement,/m\.company_id IS NULL OR c\.id IS NOT NULL/);
+    assert.match(statement,/c\.deleted_at IS NULL AND c\.status<>'Disabled'/);
+    assert.match(statement,/CONCAT\('customer:',c\.id\)/);
+  }
+  assert.ok(ready.includes("l.mapping_available"));
+  // The All view: the page is chosen before anything is counted for its rows, which are then read from a base row each.
+  const chooser=psql.P116.slice(0,psql.P116.indexOf(") u ORDER BY"));
+  assert.doesNotMatch(chooser,/ticket_stats|JSON_TABLE/);
+  for(const statement of [psql.P117,psql.P118]) assert.match(statement.replace(/\s+/g," "),/FROM hubspot_project_links b CROSS JOIN JSON_TABLE\(b\.raw_snapshot_json,/);
+});
+
+test("the expanded row lists the account's projects first, other PMs' read only by name, and nothing of their Tickets",async()=>{
+  const state=():Partial<State>=>({links:[shared(),unlinked({id:"M",external_project_id:"5002",project_id:"p8",client_id:"client",sync_state:"synced"}),
+      unlinked({id:"N",external_project_id:"5003",project_id:"p9",client_id:"client",sync_state:"synced"}),unlinked({id:"U",external_project_id:"5004"}),
+      unlinked({id:"Q",external_project_id:"5005",request_id:"r1",client_id:"client",sync_state:"synced"})],
+    bindings:[binding("p1"),binding("p3"),binding("p4"),binding("p5"),binding("p2")],
+    projects:[local("p1",{name:"Zeta"}),local("p2",{name:"Alpha"}),local("p3",{name:"Beta",project_owner_email:"other@example.test"}),local("p4",{name:"Gamma",project_owner_email:"gone@example.test"}),
+      local("p5",{project_owner_email:"other@example.test"}),local("p8"),local("p9",{project_owner_email:"other@example.test"})],
+    requests:[{id:"r1",client_id:"client",pm_email:null,sales_email:"sales"}],
+    languages:[{project_id:"p3",status:"进行中"},{project_id:"p3",status:"已交付"},{project_id:"p3",status:"已终止"}],videos:[{project_id:"p3"},{project_id:"p3"},{project_id:"p1"}],
+    owners:{"other@example.test":"Olivia","pm@example.test":"Pat"},locks:["project:p5"]});
+  const f=fakeDb(state()),summary=await projectBindingSummaries(pm,"L",deps(f));
+  assert.deepEqual(summary,{linkId:"L",lockedCount:1,total:4,truncated:false,
+    mine:[{projectId:"p2",name:"Alpha",status:"进行中",videoCount:0,languageCount:0,deliveredCount:0},{projectId:"p1",name:"Zeta",status:"进行中",videoCount:1,languageCount:0,deliveredCount:0}],
+    others:[{projectId:"p3",name:"Beta",status:"进行中",videoCount:2,languageCount:2,deliveredCount:1,ownerName:"Olivia"},
+      {projectId:"p4",name:"Gamma",status:"进行中",videoCount:0,languageCount:0,deliveredCount:0,ownerName:null}]});
+  // Never an e-mail, a switch, a revision or anything about Tickets.
+  assert.doesNotMatch(JSON.stringify(summary),/@|autoTicket|auto_ticket|revision|ticket/i);
+  // Q16 (2026-12-17): a PM with no project on the Project sees the projects of every PM on it.
+  const third={email:"third@example.test",role:"project" as const,guards:[]} as never;
+  const theirs=await projectBindingSummaries(third,"L",deps(f));
+  assert.deepEqual([theirs.mine,theirs.others.map(o=>[o.projectId,o.ownerName])],[[],[["p2","Pat"],["p3","Olivia"],["p4",null],["p1","Pat"]]]);
+  f.s.owners["other@example.test"]="  display@example.test ";
+  assert.equal((await projectBindingSummaries(pm,"L",deps(f))).others[0].ownerName,null);
+  assert.equal((await hubspotProjectDetail(pm,"L",deps(f))).otherBindings?.[0].ownerName,null);
+  // One-to-one: the PM's own shows that one project; another PM's does not exist for this account. A request or nothing: none.
+  assert.deepEqual((await projectBindingSummaries(pm,"M",deps(f))).mine.map(m=>m.projectId),["p8"]);
+  await assert.rejects(projectBindingSummaries(pm,"N",deps(f)),{status:404});
+  assert.deepEqual(await projectBindingSummaries(pm,"U",deps(f)),{linkId:"U",mine:[],others:[],lockedCount:0,total:0,truncated:false});
+  assert.deepEqual(await projectBindingSummaries(pm,"Q",deps(f)),{linkId:"Q",mine:[],others:[],lockedCount:0,total:0,truncated:false});
+  // Who may ask is who may open the detail.
+  await assert.rejects(projectBindingSummaries(sales,"L",deps(f)),{status:403});
+  await assert.rejects(projectBindingSummaries(pm,"nope",deps(f)),{status:404});
+  await assert.rejects(projectBindingSummaries(pm,"L",deps(fakeDb({...state(),locks:["customer:client"]}))),{status:404});
+  await assert.rejects(projectBindingSummaries(pm,"L",deps(fakeDb({...state(),mode:"off"}))),{status:404});
+  assert.deepEqual(f.s.writes,[]);
+  // At most 200, the account's own first.
+  const crowd=fakeDb({links:[shared()],bindings:Array.from({length:202},(_,i)=>binding("x"+String(i).padStart(3,"0"))),
+    projects:Array.from({length:202},(_,i)=>local("x"+String(i).padStart(3,"0"),{project_owner_email:i===201 ? "pm@example.test" : "other@example.test"}))});
+  const capped=await projectBindingSummaries(pm,"L",deps(crowd));
+  assert.deepEqual([capped.mine.length,capped.others.length,capped.total,capped.truncated,capped.mine[0].projectId],[1,199,202,true,"x201"]);
+});
+
+test("the detail names other PMs' projects read only, and the titles of baseline and added Tickets it may show",async()=>{
+  const snap=(subject:string,projectIds?:string[])=>JSON.stringify({primaryCompanyId:"22",properties:{subject,hs_pipeline_stage:hubspotStageIds["In Progress"]},...(projectIds ? {projectIds} : {})});
+  const free=(id:string,external:string,extra:Row={})=>ticket(id,"",{sync_state:"staging",client_id:"client",project_id:null,language_project_id:null,external_object_id:external,raw_snapshot_json:snap("Ticket "+external,["5001"]),...extra});
+  const state=():Partial<State>=>({
+    links:[shared({raw_snapshot_json:snapshot("5001","22",{},["9001","9002","9006","9007","9008","9009","9011","9012"]),baseline_ticket_ids:'["9001","9002"]',released_ticket_ids:'["9010"]'})],
+    bindings:[binding("p1"),binding("p3")],projects:[local("p1"),local("p3",{name:"Theirs",project_owner_email:"other@example.test"})],owners:{"other@example.test":"Olivia"},videos:[{project_id:"p1"}],
+    tickets:[free("t1","9001"),free("t6","9006"),free("t7","9007",{intake_flags_json:'["ownership_changed"]'}),free("t8","9008",{raw_snapshot_json:snap("No association")}),
+      free("t9","9009"),free("t11","9011",{client_id:"other"}),free("t12","9012",{raw_snapshot_json:snap("Elsewhere",["5999"])})],
+    // 9009 is, by another of its IDs, a Ticket a PM set aside.
+    aliases:[...[1,6,7,8,9,11,12].map(i=>({link_id:"t"+i,external_object_id:String(9000+i)})),{link_id:"t9",external_object_id:"9010"}]});
+  const f=fakeDb(state()),detail=await hubspotProjectDetail(pm,"L",deps(f));
+  assert.deepEqual([detail.otherBindings,detail.otherBindingTotal,detail.videoCounts,detail.hiddenBindingCount],
+    [[{projectId:"p3",name:"Theirs",status:"进行中",videoCount:0,languageCount:0,deliveredCount:0,ownerName:"Olivia"}],1,{p1:1},1]);
+  assert.deepEqual(detail.ticketSummary.baselineTicketIds,["9001","9002"]);
+  assert.deepEqual(detail.ticketSummary.addedTicketIds,["9006","9007","9008","9009","9011","9012"]);
+  // 9002 has no local snapshot and is not listed; the others are shown only after the checks a Ticket read is held to.
+  assert.deepEqual(detail.ticketMeta,{"9001":{subject:"Ticket 9001",stage:"In Progress"},"9006":{subject:"Ticket 9006",stage:"In Progress"},
+    "9007":{hidden:true},"9008":{hidden:true},"9009":{hidden:true},"9011":{hidden:true},"9012":{hidden:true}});
+  for(const patch of [{client_id:null},{client_id:"other"},{connection_id:"other"},{sync_state:"synced"},
+    {sync_state:"paused_scope_mismatch"},{sync_state:"paused_recycled"},{intake_flags_json:'["merged_collision"]'},
+    ...[null,"33"].map(primaryCompanyId=>({raw_snapshot_json:JSON.stringify({...JSON.parse(snap("Private",["5001"])),primaryCompanyId})}))]){
+    const bad=fakeDb(state());Object.assign(bad.s.tickets[0],patch);
+    assert.deepEqual((await hubspotProjectDetail(pm,"L",deps(bad,project(),{companyClients:{"22":"client","33":"client"}}))).ticketMeta?.["9001"],{hidden:true},JSON.stringify(patch));
+  }
+  for(const clients of [[],[{id:"client",status:"Disabled"}],[{id:"client",status:"Active",deleted_at:time}]]){
+    const bad=fakeDb({...state(),clients});
+    assert.deepEqual((await hubspotProjectDetail(pm,"L",deps(bad))).ticketMeta?.["9001"],{hidden:true});
+  }
+  const locked=fakeDb({...state(),locks:["customer:client"]});
+  await assert.rejects(hubspotProjectDetail(pm,"L",deps(locked)),{status:404});
+  const creating=fakeDb({...state(),jobs:[{operation:"create",link_id:"t1",state:"pending"}]});
+  assert.deepEqual((await hubspotProjectDetail(pm,"L",deps(creating))).ticketMeta?.["9001"],{hidden:true});
+  for(const id of ["9001","9006"])for(const other of ["9002","9010"])for(const primary of [id,other]){
+    const merged=fakeDb(state()),link_id=id==="9001"?"t1":"t6";
+    merged.s.tickets.find(t=>t.id===link_id)!.external_object_id=primary;
+    merged.s.aliases.push({link_id,external_object_id:other});
+    assert.deepEqual((await hubspotProjectDetail(pm,"L",deps(merged))).ticketMeta?.[id],{hidden:true},[id,other,primary].join("/"));
+  }
+  for(const remote_object_id of ["9006",null]){
+    const other=fakeDb(state());
+    other.s.tickets.push(ticket("other","p3",{external_object_id:null}));
+    other.s.jobs.push({link_id:"other",operation:"create",state:"uncertain",dispatched_ms:1,remote_object_id});
+    const result=await hubspotProjectDetail(pm,"L",deps(other));
+    assert.equal(result.ticketSummary.unsettled,!remote_object_id);
+    assert.doesNotMatch(JSON.stringify(result),/9006/);
+  }
+  // While a create is unsettled the added Tickets are not named, nor their titles given.
+  const g=fakeDb({...state(),jobs:[{sequence_no:1,link_id:"t6",operation:"create",remote_object_id:null,state:"uncertain",dispatched_ms:1}]});
+  assert.deepEqual(Object.keys((await hubspotProjectDetail(pm,"L",deps(g))).ticketMeta ?? {}),["9001"]);
+  // After a change of the Project's company nobody reviewed, none.
+  const h=fakeDb(state());h.s.links[0].intake_flags_json='["ownership_changed"]';
+  assert.deepEqual((await hubspotProjectDetail(pm,"L",deps(h))).ticketMeta,{});
+  // A one-to-one link has no other PMs' projects.
+  const own=fakeDb({links:[unlinked({id:"M",external_project_id:"5002",project_id:"p8",client_id:"client",sync_state:"synced"})],projects:[local("p8")]});
+  const one=await hubspotProjectDetail(pm,"M",deps(own));
+  assert.deepEqual([one.otherBindings,one.otherBindingTotal,one.ticketMeta],[[],0,{}]);
+});
+
+test("unlinked detail withholds unavailable mapped customers",async()=>{
+  for(const patch of [{locks:["customer:client"]},{clients:[]},{clients:[{id:"client",status:"Disabled"}]},{clients:[{id:"client",deleted_at:time,status:"Active"}]}]){
+    const f=fakeDb({links:[unlinked()],companies:[{company_id:"22",kind:"customer",client_id:"client"}],...patch});
+    const {project}=await hubspotProjectDetail(pm,"L",deps(f));
+    assert.deepEqual([project.clientId,project.matchedClientId],[null,null]);
+  }
 });
 
 test("Tickets that appeared after the first link are set aside by the PM of any linked project, one by one or all at once",async()=>{
@@ -838,7 +1024,7 @@ test("the routes: reads take no body, writes are same-origin JSON with known fie
   // Every one of them is authorised as "bind": a PM with integrations.hubspot.bind (the same line as before).
   assert.match(operations,/actorFor\(email,op==="sync" \|\| op==="diff"\?"read":op==="resolve"\?"manage":"bind"/);
   const added=operations.slice(operations.indexOf('case "projects":'),operations.indexOf("return Response.json(result"));
-  for(const call of ["hubspotProjectList(actor,","hubspotProjectDetail(actor,localId(linkId),binding())","projectCandidates(actor,","ingestProjectById(actor,input,binding())",
+  for(const call of ["hubspotProjectList(actor,","hubspotProjectDetail(actor,localId(linkId),binding())","projectBindingSummaries(actor,localId(linkId),binding())","projectCandidates(actor,","ingestProjectById(actor,input,binding())",
     "bindProjects(actor,localId(linkId),input,binding())","unbindProject(actor,localId(linkId),localId(projectId),input,binding())","setProjectAutoTicket(actor,localId(linkId),localId(projectId),input,binding())"])
     assert.ok(added.includes(call),call);
   // None of them starts a sync run or writes HubSpot.
@@ -851,6 +1037,7 @@ test("the routes: reads take no body, writes are same-origin JSON with known fie
     ["project-links/candidates/route.ts",[/export async function GET[^]*hubspotEndpoint\(request,"candidates"\)/]],
     ["project-links/ingest/route.ts",[/export async function POST[^]*hubspotEndpoint\(request,"ingest"\)/]],
     ["project-links/[id]/route.ts",[/export async function GET[^]*hubspotEndpoint\(request,"project",\(await params\)\.id\)/]],
+    ["project-links/[id]/summary-bindings/route.ts",[/export async function GET[^]*hubspotEndpoint\(request,"summaryBindings",\(await params\)\.id\)/]],
     ["project-links/[id]/bindings/route.ts",[/export async function POST[^]*hubspotEndpoint\(request,"link",\(await params\)\.id\)/]],
     ["project-links/[id]/bindings/[projectId]/route.ts",[/export async function PATCH[^]*hubspotEndpoint\(request,"autoTicket",id,projectId\)/,/export async function DELETE[^]*hubspotEndpoint\(request,"unlink",id,projectId\)/]],
   ];
@@ -1468,7 +1655,7 @@ test("the attempt routes: opening and settling are same-origin JSON writes with 
   assert.match(operations,/linkOperation:\[\],linkSettle:\["projectId"\]/);
   assert.match(operations,/link:\["operationId","revision","projectIds","confirmCompanyId","autoTicket","confirmedCandidates","firstLink"\]/);
   assert.ok(!operations.includes("settleLinkAttempt") && !/settle:\["revision"\]/.test(operations));
-  assert.match(operations,/op==="linkState" \|\| op==="linkOperation";/);
+  assert.match(operations,/op==="linkState" \|\| op==="linkOperation" \|\| op==="summaryBindings";/);
   assert.ok(operations.includes('case "linkOpen": result=await openLinkOperation(actor,input,binding());break;'));
   assert.ok(operations.includes('case "linkSettle": result=await settleLinkOperation(actor,String(linkId ?? ""),input,binding());break;'));
   assert.match(await at("project-links/operations/route.ts"),/export async function GET[^]*"linkOperation"[^]*export async function POST[^]*"linkOpen"/);
@@ -1716,7 +1903,7 @@ test("the link of one project to one HubSpot Project is read without changing an
   const {readFile}=await import("node:fs/promises");
   const at=(path:string)=>readFile(new URL("../app/api/integrations/hubspot/"+path,import.meta.url),"utf8");
   const operations=await at("_operations.ts");
-  assert.match(operations,/const query=reads \|\| op==="projects" \|\| op==="project" \|\| op==="candidates" \|\| op==="linkState" \|\| op==="linkOperation";/);
+  assert.match(operations,/const query=reads \|\| op==="projects" \|\| op==="project" \|\| op==="candidates" \|\| op==="linkState" \|\| op==="linkOperation" \|\| op==="summaryBindings";/);
   assert.ok(operations.includes('case "linkState": result=await projectLinkState(actor,localId(linkId),localId(projectId),binding());break;'));
   assert.match(await at("project-links/[id]/bindings/[projectId]/route.ts"),/export async function GET[^]*hubspotEndpoint\(request,"linkState",id,projectId\)/);
 });

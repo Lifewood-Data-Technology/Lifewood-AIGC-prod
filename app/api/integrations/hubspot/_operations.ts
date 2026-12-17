@@ -5,7 +5,7 @@ import { acknowledgeProjectReview, dismissStagedProject, releaseExistingTickets,
 import { completeProjectIntake } from "../../../../db/hubspot-api-intake";
 import { bindProjects, HubSpotBindRefused, HubSpotPreviewChanged, setProjectAutoTicket, unbindProject,projectLinkState,openLinkOperation,settleLinkOperation,linkOperationOf } from "../../../../db/hubspot-api-bindings";
 import { HubSpotLinkInProgress, HubSpotLinkOperationEnded } from "../../../../db/hubspot-link-operations";
-import { hubspotProjectDetail, hubspotProjectList, ingestProjectById, projectCandidates } from "../../../../db/hubspot-api-binding-reads";
+import { hubspotProjectDetail, hubspotProjectList, ingestProjectById, projectBindingSummaries, projectCandidates } from "../../../../db/hubspot-api-binding-reads";
 import { dismissedProjectPage } from "../../../../db/hubspot-platform";
 import { resolveCompanyChange } from "../../../../db/hubspot-api-review";
 import { diffTicket, resolveTicket, uncertainJobs } from "../../../../db/hubspot-api-diff";
@@ -17,11 +17,13 @@ import { getHubSpotConfig, readHubSpotProjectLive, reconcileHubSpotLink, refresh
 type Operation="sync"|"diff"|"resolve"|"lookup"|"confirm"|"uncertain"|"reconcile"|"adjudicate"|"release"|"acknowledge"|"complete"|"review"|"dismiss"|"restore"|"dismissed"
   // Many-to-one Spec §10: the HubSpot Projects page and linking AIGC projects to a HubSpot Project.
   |"projects"|"project"|"candidates"|"ingest"|"link"|"unlink"|"autoTicket"|"linkState"
+  // Round 10 (design §11.12.3): the linked projects of one HubSpot Project, as the list's expanded row shows them.
+  |"summaryBindings"
   // Design §6.5 (round 7A, 2026-12-16): link attempts recorded by the server.
   |"linkOpen"|"linkOperation"|"linkSettle";
 const validFields:Record<Operation,readonly string[]>={
   sync:[],diff:[],uncertain:[],reconcile:[],adjudicate:["proposal","approvals"],release:["revision","ticketIds"],acknowledge:["revision"],
-  projects:[],project:[],candidates:[],ingest:["externalProjectId"],link:["operationId","revision","projectIds","confirmCompanyId","autoTicket","confirmedCandidates","firstLink"],unlink:["revision"],autoTicket:["revision","autoTicket","confirmedCandidates"],
+  projects:[],project:[],summaryBindings:[],candidates:[],ingest:["externalProjectId"],link:["operationId","revision","projectIds","confirmCompanyId","autoTicket","confirmedCandidates","firstLink"],unlink:["revision"],autoTicket:["revision","autoTicket","confirmedCandidates"],
   linkState:[],linkOpen:["operationId","linkId","projectIds","versions"],linkOperation:[],linkSettle:["projectId"],
   complete:["revision","client","plannedDueDate","scope"],review:["revision","action","client"],dismiss:["revision","reason"],restore:["revision"],dismissed:[],
   lookup:["projectId","languageProjectId","ticketId","tombstoneOverrideReason"],confirm:["projectId","languageProjectId","ticketId","confirmationTicket","tombstoneOverrideReason"],
@@ -32,7 +34,7 @@ export async function hubspotEndpoint(request:Request,op:Operation,linkId?:strin
     const email=authenticatedEmail(request);
     const reads=op==="diff" || op==="uncertain" || op==="dismissed";
     // Many-to-one Spec §10: the list, the detail and the candidates are reads as well (no body, no rate limit).
-    const query=reads || op==="projects" || op==="project" || op==="candidates" || op==="linkState" || op==="linkOperation";
+    const query=reads || op==="projects" || op==="project" || op==="candidates" || op==="linkState" || op==="linkOperation" || op==="summaryBindings";
     if(!query && request.headers.get("origin")!==new URL(request.url).origin) throw new PublicError("Same-origin request required.",403);
     let input:Record<string,unknown>={};
     if(!query) {
@@ -101,10 +103,12 @@ export async function hubspotEndpoint(request:Request,op:Operation,linkId?:strin
       // read that one Project.
       case "projects": {
         const search=new URL(request.url).searchParams;
-        result=await hubspotProjectList(actor,{view:search.get("view") ?? undefined,q:search.get("q") ?? undefined,page:search.get("page") ?? undefined,deseret:search.get("deseret") ?? undefined},binding());
+        result=await hubspotProjectList(actor,{view:search.get("view") ?? undefined,stage:search.get("stage") ?? undefined,ready:search.get("ready") ?? undefined,
+          q:search.get("q") ?? undefined,page:search.get("page") ?? undefined,deseret:search.get("deseret") ?? undefined},binding());
         break;
       }
       case "project": result=await hubspotProjectDetail(actor,localId(linkId),binding());break;
+      case "summaryBindings": result=await projectBindingSummaries(actor,localId(linkId),binding());break;
       case "candidates": {
         const search=new URL(request.url).searchParams;
         result=await projectCandidates(actor,{clientId:search.get("clientId") ?? undefined,q:search.get("q") ?? undefined,id:search.get("id") ?? undefined},binding());

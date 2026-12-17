@@ -1810,6 +1810,9 @@ export function HubSpotProjectLinks({ summary, project, languages, locale, refre
   // D-SYNC-1 §9.12 #11: linked after delivery, so no close-out event will come from AIGC.
   const deliveredOpen = (link: HubSpotLinkSummary) => Boolean(link.languageProjectId) && link.stage !== "Completed" &&
     ["已交付", "已归档"].includes(s(languages.find(item => s(item.id) === link.languageProjectId)?.status));
+  const taskOf = (link: HubSpotLinkSummary) => link.languageProjectId ? languages.find(item => s(item.id) === link.languageProjectId) : undefined;
+  const startDiffers = (link: HubSpotLinkSummary) => { const local = hubspotDate(taskOf(link)?.production_start_date), remote = hubspotDate(link.startDate); return Boolean(local && remote && local !== remote); };
+  const terminatedOpen = (link: HubSpotLinkSummary) => s(taskOf(link)?.status) === "已终止" && Boolean(link.stage) && link.stage !== "Completed";
   const taskName = (id: string | null) => {
     if (!id) return pick(locale, "整项目", "Whole project");
     const task = languages.find(item => s(item.id) === id);
@@ -1848,7 +1851,7 @@ export function HubSpotProjectLinks({ summary, project, languages, locale, refre
       </span></div>
     {shown && <div className="hs-project-body" id={bodyId}>
       {projectLink && <HubSpotProjectSource link={projectLink} clients={clients} canRelease={canBind} unlinked={projectLink.pendingTicketIds.length + (projectLink.pendingElsewhere ?? 0) + (projectLink.pendingUnsettled ?? 0)} locale={locale} refresh={refresh} localize={localize} />}
-      {links.length ? <ul className="hs-link-list">{links.map(link => <li key={link.id}><span><strong className="hs-num">HubSpot #{s(link.ticketId)}</strong><small>{taskName(link.languageProjectId)}{link.subject ? ` · ${hubspotSanitizeText(link.subject, locale)}` : ""}</small>{deliveredOpen(link) && <small className="hs-warn-text">{pick(locale, "该语言任务已交付，请在 HubSpot 把这张工单改为已完成。", "This task is delivered; complete this ticket in HubSpot.")}</small>}{link.flags.includes("ownership_changed") && <small className="hs-warn-text">{pick(locale, "该工单在 HubSpot 已移到其他项目或公司，内容已隐藏。请在 HubSpot 更正归属后等待同步。", "This ticket moved to another project or company in HubSpot, so its content is hidden. Correct it in HubSpot and wait for sync.")}</small>}</span>
+      {links.length ? <ul className="hs-link-list">{links.map(link => <li key={link.id}><span><strong className="hs-num">HubSpot #{s(link.ticketId)}</strong><small>{taskName(link.languageProjectId)}{link.subject ? ` · ${hubspotSanitizeText(link.subject, locale)}` : ""}</small>{deliveredOpen(link) && <small className="hs-warn-text">{pick(locale, "该语言任务已交付，请在 HubSpot 把这张工单改为已完成。", "This task is delivered; complete this ticket in HubSpot.")}</small>}{startDiffers(link) && <small className="hs-warn-text">{pick(locale, "开始日期不一致", "Start dates differ")} · AIGC {hubspotDate(taskOf(link)?.production_start_date)} · HubSpot {hubspotDate(link.startDate)}</small>}{terminatedOpen(link) && <small className="hs-warn-text">{pick(locale, "对应任务已终止，工单待处理", "Task terminated. Ticket needs attention.")}</small>}{link.flags.includes("ownership_changed") && <small className="hs-warn-text">{pick(locale, "该工单在 HubSpot 已移到其他项目或公司，内容已隐藏。请在 HubSpot 更正归属后等待同步。", "This ticket moved to another project or company in HubSpot, so its content is hidden. Correct it in HubSpot and wait for sync.")}</small>}</span>
         <HubSpotLinkActions link={withoutIntakeNotes(link)} locale={locale} refresh={refresh} localize={localize} badges /></li>)}</ul>
         : <p className="hs-empty">{pick(locale, "尚未关联 HubSpot 工单。", "No HubSpot ticket is linked yet.")}</p>}
     </div>}

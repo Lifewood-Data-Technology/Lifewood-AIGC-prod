@@ -414,13 +414,14 @@ export default function ProjectManagementWorkspace({ platform: data, listLocatio
       <div><span className="eyebrow">Lifewood AIGC</span><h1>{project ? str(project.name) : t("项目管理","Project management")}</h1></div>
       <div className="pm-actions">
         {project && isDeseret && <button onClick={()=>exportRows()}>{t("导出进度明细","Export progress")}</button>}
-        <button className="secondary-button" onClick={()=>{setTeamOpen(true);setMember("");}}>{t("人员负载","Team workload")}</button>
+        {/* Design §11.13: the HubSpot projects section shows only its own actions. */}
+        {!showLedger && <button className="secondary-button" onClick={()=>{setTeamOpen(true);setMember("");}}>{t("人员负载","Team workload")}</button>}
         {canManage && (project ? <>
           {directBrief && onOpenDirectBrief && <button onClick={()=>onOpenDirectBrief(str(directBrief.id))}>{t("原始需求与 AI 提炼","Brief & AI extraction")}</button>}
           <button onClick={()=>setConfig({type:"project",project})}>{t("编辑项目","Edit project")}</button>
           <button className="primary-button" disabled={closed({status:projectStatus(project)})} onClick={()=>setConfig({type:"video",project})}>{t("添加视频","Add video")}</button>
           {projectMore(project)}
-        </> : <button className="primary-button" onClick={()=>setCreating(true)}>{t("新增项目","Create project")}</button>)}
+        </> : !showLedger && <button className="primary-button" onClick={()=>setCreating(true)}>{t("新增项目","Create project")}</button>)}
       </div>
     </div>
     {archiveError && <InlineError message={archiveError}/>}
@@ -431,7 +432,7 @@ export default function ProjectManagementWorkspace({ platform: data, listLocatio
     </div>}
     {selectedProjectId && !project &&<section className="pm-unavailable" role="status"><b>{t("项目不存在、已删除或你无权访问。","This project does not exist, was deleted, or you do not have access.")}</b><button className="pm-link" onClick={onBack}>{t("返回项目列表","Back to projects")}</button></section>}
     {showLedger && data.hubspot && onHubSpotLocation ? <HubSpotProjectsWorkspace key={data.account.email} summary={data.hubspot} data={data} locale={locale}
-      query={hubspotQuery} navigate={onHubSpotLocation} refresh={reread} announce={toast} status={(value)=><Status value={value} locale={locale}/>} /> : listSections && showIntake ? <section className="pm-intake-section" aria-label={t("需求受理","Request intake")}>{listSections.render()}</section> : !project ? <DataList className="pm-project-list" ariaLabel={t("项目列表","Project list")}
+      query={hubspotQuery} navigate={onHubSpotLocation} refresh={reread} announce={toast} status={(value)=><Status value={value} locale={locale}/>} openProject={onOpen} /> : listSections && showIntake ? <section className="pm-intake-section" aria-label={t("需求受理","Request intake")}>{listSections.render()}</section> : !project ? <DataList className="pm-project-list" ariaLabel={t("项目列表","Project list")}
       toolbar={<><label className="pm-search"><SearchIcon/><input aria-label={t("搜索项目","Search projects")} placeholder={hubspotList?t("搜索项目、客户、视频或 HubSpot 项目名称…","Search project, customer, video or HubSpot project…"):t("搜索项目、客户或视频名称…","Search project, customer or video…")} value={query} onChange={changed(setQuery)}/></label><div className="data-list-query-actions"><button className="pm-link query-reset-button" onClick={reset}>{t("重置筛选","Reset filters")}</button></div></>}
       filters={<div className="pm-list-filters">
         <label className="data-list-field"><span>{t("项目范围","Project scope")}</span><SelectControl locale={locale} aria-label={t("项目范围","Project scope")} value={signal} onChange={changed(setSignal)}>{[["all",t("全部项目","All projects")],["overdue",t("项目逾期","Overdue")],["qc",t("待质检","In review")],["week",t("本周到期","Due this week")],["making",t("制作中","In production")]].map(([value,label])=><option key={value} value={value}>{label}</option>)}</SelectControl></label>

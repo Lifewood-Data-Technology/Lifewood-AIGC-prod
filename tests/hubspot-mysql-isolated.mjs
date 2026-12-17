@@ -518,7 +518,7 @@ async function verifyBindingApi(c,latest,options) {
     await c.execute(sql.A01,['bz-alias','conn','9105','bz-ticket','primary']);
     await c.query("UPDATE hubspot_project_links SET raw_snapshot_json=?,revision=revision+1 WHERE id='api-a'",[JSON.stringify(remote('880001','Alpha Package',['9101','9102','9103','9104','9105']))]);
     const list=query=>hubspotProjectList(pm,query,deps(a));
-    const linked=await list({});
+    const linked=await list({view:'linked'});
     const alpha=linked.rows.find(r=>r.id==='api-a');
     assert.deepEqual([alpha.name,alpha.externalProjectId,alpha.clientName,alpha.binding,alpha.bindingCount,alpha.ownBindingCount,alpha.ticketCount,alpha.companyId],
       ['Alpha Package','880001','Restore fixture','shared',3,2,5,'456']);
@@ -539,7 +539,7 @@ async function verifyBindingApi(c,latest,options) {
     assert.equal(waiting.counts.unlinked,waiting.rows.length);
     assert.deepEqual((await list({view:'unlinked',q:(await row(idle)).external_project_id})).rows.map(r=>r.id),[idle]);
     assert.deepEqual((await list({view:'dismissed'})).rows,[]);
-    // The detail: the other PM's project is counted, not listed; the Tickets fall into their groups.
+    // The other PM has no editable binding or Ticket details.
     const detail=await hubspotProjectDetail(pm,'api-a',deps(a));
     // b2 has one language version in production and no Ticket: one Ticket would be due with automatic Tickets on.
     assert.deepEqual([detail.bindingCount,detail.hiddenBindingCount,detail.visibleBindings.map(x=>[x.projectId,x.autoTicket,x.ticketCount,x.ticketCandidates,x.unbindBlocked])],
@@ -893,7 +893,7 @@ async function verifySharedTickets(c,latest) {
     // 3. Link rows that point at a ledger row which is not shared are nobody's linked projects. Review 3 (M05): the row
     // here is a valid one-to-one link of the same customer and connection, so nothing but its model tells it apart; and
     // the list (P91) counts by the same definition, for all linked projects and for the account's own.
-    const counted=async id=>{const found=(await c.execute(projectSql.P91,[actor,conn.id,'1',actor,'','','','','0']))[0].find(r=>r.id===id);return found && [Number(found.binding_count),Number(found.own_count)];};
+    const counted=async id=>{const found=(await c.execute(projectSql.P91,[actor,conn.id,'1',actor,'','','','','all','all','0']))[0].find(r=>r.id===id);return found && [Number(found.binding_count),Number(found.own_count)];};
     assert.deepEqual(await counted('round6'),[4,3],'r6a, r6arch and r6whole are this PM\'s; r6b is another PM\'s');
     await addProject(c,schema,'r6plain');
     await putLedger(c,ledger('r7a-plain',{external_project_id:'94990',client_id:'client',project_id:'r6plain'}));
@@ -910,6 +910,91 @@ async function verifySharedTickets(c,latest) {
     assert.deepEqual(await counted('round6'),[3,2],'a link row of another connection');
     await c.execute("UPDATE hubspot_project_bindings SET connection_id='conn' WHERE project_id='r6arch'");
     assert.deepEqual(await counted('round6'),[4,3]);
+    // Round 10 (design §11.12.1–5): the new statements run on MySQL (utf8mb4_0900_bin), a view's rows page by page are
+    // its count, and the "All" view chooses the rows the linked and unlinked views list.
+    {
+      await c.query('SAVEPOINT round10_reads');
+      const pipeline='r10-pipeline',pm={email:actor,role:'project',guards:[]};
+      const settings={...config,intakeUnit:'project',projectIntakeMode:'ledger',projectPipelineId:pipeline,
+        sharedBindingEnabled:true,ownerEmails:{},companyClients:{}};
+      const db={transaction:work=>work(c)};
+      const list=(query,enabled=true)=>hubspotProjectList(pm,query,{db,config:{...settings,sharedBindingEnabled:enabled}});
+      const rowsOf=async(statement,args)=>(await c.execute(statement,args))[0];
+      const counts=async deseret=>(await rowsOf(projectSql.P94,[conn.id,deseret,actor,pipeline,conn.id,conn.id]))[0];
+      const pages=async(query,total)=>{
+        const rows=[];
+        for(let page=1;page<=Math.max(1,Math.ceil(total/50));page++){
+          const result=await list({...query,page});
+          assert.equal(result.hasMore,page*50<total,JSON.stringify({query,page,total}));
+          assert.equal(result.rows.length,Math.min(50,total-rows.length));
+          rows.push(...result.rows);
+        }
+        assert.equal(new Set(rows.map(row=>row.id)).size,total,'no duplicates or gaps');
+        return rows;
+      };
+      const initial=await counts('0');
+      const expected=[...await pages({view:'linked'},Number(initial.linked)),...await pages({view:'unlinked'},Number(initial.unlinked))];
+      const fixture=[],readyIds=[];
+      // Insert backwards. Equal timestamps (including rows 50 and 51) must sort by ID across both segments.
+      for(let i=103;i>=1;i--){
+        const id='r10-'+String(i).padStart(3,'0'),linked=i%2===1,hidden=i===2;
+        const remoteModifiedMs=i>101?null:8000000000000-Math.floor(i/2);
+        const stage=linked && i%5===0?'Completed':i===4?'On Hold':'Execution';
+        const raw={primaryCompanyId:linked?'456':i===6?'991006':'991000',ticketIds:[],properties:{
+          hs_name:'RoundTen '+id,hs_pipeline:pipeline,hs_pipeline_stage:hubspotProjectStageIds[stage],business_line:'AIGC'}};
+        await putLedger(c,(linked?shared:ledger)(id,{external_project_id:String(9910000+i),sync_state:linked?'synced':'staging',
+          remote_modified_ms:remoteModifiedMs,raw_snapshot_json:JSON.stringify(raw),intake_flags_json:JSON.stringify(hidden?['ownership_changed']:[])}));
+        fixture.unshift(id);expected.push({id,remoteModifiedMs,binding:linked?'shared':'unlinked'});
+        if(!linked && !hidden && stage==='Execution' && i!==6)readyIds.unshift(id);
+      }
+      await insert(c,schema,'clients',{id:'r10-client',name:'Locked',owner_email:actor,status:'Active'});
+      await c.query("INSERT INTO hubspot_company_clients(company_id,connection_id,kind,client_id,outbound_primary,source,created_by,created_at) VALUES('991006','conn','customer','r10-client',0,'settings',?,?)",[actor,boundAt]);
+      await insert(c,schema,'business_deletion_locks',{scope_id:'customer:r10-client',job_id:'r10-lock'});
+      await addProject(c,schema,'r10-auto');
+      await putLedger(c,ledger('r10-deseret',{external_project_id:'9910999',origin:'aigc_origin',client_id:'client',project_id:'r10-auto'}));
+      const n=await counts('0'),total=Number(n.linked)+Number(n.unlinked);
+      expected.sort((a,b)=>(b.remoteModifiedMs??-1)-(a.remoteModifiedMs??-1) || (a.id<b.id?-1:a.id>b.id?1:0));
+      assert.equal(total,expected.length);
+      const allRows=await pages({view:'all'},total);
+      assert.deepEqual(allRows.map(r=>r.id),expected.map(r=>r.id),'complete global order from P116 and P117/P118');
+      assert.deepEqual(allRows.slice(49,51).map(r=>[r.id,r.binding]),[['r10-050','unlinked'],['r10-051','shared']]);
+      assert.deepEqual(allRows.filter(r=>fixture.includes(r.id)).map(r=>r.id),fixture);
+      assert.equal(allRows.find(r=>r.id==='r10-002').stage,null);
+      for(const view of ['linked','unlinked','dismissed']){
+        for(const stage of ['all','active','completed']){
+          const key=view+(stage==='all'?'':'_'+stage);
+          const rows=await pages({view,stage},Number(n[key]));
+          if(view!=='dismissed' && stage==='all')assert.deepEqual(rows.map(r=>r.id),
+            expected.filter(r=>(r.binding==='unlinked')===(view==='unlinked')).map(r=>r.id));
+        }
+      }
+      for(const stage of ['active','completed']){
+        const rows=await pages({view:'all',stage},Number(n['linked_'+stage])+Number(n['unlinked_'+stage]));
+        assert.ok(!rows.some(r=>r.id==='r10-002'));
+      }
+      assert.equal(Number(n.ready),readyIds.length);assert.ok(readyIds.length>0);
+      const ready={view:'unlinked',ready:'1'};
+      assert.deepEqual((await pages(ready,Number(n.ready))).map(r=>r.id),readyIds);
+      const off=await list(ready,false);
+      assert.deepEqual([off.rows,off.hasMore,off.counts.ready],[[],false,0]);
+      assert.deepEqual((await pages({view:'all',q:'RoundTen'},fixture.length-1)).map(r=>r.id),fixture.filter(id=>id!=='r10-002'));
+      const withAuto=await counts('1');
+      assert.ok((await pages({view:'all',deseret:'1'},Number(withAuto.linked)+Number(withAuto.unlinked))).some(r=>r.id==='r10-deseret'));
+      // The expanded row lists the same linked projects as the detail; the one-project form reads one.
+      assert.deepEqual((await rowsOf(projectSql.P119,['round6','round6','round6'])).map(r=>r.project_id).sort(),(await detail()).map(r=>r.project_id).sort());
+      assert.deepEqual((await rowsOf(projectSql.P120,['r6a','r6a','r6a'])).map(r=>r.project_id),['r6a']);
+      const raw={primaryCompanyId:'456',projectIds:['94000'],properties:{subject:'Round ten ticket',hs_pipeline_stage:hubspotStageIds['In Progress']}};
+      await c.execute(sql.L05,['r10-ticket','conn','992001','client',null,null,null,'auto_intake','staging',null,JSON.stringify(raw),'[]',digest,1,null,null]);
+      await c.execute(sql.A01,['r10-primary','conn','992001','r10-ticket','primary']);
+      await c.execute(sql.A01,['r10-merged','conn','992002','r10-ticket','merged']);
+      const meta=await rowsOf(projectSql.P121,[JSON.stringify(['992002','992099']),conn.id]);
+      assert.equal(meta.length,1);
+      const [t]=meta,decode=value=>typeof value==='string'?JSON.parse(value):value;
+      assert.deepEqual([t.ticket_id,t.external_object_id,t.client_id,t.primary_company_id,t.sync_state,t.subject,t.stage_id,Number(t.creating)],
+        ['992002','992001','client','456','staging','Round ten ticket',hubspotStageIds['In Progress'],0]);
+      assert.deepEqual(decode(t.project_ids),['94000']);assert.deepEqual(decode(t.alias_ids).sort(),['992001','992002']);
+      await c.query('ROLLBACK TO SAVEPOINT round10_reads');
+    }
     await c.execute("DELETE FROM hubspot_project_bindings WHERE project_id IN ('r6arch','r6gone')");
     await c.execute("UPDATE projects SET project_owner_email=?,sales_email='client@example.test' WHERE id='r6b'",[actor]);
     await c.execute("UPDATE projects SET status='待客户预览' WHERE id='r6whole'");

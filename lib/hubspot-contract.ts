@@ -205,7 +205,26 @@ export interface HubSpotProjectDetail {
   /** Tickets of the AIGC projects this account manages. */
   readonly tickets:{ticketId:string;projectId:string;languageProjectId:string|null;syncState:HubSpotSyncState}[];
   readonly actions:("bind")[];readonly bindBlocked:string|null;
+  /** Round 10 (design §11.12.4), shared Projects only: the AIGC projects of other PMs, read only (at most 200 of
+   * `otherBindingTotal`). A server before round 10 sends neither: the page then shows `hiddenBindingCount` as before. */
+  readonly otherBindings?:HubSpotOtherBindingSummary[];readonly otherBindingTotal?:number;
+  /** Videos of each of the account's own linked projects, by project ID (round 10). */
+  readonly videoCounts?:Record<string,number>;
+  /** Round 10 (design §11.12.5): the title and stage of a baseline or added Ticket, by the ID the detail names. A Ticket
+   * with no local snapshot is not listed; one that may not be shown is `{hidden:true}`. */
+  readonly ticketMeta?:Record<string,HubSpotTicketMeta>;
 }
+export type HubSpotTicketMeta={readonly subject:string|null;readonly stage:HubSpotStage|null}|{readonly hidden:true};
+/** Round 10 (design §11.12.3): one AIGC project linked to a HubSpot Project, as the list's expanded row shows it. */
+export interface HubSpotOwnBindingSummary {readonly projectId:string;readonly name:string;readonly status:string;
+  readonly videoCount:number;readonly languageCount:number;readonly deliveredCount:number}
+/** The project of another PM: read only, with its PM's name (never an e-mail), and nothing about its Tickets. */
+export interface HubSpotOtherBindingSummary extends HubSpotOwnBindingSummary {readonly ownerName:string|null}
+export interface HubSpotProjectBindingSummaries {readonly linkId:string;readonly mine:HubSpotOwnBindingSummary[];readonly others:HubSpotOtherBindingSummary[];
+  /** Projects under a deletion lock: counted, not shown. `total`: the projects shown or cut off (at 200), locked ones not. */
+  readonly lockedCount:number;readonly total:number;readonly truncated:boolean}
+export type HubSpotProjectListView="all"|"linked"|"unlinked"|"dismissed";
+export type HubSpotProjectStageFilter="all"|"active"|"completed";
 /** D-SYNC-1 §9.3: a HubSpot Project as the intake unit. Raw snapshots never leave the server. */
 export interface HubSpotProjectLinkSummary {
   readonly id:string;readonly externalProjectId:string|null;readonly requestId:string|null;readonly projectId:string|null;readonly clientId:string|null;
