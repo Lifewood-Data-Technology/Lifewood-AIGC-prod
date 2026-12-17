@@ -12,10 +12,24 @@ const linkColumns = ["binding_model", "baseline_ticket_ids", "complete_requested
 const linkChecks = ["ck_hs_project_baseline", "ck_hs_project_close_req", "ck_hs_project_model"];
 const oldOperation = { name: "hubspot_sync_jobs_chk_6", value: "operation IN ('create','patch','note')" };
 
-// Round 7A (2026-12-16, design §3.6): 0022 records link attempts; it is current now and follows 0020 and 0021.
-test("0022 is current and follows 0020 shared projects and 0021 Ticket updates", () => {
-  assert.equal(currentSchemaVersion, "0022");
-  assert.deepEqual(migrationNames.slice(-3), ["0020-hubspot-shared-projects.sql", "0021-hubspot-ticket-update.sql", "0022-hubspot-link-operations.sql"]);
+// Round 7A (2026-12-16, design §3.6): 0022 records link attempts and follows 0020 and 0021. Round 10 (Codex R08): 0023
+// indexes the language versions by project and is current now.
+test("0023 is current and follows 0020 shared projects, 0021 Ticket updates and 0022 link attempts", () => {
+  assert.equal(currentSchemaVersion, "0023");
+  assert.deepEqual(migrationNames.slice(-4), ["0020-hubspot-shared-projects.sql", "0021-hubspot-ticket-update.sql", "0022-hubspot-link-operations.sql",
+    "0023-language-project-index.sql"]);
+});
+
+test("0023 adds only an index of language versions by project, built online", async () => {
+  type Indexed = { tables: Record<string, { indexes: Record<string, { name: string; columns: string[]; isUnique: boolean }> }> };
+  const after = schemaForVersion("0023") as unknown as Indexed;
+  assert.deepEqual(after.tables.language_projects.indexes.idx_language_projects_project,
+    { name: "idx_language_projects_project", columns: ["project_id"], isUnique: false });
+  const rest = structuredClone(after); delete rest.tables.language_projects.indexes.idx_language_projects_project;
+  assert.deepEqual(rest, schemaForVersion("0022"));
+  const [migration] = (await readMigrations()).filter(m => m.version === "0023");
+  assert.deepEqual(migration.statements.map(sql => sql.trim()),
+    ["ALTER TABLE language_projects ADD INDEX idx_language_projects_project (project_id), ALGORITHM=INPLACE, LOCK=NONE;"]);
 });
 
 test("0019 retains the complete pre-sharing contract", () => {
@@ -29,8 +43,9 @@ test("0019 retains the complete pre-sharing contract", () => {
   assert.deepEqual(jobs[oldOperation.name], oldOperation);
   assert.equal(jobs.ck_hs_job_operation, undefined);
 
-  // Compare every table with the raw contract minus only the two migrations' changes.
+  // Compare every table with the raw contract minus only the later migrations' changes (0023: one index).
   const expected: Schema = structuredClone(contract);
+  delete (expected.tables.language_projects as unknown as { indexes: Record<string, unknown> }).indexes.idx_language_projects_project;
   delete expected.tables.hubspot_project_bindings;
   delete expected.tables.hubspot_link_operations;
   for (const name of linkColumns) delete expected.tables.hubspot_project_links.columns[name];
@@ -79,7 +94,7 @@ test("0022 adds link attempts: one row per project of an attempt, at most one op
   assert.deepEqual(rest, schemaForVersion("0021"));
 });
 
-test("0020 and 0021 contain two and one DDL statements without triggers", async () => {
+test("0020 to 0023 contain their DDL statements without triggers", async () => {
   const migrations = await readMigrations();
   const statements = (version: string) => migrations.find(m => m.version === version)?.statements.map(sql => {
     assert.doesNotMatch(sql, /\bTRIGGER\b/i);
@@ -88,6 +103,7 @@ test("0020 and 0021 contain two and one DDL statements without triggers", async 
   assert.deepEqual(statements("0020"), ["ALTER TABLE hubspot_project_links", "CREATE TABLE hubspot_project_bindings"]);
   assert.deepEqual(statements("0021"), ["ALTER TABLE hubspot_sync_jobs"]);
   assert.deepEqual(statements("0022"), ["CREATE TABLE hubspot_link_operations"]);
+  assert.deepEqual(statements("0023"), ["ALTER TABLE language_projects"]);
 });
 
 test("SQLite contract enforces array baselines and object close requests", t => {

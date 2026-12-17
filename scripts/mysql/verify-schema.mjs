@@ -6,6 +6,8 @@ import {explorerIndexes, verifyExplorerIndexes} from './explorer-indexes.mjs';
 export function schemaForVersion(version=currentSchemaVersion) {
  if (!migrationNames.some(name => name.slice(0, 4) === version)) throw Error('Unknown schema version');
  const schema=structuredClone(snapshot);
+ // 0023 (round 10, Codex R08): the language versions of a project are read by project without a full scan.
+ if (version < '0023') delete schema.tables.language_projects.indexes.idx_language_projects_project;
  if (version < '0022') delete schema.tables.hubspot_link_operations;
  if (version < '0021') {
   const checks=schema.tables.hubspot_sync_jobs.checkConstraints;

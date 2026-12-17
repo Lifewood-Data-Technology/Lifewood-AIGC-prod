@@ -1399,7 +1399,7 @@ async function rehearsal({c,assertOwned,loopback,nativeDump,nativeImport}) {
   await runMigrations(c);await runMigrations(c);
   const now=await tableSnapshot(c);
   for(const name of Object.keys(legacy.tables)) assert.deepEqual(now[name],counts[name],name);
-  // Round 7A (design §3.6): 0022 adds hubspot_link_operations.
+  // Round 7A (design §3.6): 0022 adds hubspot_link_operations. Round 10: 0023 adds an index only.
   assert.equal(Object.keys(now).length,94);
   assert.equal(Object.keys(schemaForVersion(latest).tables).length,92);
   assert.deepEqual(await triggers(c),oldTriggers);

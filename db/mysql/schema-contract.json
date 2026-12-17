@@ -2514,6 +2514,13 @@
             "status"
           ],
           "isUnique": false
+        },
+        "idx_language_projects_project": {
+          "name": "idx_language_projects_project",
+          "columns": [
+            "project_id"
+          ],
+          "isUnique": false
         }
       },
       "foreignKeys": {},
