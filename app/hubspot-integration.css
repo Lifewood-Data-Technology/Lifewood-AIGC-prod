@@ -760,6 +760,10 @@ fieldset.hs-step { gap: 10px; }
 .hs-search-caption { margin: 0; font-size: 12.5px; color: var(--muted); }
 .hs-name-cell { display: flex; align-items: flex-start; gap: 6px; }
 .hs-name-cell > span:last-child { min-width: 0; }
+/* A long Project name wraps inside its column (a cell's max-width does not hold in an auto-sized table, and the link
+   button would not wrap), so it never runs over the customer and stage columns. */
+.app-shell .pm-workspace .hs-ledger td .hs-name-cell .hs-proj-link { white-space: normal; overflow-wrap: anywhere; text-align: start; }
+.app-shell .pm-workspace .hs-ledger .hs-name-cell > span:last-child { min-width: 160px; max-width: 340px; }
 .hs-expand-btn { flex: none; width: 26px; height: 26px; min-height: 0; padding: 0; margin-top: -3px; border: 1px solid transparent; border-radius: 7px;
   background: transparent; color: var(--muted); display: inline-grid; place-items: center; cursor: pointer; transition: background .14s ease, color .14s ease, transform .15s ease; }
 .hs-expand-btn:hover { background: var(--accent-soft); color: var(--accent); }
