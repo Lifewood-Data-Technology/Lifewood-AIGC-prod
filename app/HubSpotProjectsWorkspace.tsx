@@ -657,7 +657,7 @@ function ProjectDetail(props:ReadProps & Controls & {detail:Detail;message:Messa
   const ticketRows:TicketRow[]=needle?[
     ...[...addedIds.map(id=>({id,group:"added" as const})),...stats.baselineTicketIds.map(id=>({id,group:"baseline" as const}))]
       .filter(row=>row.id.includes(needle) || subjectOf(row.id).toLowerCase().includes(needle)),
-    ...detail.tickets.filter(item=>item.ticketId.includes(needle))
+    ...detail.tickets.filter(item=>item.ticketId===needle)
       .map(item=>({id:item.ticketId,group:"linked" as const,projectId:item.projectId,languageProjectId:item.languageProjectId}))]
     :(group==="added"?addedIds:stats.baselineTicketIds).map(id=>({id,group}));
   const ticketPages=Math.max(1,Math.ceil(ticketRows.length/20)),ticketAt=Math.min(ticketPage,ticketPages);
@@ -807,7 +807,7 @@ function ProjectDetail(props:ReadProps & Controls & {detail:Detail;message:Messa
     {linked?<section className="hs-section-card hs-detail-tabs-card">
       <div className="pm-tabs hs-detail-tabs" role="tablist" aria-label={t("HubSpot 项目内容","HubSpot project content")}>
         {([["projects",t("关联项目","Linked projects"),p.bindingCount],["tickets",t("待处理工单","Tickets to handle"),hiddenTickets?null:stats.added]] as const).map(([key,label,count])=>
-          <button key={key} ref={node=>{tabRefs.current[key]=node;}} type="button" role="tab" id={tabId+key} aria-selected={tab===key} aria-controls={tabId+key+"-panel"}
+          <button key={key} ref={node=>{tabRefs.current[key]=node;}} type="button" role="tab" id={tabId+key} aria-selected={tab===key} aria-controls={tab===key?tabId+key+"-panel":undefined}
             tabIndex={tab===key?0:-1} onClick={()=>choose(key)} onKeyDown={tabKey}>
             {label}{count!==null && <span className="hs-count-pill">{count}</span>}</button>)}
       </div>

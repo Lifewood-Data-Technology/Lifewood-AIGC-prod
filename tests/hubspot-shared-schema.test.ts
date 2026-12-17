@@ -3,7 +3,7 @@ import test from "node:test";
 import contract from "../db/mysql/schema-contract.json" with { type: "json" };
 import { currentSchemaVersion, migrationNames, readMigrations } from "../scripts/mysql/migrations.mjs";
 import * as verifier from "../scripts/mysql/verify-hubspot-schema.mjs";
-import { schemaForVersion } from "../scripts/mysql/verify-schema.mjs";
+import { schemaForVersion, verifyProjectIndex } from "../scripts/mysql/verify-schema.mjs";
 import { contractDatabase } from "./support/contract-database.ts";
 
 type Check = { name: string; value: string };
@@ -92,6 +92,18 @@ test("0022 adds link attempts: one row per project of an attempt, at most one op
   // The rest of 0022 is 0021.
   const rest = structuredClone(after); delete rest.tables.hubspot_link_operations;
   assert.deepEqual(rest, schemaForVersion("0021"));
+});
+
+test("0023's index is verified by its shape, not its name only (Codex final review F05)", async () => {
+  const good = { seq: 1, col: "project_id", nonUnique: 1, part: null, coll: "A", kind: "BTREE", visible: "YES" };
+  const verify = (rows: object[]) => verifyProjectIndex({ execute: async (sql: string) => {
+    assert.match(sql, /INDEX_NAME='idx_language_projects_project'/);
+    return [rows];
+  } });
+  await verify([good]);
+  for (const rows of [[], [{ ...good, col: "video_id" }], [good, { ...good, seq: 2, col: "status" }], [{ ...good, nonUnique: 0 }],
+    [{ ...good, part: 10 }], [{ ...good, visible: "NO" }]])
+    await assert.rejects(verify(rows), /Unexpected index shape/);
 });
 
 test("0020 to 0023 contain their DDL statements without triggers", async () => {

@@ -377,6 +377,8 @@ it("finds the project of a Ticket by its number instead of listing linked Ticket
   await click(/已关联到 Two/,row);assert.deepEqual(opened,["p2"]);
   await setValue(document.querySelector('input[aria-label="搜索工单"]'),"12");assert.match(text(rowOf("#12")),/关联前已有/);
   await setValue(document.querySelector('input[aria-label="搜索工单"]'),"999");assert.match(text(),/没有匹配的工单/);
+  // Codex final review F03: the own linked Tickets are found by the whole number only, so a short search does not list them.
+  await setValue(document.querySelector('input[aria-label="搜索工单"]'),"1");assert.doesNotMatch(text(),/已关联到/);
 });
 it("does not tell a PM to handle a terminated ticket when its stage is unknown",async()=>{
   mode="noSnapshot";await show();
@@ -883,6 +885,9 @@ it("opens on the Tickets a PM can act on, otherwise on the linked projects, and 
   await show("&hsId=link-1");
   const selected=()=>document.querySelector<HTMLButtonElement>(".hs-ledger [role=tab][aria-selected=true]")!;
   assert.equal(selected().textContent,"待处理工单1");assert.match(text(document.querySelector("[role=tabpanel]")!),/#13/);
+  // Codex final review F08: only the selected tab names a panel, the one that is there.
+  assert.equal(selected().getAttribute("aria-controls"),document.querySelector("[role=tabpanel]")!.id);
+  assert.equal(document.querySelector(".hs-ledger [role=tab][aria-selected=false]")!.getAttribute("aria-controls"),null);
   selected().focus();await key(selected(),"ArrowLeft");
   assert.equal(selected().textContent,"关联项目3");assert.equal(document.activeElement,selected());assert.match(window.location.search,/hsTab=projects/);
   current=detail();current.ticketSummary.addedTicketIds=[];await show("&hsId=link-1");
@@ -912,14 +917,17 @@ it("the HubSpot projects section leaves out the project list's own header action
   await show("");assert.ok(!button("人员负载"));assert.ok(!button("新增项目"));
   await click("项目列表");assert.ok(button("人员负载"));assert.ok(button("新增项目"));
 });
-it("the AIGC project page keeps the start-date and terminated-task notes of its Tickets",async()=>{
+it("the AIGC project page opens on a Ticket whose start date differs from HubSpot's and says both dates",async()=>{
   const ticket={id:"t-11",projectId:"p2",languageProjectId:"l2",ticketId:"11",startDate:"2026-05-05",stage:"In Progress",bindingMode:"aigc_origin",
     syncState:"synced",flags:[],actions:[],subject:"Film"};
-  await render(React.createElement(P.HubSpotProjectLinks,{summary:summary({links:[ticket]}),project:mine("p2","Two"),
-    languages:[{id:"l2",project_id:"p2",status:"已终止",production_start_date:"2026-05-04",language:"English"}],locale:"zh",refresh:()=>{},accountEmail:pm}));
-  if(button("展开工单"))await click("展开工单");
+  const page=(start:string)=>React.createElement(P.HubSpotProjectLinks,{summary:summary({links:[ticket]}),project:mine("p2","Two"),
+    languages:[{id:"l2",project_id:"p2",status:"制作中",production_start_date:start,language:"English"}],locale:"zh",refresh:()=>{},accountEmail:pm});
+  // Codex final review F07: the note opens the section by itself, as the other notes do.
+  await render(page("2026-05-04"));
   assert.match(text(),/开始日期不一致 · AIGC 2026-05-04 · HubSpot 2026-05-05/);
-  assert.match(text(),/对应任务已终止，工单待处理/);
+  // F02: no note for a terminated task here (the summary never carries such a Ticket; the HubSpot detail counts them).
+  assert.doesNotMatch(text(),/对应任务已终止/);
+  await render(page("2026-05-05"));assert.doesNotMatch(text(),/开始日期不一致/);
 });
 it("other PMs are counted even if own projects fill the cap, and exclusive Tickets have no shared remainder",async()=>{
   Object.assign(current,{otherBindings:[],otherBindingTotal:3});

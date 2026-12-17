@@ -3,6 +3,11 @@ import {currentSchemaVersion, migrationNames} from './migrations.mjs';
 import {verifyHubSpotDefinitions, verifyHubSpotRelationships} from './verify-hubspot-schema.mjs';
 import {verifyReviewDefinitions} from './verify-review-schema.mjs';
 import {explorerIndexes, verifyExplorerIndexes} from './explorer-indexes.mjs';
+// 0023 (round 10, Codex final review F05): one ascending, visible, non-unique key part on project_id, no prefix.
+export async function verifyProjectIndex(c){
+ const [rows]=await c.execute("SELECT SEQ_IN_INDEX seq,COLUMN_NAME col,NON_UNIQUE nonUnique,SUB_PART part,COLLATION coll,INDEX_TYPE kind,IS_VISIBLE visible FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='language_projects' AND INDEX_NAME='idx_language_projects_project' ORDER BY SEQ_IN_INDEX");
+ if(rows.length!==1||Number(rows[0].seq)!==1||rows[0].col!=='project_id'||Number(rows[0].nonUnique)!==1||rows[0].part!==null||rows[0].coll!=='A'||rows[0].kind!=='BTREE'||rows[0].visible!=='YES')throw Error('Unexpected index shape: language_projects.idx_language_projects_project');
+}
 export function schemaForVersion(version=currentSchemaVersion) {
  if (!migrationNames.some(name => name.slice(0, 4) === version)) throw Error('Unknown schema version');
  const schema=structuredClone(snapshot);
@@ -111,6 +116,7 @@ export async function verifySchema(c, version=currentSchemaVersion){
   if(indexes.length!==expectedIndexes.length+Number(Object.values(source.columns).some(c=>c.primaryKey)))throw Error('Unexpected indexes: '+source.name);
  }
  if (version >= '0017') await verifyExplorerIndexes(c);
+ if (version >= '0023') await verifyProjectIndex(c);
  if (version >= '0014') await verifyHubSpotRelationships(c, version);
  if (version >= '0013') await verifyReviewDefinitions(c, snapshot.tables);
  const [checks]=await c.query("SELECT CONSTRAINT_NAME,ENFORCED FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA=DATABASE() AND CONSTRAINT_TYPE='CHECK'");
