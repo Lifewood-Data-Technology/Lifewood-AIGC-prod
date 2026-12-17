@@ -208,10 +208,10 @@ function Harness({locale,allowed}:{locale:"zh"|"en";allowed:boolean}){
     projectLinks:["request","listLine","linkingOff"].includes(mode)?[listLink]:mode==="review"?[{...current.project,companyReview:{fromCompanyId:"1",toCompanyId:"2",sameCustomer:true,actions:["accept_new_company"]}}]:
       mode==="changes"?[{...current.project,reviewChanges:[{field:"hs_name",before:"Spring",after:"Summer"}]}]:[],
     links:mode==="noSnapshot"?[]:[{projectId:"p2",languageProjectId:"l2",ticketId:"11",startDate:"2026-05-05",stage:"In Progress",bindingMode:mode==="manual"?"manual_bind":"aigc_origin"}]});
-  const platform={account:{email:pm,name:"PM",access:"project"},permissions:{"projects.manage":true},hubspot,clients:[{id:"c1",name:"Acme"}],
+  const platform={account:{email:pm,name:"PM",access:"project"},permissions:{"projects.manage":true},hubspot,clients:[{id:"c1",name:"Acme"},...(mode==="twoClients"?[{id:"c2",name:"Spring"}]:[])],
     projects:[...linkedProjects.map(project=>({...project})),mine("p3","Three"),mine("p4","Four"),mine("p6","Closed",{status:"已归档"}),mine("p7","Foreign",{client_id:"c2"}),
       ...Array.from({length:mode==="many"?19:0},(_,i)=>mine("m"+i,"Extra "+i))],
-    languages:[{id:"l2",project_id:"p2",status:"已终止",production_start_date:"2026-05-04",language:"English"},{id:"l1",project_id:"p1",video_id:"v1",status:"制作中",language:mode==="translated"?"泰语":"Thai",language_code:"th-TH"}],
+    languages:[...(mode==="many"?[{id:"l9",project_id:"m0",status:"制作中",language:"English"}]:[]),{id:"l2",project_id:"p2",status:"已终止",production_start_date:"2026-05-04",language:"English"},{id:"l1",project_id:"p1",video_id:"v1",status:"制作中",language:mode==="translated"?"泰语":"Thai",language_code:"th-TH"}],
     videos:mode==="layers"?[{id:"v1",project_id:"p1",name:"Episode 1"}]:[],team:[],checkpoints:[],checkpointFiles:[],assignmentHistory:[],handovers:[],fileRecords:[],fileVersions:[],folders:[],audit:[],workflowStatuses:[]};
   if(mode==="translated")Object.assign(platform.projects[0],{name:"春季推广",name_en:"Spring promotion"});
   function go(params:Record<string,string>){window.history.pushState({},"","/?"+new URLSearchParams({view:"projects",...params}));setQuery(window.location.search);}
@@ -508,12 +508,25 @@ it("a pending review uses the ledger wording and lets the PM inspect the problem
   await show("");assert.match(text(),/待复核/);await click("Spring Campaign");
   assert.match(text(),/主公司已变更，待复核/);await click("查看");assert.ok(button("重新读取"));
 });
-it("the PM project summary links to the HubSpot page when permitted",async()=>{
+it("the PM project summary opens the HubSpot page inside the workbench when permitted",async()=>{
+  const opened:string[]=[];
   const link={...candidate(),bindingModel:"shared",boundProjects:[{projectId:"p1",autoTicket:true}],ticketIds:[],pendingTicketIds:[],outbound:null};
   await render(React.createElement(P.HubSpotProjectLinks,{summary:summary({ledger:true,projectLinks:[link],stagedCounts:{waiting:0,dismissed:0}}),
-    project:mine("p1","One"),languages:[],locale:"zh",refresh:()=>{},accountEmail:pm}));
-  const anchor=document.querySelector<HTMLAnchorElement>("a[href*='hsId=link-1']");
-  assert.ok(anchor);assert.match(anchor.href,/section=hubspot/);
+    project:mine("p1","One"),languages:[],locale:"zh",refresh:()=>{},accountEmail:pm,openHubSpot:(id:string)=>opened.push(id)}));
+  // A link would load a new page, and a tab keeps its sign-in through a reload only: the page is opened inside the workbench.
+  assert.ok(!document.querySelector("a[href*='section=hubspot']"));
+  await click("查看 HubSpot 项目");assert.deepEqual(opened,["link-1"]);
+});
+it("the PM project summary opens the Project number in HubSpot and keeps no settled intake notes",async()=>{
+  const link={...candidate(),bindingModel:"shared",boundProjects:[{projectId:"p1",autoTicket:true}],ticketIds:[],pendingTicketIds:[],
+    flags:["deseret_confirm_required","past_due_date","missing_due_date","legacy_ticket_intake"],outbound:{op:"project_create",state:"applied"}};
+  await render(React.createElement(P.HubSpotProjectLinks,{summary:summary({ledger:true,portalId:"4711",projectLinks:[link],stagedCounts:{waiting:0,dismissed:0}}),
+    project:mine("p1","One"),languages:[],locale:"zh",refresh:()=>{},accountEmail:pm,openHubSpot:()=>{}}));
+  const number=document.querySelector<HTMLAnchorElement>(".hs-project-facts a.hs-ext-num")!;
+  assert.match(number.href,/^https:\/\/app\.hubspot\.com\/contacts\/4711\/record\/0-970\//);assert.equal(number.target,"_blank");
+  await click("展开工单");
+  assert.doesNotMatch(text(),/非系统推送|历史交期|缺少交期|建项目/);
+  assert.match(text(),/工单已按旧方式受理/,"a note a PM can still act on stays");
 });
 it("rejects an incomplete detail and can reread it",async()=>{
   mode="partial";await show();assert.ok(document.querySelector("[role=alert]"));mode="";await click("重新读取");
@@ -633,8 +646,8 @@ it("request intake with counts cannot open the ledger even from its URL",async()
 });
 it("request intake with counts has no ledger link in the PM project summary",async()=>{
   await render(React.createElement(P.HubSpotProjectLinks,{summary:summary({projectLinks:[listLink],stagedCounts:{waiting:3,dismissed:2}}),
-    project:mine("p1","One"),languages:[],locale:"zh",refresh:()=>{},accountEmail:pm}));
-  assert.ok(!document.querySelector("a[href*='section=hubspot']"));
+    project:mine("p1","One"),languages:[],locale:"zh",refresh:()=>{},accountEmail:pm,openHubSpot:()=>{}}));
+  assert.ok(!button("查看 HubSpot 项目"));
 });
 it("updates the detail on refusal and reloads the new target before retry",async()=>{
   mode="reject";await selectPair();assert.equal(detailReads(),2);
@@ -702,8 +715,32 @@ it("does not speculate about an unknown per-project refusal",async()=>{
 });
 it("B07 selects the customer before looking up a project with ambiguous company mapping",async()=>{
   current.project=candidate({...unlinked(),matchedClientId:null,needsCompanyConfirmation:true});await show();await click("关联 AIGC 项目");
-  assert.match(text(dialog()),/主公司未指定唯一客户/);assert.equal(calls.length,1);await click("Acme",dialog());
+  assert.match(text(dialog()),/不对应固定客户/);assert.equal(calls.length,1);await click(/^Acme/,dialog());
   assert.match(calls[1].query,/clientId=c1/);assert.match(text(dialog()),/Three/);assert.doesNotMatch(text(dialog()),/Foreign/);
+  // Louie 2026-12-17: the customer is named and can be changed while the company fixes none; each project says its status
+  // and what linking does to its automatic tickets; the old rule text is gone.
+  assert.match(text(dialog()),/客户：Acme · 更换客户/);
+  assert.match(text(dialog()),/Three制作中 · 关联后自动建工单/);
+  assert.doesNotMatch(text(dialog()),/未终止语言版本/);assert.match(text(dialog()),/已终止、已归档、已暂停的项目，以及已关联的项目，不在这里列出/);
+  await click("更换客户",dialog());assert.match(text(dialog()),/请选择要关联的 AIGC 项目所属的客户/);
+});
+it("offers first the customer whose name is in the HubSpot Project's name",async()=>{
+  mode="twoClients";current.project=candidate({...unlinked(),matchedClientId:null,needsCompanyConfirmation:true,companyName:"Individual"});await show();await click("关联 AIGC 项目");
+  const choices=[...dialog().querySelectorAll(".hs-client-choices button")].map(b=>text(b));
+  assert.deepEqual(choices,["Spring名称匹配","Acme"]);
+});
+it("a customer the company fixes cannot be changed in the dialog",async()=>{
+  current.project=candidate(unlinked());await show();await click("关联 AIGC 项目");
+  assert.match(text(dialog()),/客户：Acme/);assert.ok(!button("更换客户",dialog()));
+});
+it("filters and searches a long list of projects to link, and says which start without automatic tickets",async()=>{
+  mode="many";await show();await click("关联 AIGC 项目");
+  const seg=dialog().querySelector(".hs-ledger-seg")!;
+  assert.deepEqual([...seg.querySelectorAll("button")].map(b=>b.textContent),["全部21","制作中1","未开始20"]);
+  await click(/^制作中/,seg);
+  assert.deepEqual([...dialog().querySelectorAll(".hs-ledger-option")].map(o=>text(o)),["Extra 0制作中 · 关联后不自动建工单"]);
+  await click(/^全部/,seg);await setValue(dialog().querySelector('input[aria-label="搜索项目"]'),"extra 1");
+  assert.equal(dialog().querySelectorAll(".hs-ledger-option").length,10,"Extra 1 and Extra 10-18");
 });
 it("opens no operation for zero or 21 projects",async()=>{
   mode="many";await show();await click("关联 AIGC 项目");await click("确认关联",dialog());

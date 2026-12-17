@@ -1788,10 +1788,13 @@ export function useHubSpotDelivery(summary: HubSpotPlatformSummary | null | unde
 }
 
 /* ---------- touchpoint D: historical binding on the project page ---------- */
-export function HubSpotProjectLinks({ summary, project, languages, locale, refresh, localize, accountEmail, clients = [] }: {
+export function HubSpotProjectLinks({ summary, project, languages, locale, refresh, localize, accountEmail, clients = [], openHubSpot }: {
   summary: HubSpotPlatformSummary | null | undefined; project: Row; languages: Row[]; locale: HubSpotLocale; refresh: () => void; localize?: Localize; accountEmail: string;
   /** Plan v3 §2.3: names the customers of a company change under review. */
   clients?: Row[];
+  /** Opens the HubSpot Project's page in this workbench. It must not load the page again: the sign-in of a tab survives a
+   * reload only, so a link that loads a new page asks for the password again. */
+  openHubSpot?: (id: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   // A person's own open/close holds for the situation they saw; a new or different problem opens the section again.
@@ -1837,14 +1840,17 @@ export function HubSpotProjectLinks({ summary, project, languages, locale, refre
         {/* R5.2: the HubSpot Project by its name and its ID. The name stays hidden while a change of company waits for a review.
             A one-to-one link is shown as before (its ID only) wherever linking is not switched on for the account. */}
         {projectLink && <>{projectLink.name && (projectLink.bindingModel === "shared" || summary?.sharedBinding === true) ? <strong className="hs-project-name">{hubspotSanitizeText(projectLink.name, locale)}</strong> : null}
-          <span className="hs-num">{pick(locale, "项目", "Project")} #{s(projectLink.externalProjectId) || "—"}</span>
+          {/^\d+$/.test(summary?.portalId ?? "") && s(projectLink.externalProjectId)
+            ? <a className="hs-num hs-ext-num" target="_blank" rel="noopener noreferrer" title={pick(locale, "在 HubSpot 打开", "Open in HubSpot")}
+              href={`https://app.hubspot.com/contacts/${summary!.portalId}/record/0-970/${encodeURIComponent(s(projectLink.externalProjectId))}`}>{pick(locale, "项目", "Project")} #{s(projectLink.externalProjectId)}<span aria-hidden="true"> ↗</span></a>
+            : <span className="hs-num">{pick(locale, "项目", "Project")} #{s(projectLink.externalProjectId) || "—"}</span>}
           <HubSpotProjectStageBadge stage={projectLink.stage} locale={locale} /><HubSpotSyncBadge state={projectLink.syncState} locale={locale} /></>}
         <span className="hs-num">{pick(locale, `${links.length} 张工单`, links.length === 1 ? "1 ticket" : `${links.length} tickets`)}</span>
         {attention && <span className="hs-pill warn">{pick(locale, "需要处理", "Needs attention")}</span>}
       </span>
       <span className="hs-project-tools">
-        {projectLink && summary?.ledger && summary.stagedCounts && <a className="secondary-button hs-compact-button"
-          href={`/?view=projects&section=hubspot&hsId=${encodeURIComponent(projectLink.id)}`}>{pick(locale,"查看 HubSpot 项目","View HubSpot project")}</a>}
+        {projectLink && summary?.ledger && summary.stagedCounts && openHubSpot && <button type="button" className="secondary-button hs-compact-button"
+          onClick={() => openHubSpot(projectLink.id)}>{pick(locale,"查看 HubSpot 项目","View HubSpot project")}</button>}
         <button type="button" className="secondary-button hs-compact-button" aria-expanded={shown} aria-controls={shown ? bodyId : undefined} onClick={() => setChosen({ open: !shown, seen: problems })}>{shown ? pick(locale, "收起", "Collapse") : pick(locale, "展开工单", "Show tickets")}</button>
         {canBind && <button type="button" className="secondary-button hs-compact-button" onClick={() => setOpen(true)}>{pick(locale, "补绑历史 HubSpot 工单", "Link historical HubSpot ticket")}</button>}
       </span></div>
@@ -1858,6 +1864,10 @@ export function HubSpotProjectLinks({ summary, project, languages, locale, refre
       onClose={() => setOpen(false)} onDone={() => { setOpen(false); refresh(); }} />}
   </section>;
 }
+/** Notes for taking a HubSpot Project in; once it is linked to an AIGC project they ask for nothing. */
+const INTAKE_ONLY_FLAGS = new Set(["deseret_confirm_required", "past_due_date", "missing_due_date", "missing_company", "missing_owner",
+  "missing_quantity", "invalid_quantity", "missing_language", "default_region_assumed", "unmapped_language", "customer_locked",
+  "awaiting_project", "bind_candidate", "external_hold", "external_cancelled", "external_completed", "dismissed_in_aigc"]);
 const OUTBOUND: Record<string, [string, string, string]> = {
   pending: ["排队中", "Queued", ""], running: ["写入中", "Writing", ""], retry: ["稍后重试", "Retrying", "warn"],
   applied: ["已写入", "Written", "ok"], uncertain: ["结果待核对", "Outcome to verify", "warn"], blocked: ["已暂停写入", "Write paused", "bad"],
@@ -1886,10 +1896,14 @@ function HubSpotProjectSource({ link, clients, canRelease, unlinked, locale, ref
     if (!result.ok) { setError(hubspotErrorText(locale, result.status, result.message, localize)); return; }
     refresh();
   };
-  const outbound = link.outbound ? OUTBOUND[link.outbound.state] ?? ["待核查", "To check", "warn"] : null;
-  // The Project number, stage and sync state are in the bar above. On an accepted project the language notes of intake
-  // ("missing language", "region assumed") say nothing any more: the PM chose the languages at acceptance.
-  const flags = link.flags.filter(flag => flag !== "existing_tickets_pending" && !(link.projectId != null && (flag === "missing_language" || flag === "default_region_assumed")));
+  // A write that went through needs nobody: the stage above already shows its result. Only one that waits or failed is named.
+  const outbound = link.outbound && link.outbound.state !== "applied" ? OUTBOUND[link.outbound.state] ?? ["待核查", "To check", "warn"] : null;
+  // The Project number, stage and sync state are in the bar above. On a linked project the notes of intake (customer to
+  // confirm, due date passed or missing, languages, quantity) say nothing any more: the PM settled them when linking, and
+  // nothing here could confirm them again. The stage badge already names a hold, cancellation or completion.
+  // Linked one-to-one (`projectId`) or many-to-one (`boundProjects`, with `projectId` null).
+  const linked = link.projectId != null || (link.boundProjects?.length ?? 0) > 0;
+  const flags = link.flags.filter(flag => flag !== "existing_tickets_pending" && !(linked && INTAKE_ONLY_FLAGS.has(flag)));
   return <div className="hs-project-source">
     {(outbound || flags.length > 0) && <p><span className="hs-chips">
       {outbound && link.outbound && <span className={`hs-pill ${outbound[2]}`}>{link.outbound.op === "project_create" ? pick(locale, "建项目：", "Create project: ") : pick(locale, "结项：", "Completion: ")}{pick(locale, outbound[0], outbound[1])}</span>}

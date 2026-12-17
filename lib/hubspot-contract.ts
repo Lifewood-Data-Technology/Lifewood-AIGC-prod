@@ -281,6 +281,8 @@ export interface HubSpotPlatformSummary {
   readonly projectLinks?:HubSpotProjectLinkSummary[];
   readonly createEnabled:boolean;
   readonly serverBusinessDate?:string;
+  /** The HubSpot account, so a Project number can open its record in HubSpot (HubSpot Projects only). */
+  readonly portalId?:string;
   mode:HubSpotMode; completedWriteback:boolean; links:HubSpotLinkSummary[]; actions:HubSpotAction[];
   /** False for a delivery-only (sign-off) view: no requests navigation or intake surfaces. */
   readonly requestsAccess?:boolean;

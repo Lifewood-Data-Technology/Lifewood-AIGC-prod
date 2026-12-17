@@ -302,7 +302,9 @@ export async function hubSpotPlatformSummary(db:HubSpotDatabase|NativeReader,act
     return {mode:conn.mode,completedWriteback:conn.mode==="controlled_bidirectional" && (Number(conn.outbound_milestones)&1)===1,
       createEnabled:intake && conn.mode==="controlled_bidirectional" && config?.createEnabled===true && config.uniqueRequestPropertyVerified===true &&
         !(config && "writeProjectAllowlist" in config && config.writeProjectAllowlist?.length),
-      serverBusinessDate,links,...(projectMode?{projectLinks}:{}),...(projectQueue?{stagedCounts:projectQueue}:{}),
+      serverBusinessDate,links,...(projectMode?{projectLinks}:{}),
+      // The page links a HubSpot Project number to its record in HubSpot.
+      ...(projectMode && /^\d+$/.test(String(conn.portal_id ?? "")) ? {portalId:String(conn.portal_id)} : {}),...(projectQueue?{stagedCounts:projectQueue}:{}),
       ...(config && "writeProjectAllowlist" in config && config.writeProjectAllowlist?.length ? {writeProjects:config.writeProjectAllowlist.filter(id=>links.some(link=>link.projectId===id))} : {}),actions:!intake?[]:actor.role==="project" && canBind?["sync","bind"]:["sync"],requestsAccess:intake,
       ...(config && "intakeUnit" in config && config.intakeUnit==="project" ? {intakeUnit:"project" as const} : {}),
       ...(intake && projectMode && actor.role==="project" && canBind && (config as Partial<HubSpotConfig>).sharedBindingEnabled===true &&

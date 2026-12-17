@@ -878,22 +878,34 @@ function GroupDialog(props:GroupProps){
 type TargetProps=GroupProps & {retry:(notice?:string)=>void;notice:string};
 function GroupTarget(props:TargetProps){
   const {locale,data,detail,close}=props,p=detail.project,t=translate(locale);
-  const [client,setClient]=useState(p.clientId||p.matchedClientId||"");
-  const clients=data.clients.filter(c=>c.status!=="Disabled" && data.projects.some(item=>item.client_id===c.id && item.project_owner_email===data.account.email));
+  // Louie 2026-12-17: a HubSpot company that fixes no customer (a shared one such as "Individual", or none) lets the PM
+  // choose, and choose again; a customer whose name is in the Project's or the company's name is offered first.
+  const fixed=p.clientId||p.matchedClientId||"";
+  const [client,setClient]=useState(fixed);
+  const own=(id:unknown)=>data.projects.filter(item=>item.client_id===id && item.project_owner_email===data.account.email && item.source_system!=="deseret_book"
+    && !["已终止","已归档","已暂停"].includes(String(item.status))).length;
+  const words=[nameOf(p,locale),p.name,p.companyName].filter(Boolean).join(" ").toLowerCase();
+  const suggested=(c:Row)=>{const name=String(c.name||"").trim().toLowerCase();return name.length>=2 && words.includes(name);};
+  const clients=data.clients.filter(c=>c.status!=="Disabled" && own(c.id)>0)
+    .sort((a,b)=>Number(suggested(b))-Number(suggested(a)) || String(a.name).localeCompare(String(b.name)));
   if(!client)return <Modal locale={locale} title={t("选择客户","Choose customer")} close={close} footer={null}>
     {props.notice && <p role="alert">{props.notice}</p>}
-    <p>{t("主公司未指定唯一客户，请选择本次关联的客户。","The primary company has no fixed customer. Choose one for this link.")}</p>
-    {clients.map(c=><button className="secondary-button" key={String(c.id)} onClick={()=>{if(props.signedIn())setClient(String(c.id));}}>{businessTitle(c,locale,"client")}</button>)}
+    <p>{t("这个 HubSpot 项目的公司不对应固定客户。请选择要关联的 AIGC 项目所属的客户。","This HubSpot project's company has no fixed customer. Choose the customer of the AIGC projects to link.")}</p>
+    <div className="hs-client-choices">{clients.map(c=><button className="secondary-button" key={String(c.id)} onClick={()=>{if(props.signedIn())setClient(String(c.id));}}>
+      {businessTitle(c,locale,"client")}
+      {suggested(c) && <span className="hs-note-tag">{t("名称匹配","Name matches")}</span>}</button>)}</div>
   </Modal>;
-  return <GroupSelection {...props} clientId={client}/>;
+  return <GroupSelection {...props} clientId={client} change={fixed?undefined:()=>{if(props.signedIn())setClient("");}}/>;
 }
-type Option={id:string;name:string;version:number;hold?:{until:number;operationId?:string}};
-function GroupSelection({locale,data,detail,done,close,announce,signedIn,clientId,retry,notice,reload}:TargetProps & {clientId:string}){
+type Option={id:string;name:string;status:string;started:boolean;version:number;hold?:{until:number;operationId?:string}};
+function GroupSelection({locale,data,detail,done,close,announce,signedIn,clientId,retry,notice,reload,change}:TargetProps & {clientId:string;change?:()=>void}){
   const t=translate(locale),p=detail.project;
   const [clientName]=useState(()=>String(data.clients.find(c=>c.id===clientId)?.name||p.clientName||""));
   const [projects]=useState(()=>data.projects.filter(item=>item.client_id===clientId && item.project_owner_email===data.account.email
     && item.source_system!=="deseret_book" && !["已终止","已归档","已暂停"].includes(String(item.status))
-    && !detail.visibleBindings.some(b=>b.projectId===item.id)).map(item=>({id:String(item.id),name:businessTitle(item,locale)})));
+    && !detail.visibleBindings.some(b=>b.projectId===item.id)).map(item=>({id:String(item.id),name:businessTitle(item,locale),status:String(item.status??""),
+      started:data.languages.some(task=>task.project_id===item.id && task.status!=="已终止")})));
+  const [query,setQuery]=useState(""),[kind,setKind]=useState<"all"|"started"|"new">("all");
   const [signIn]=useState(hubspotSignInMark),[target]=useState(p),[notify]=useState(()=>announce);
   const [options,setOptions]=useState<Option[]|null>(null),[selected,setSelected]=useState<string[]>([]);
   const [choice,setChoice]=useState<HubSpotLinkChoice|null>(null),[asking,setAsking]=useState(false);
@@ -1055,21 +1067,31 @@ function GroupSelection({locale,data,detail,done,close,announce,signedIn,clientI
       {busy && !asking && <button className="secondary-button" onClick={leave}>{t("关闭窗口（已发请求不会取消）","Close without cancelling sent requests")}</button>}
       {options && !invalid && options.some(item=>!item.hold) && <button className="primary-button" disabled={busy} onClick={()=>void submit()}>
         {busy?busyText(locale):unknown?checkAgain:choice?.candidate.binding==="unlinked"?t("下一步","Next"):t("确认关联","Confirm link")}</button>}</>}>
-    <strong>{clientName} · {nameOf(target,locale)}</strong>
+    <div className="hs-link-head"><strong>{nameOf(target,locale)}</strong>
+      <span>{t("客户：","Customer: ")}{clientName}{change && <> · <button type="button" className="pm-link" disabled={busy} onClick={change}>{t("更换客户","Change customer")}</button></>}</span></div>
     {target.sharedTicketsPaused && <p>{t("系统已暂停自动建单，恢复后按项目设置建单。","Automatic ticket creation is paused. Project settings apply when it resumes.")}</p>}
-    <p>{t("已有未终止语言版本的项目默认关闭自动创建工单，其他项目默认开启。","Automatic tickets start off for projects with non-terminated language versions and on for other projects.")}</p>
+    <p className="hs-group-help">{t("已经在制作的项目，关联后不会自动补建工单，免得给已有任务一次性建出一批；还没开始的项目会自动建。关联后可在「关联项目」里逐个开关。",
+      "Projects already in production get no automatic tickets when linked, so existing tasks do not all get tickets at once; projects not started yet do. Change it per project under Linked projects afterwards.")}</p>
+    {options && options.length>8 && <div className="hs-ticket-tools">
+      <div className="hs-ledger-seg" role="group" aria-label={t("项目范围","Projects")}>
+        {([["all",t("全部","All"),options.length],["started",t("制作中","In production"),options.filter(o=>o.started).length],["new",t("未开始","Not started"),options.filter(o=>!o.started).length]] as const)
+          .map(([key,label,count])=><button key={key} type="button" aria-pressed={kind===key} onClick={()=>setKind(key)}>{label}<span className="hs-count-pill">{count}</span></button>)}
+      </div>
+      <FilterBox value={query} set={setQuery} label={t("搜索项目","Search projects")} placeholder={t("项目名称","Project name")}/></div>}
     {notice && !chosen.length && <p role="alert">{notice}</p>}
     <div id={fieldId}>{error && !asking && (invalid||!options?<Problem locale={locale} message={error} retry={()=>retry()}/>:<p role="alert">{error}</p>)}</div>
     {!options && !error && <Loading locale={locale}/>}
-    {options?.map(item=><div className="hs-ledger-option" key={item.id}>
+    {options?.filter(item=>(kind==="all" || (kind==="started")===item.started) && item.name.toLowerCase().includes(query.trim().toLowerCase())).map(item=><div className="hs-ledger-option" key={item.id}>
       {item.hold?<><strong>{item.name}</strong> {item.hold.operationId?<button className="pm-link" disabled={busy} onClick={()=>void settleHeld(item)}>{checkAgain}</button>:
         t(`本项目有一次关联还没有结果，请在 ${new Date(item.hold.until).toLocaleString("zh-CN")} 后再试。`,
           `Another link is pending. Try again after ${new Date(item.hold.until).toLocaleString("en-GB")}.`)}</>:
         <label className="hs-check"><input type="checkbox" aria-describedby={fieldId} checked={selected.includes(item.id)} disabled={busy||!!unknown||invalid}
-          onChange={event=>{setSelected(event.target.checked?[...selected,item.id]:selected.filter(id=>id!==item.id));setError("");}}/>{item.name}</label>}
+          onChange={event=>{setSelected(event.target.checked?[...selected,item.id]:selected.filter(id=>id!==item.id));setError("");}}/>
+          <span>{item.name}<small className="hs-option-meta">{item.status}{" · "}{item.started?t("关联后不自动建工单","No automatic tickets when linked"):t("关联后自动建工单","Automatic tickets when linked")}</small></span></label>}
       {reasons[item.id]?<p role="alert">{String(reasons[item.id])}</p>:null}
     </div>)}
-    {options?.length===0 && <p>{t("此客户没有可关联的项目。请先新增项目，再重新读取。","No eligible projects for this customer. Create a project and reload.")} <button className="pm-link" onClick={()=>retry()}>{t("重新读取","Reload")}</button></p>}
+    {options?.length===0 && <p>{t("这个客户下没有可关联的项目：可能都已关联到其他 HubSpot 项目，或已终止、归档、暂停。","This customer has no project to link: they may all be linked to other HubSpot projects, or terminated, archived or paused.")}{change && <> <button className="pm-link" onClick={change}>{t("更换客户","Change customer")}</button></>} <button className="pm-link" onClick={()=>retry()}>{t("重新读取","Reload")}</button></p>}
+    {options && <p className="hs-bind-foot">{t("已终止、已归档、已暂停的项目，以及已关联的项目，不在这里列出。","Terminated, archived, paused and already linked projects are not listed.")}</p>}
     {asking && choice && <FirstLinkDialog group host={document.querySelector(".app-shell")??document.body} locale={locale} choice={choice} clientName={clientName}
       dueCount={null} busy={busy} error={error} onChange={setChoice} onCancel={()=>setAsking(false)} onConfirm={()=>void submit(true)}/>}
   </Modal>;

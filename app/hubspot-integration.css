@@ -723,6 +723,8 @@ fieldset.hs-step { gap: 10px; }
 .hs-id-copy { font-size: 11px; color: var(--faint, var(--muted)); border-left: 1px solid var(--line); padding-left: 6px; }
 .hs-id-chip:hover .hs-id-copy { color: var(--accent); }
 .hs-ext-link { display: inline-flex; align-items: center; gap: 5px; text-decoration: none; }
+.hs-project-facts a.hs-ext-num { color: inherit; text-decoration: underline; text-underline-offset: 2px; text-decoration-color: color-mix(in srgb, currentColor 40%, transparent); }
+.hs-project-facts a.hs-ext-num:hover { text-decoration-color: currentColor; }
 
 .hs-detail-meta { margin: 0; padding-top: 14px; border-top: 1px solid var(--line-soft, var(--line));
   display: grid; grid-template-columns: repeat(4, minmax(120px, 1fr)); gap: 12px 20px; }
@@ -851,3 +853,13 @@ fieldset.hs-step { gap: 10px; }
   .pm-workspace .hs-ledger :is(td,th) { padding: 10px; }
   .hs-ledger-actions { flex-direction: column; }
 }
+
+/* Louie 2026-12-17: the link dialog says whose projects these are (and lets a free company change it), and per project
+   what linking does to its automatic tickets. */
+.hs-client-choices { display: grid; gap: 8px; margin-top: 10px; }
+.hs-client-choices button { display: flex; align-items: center; gap: 10px; justify-content: flex-start; text-align: start; }
+.hs-client-choices button small { color: var(--muted); font-weight: 500; }
+.hs-link-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 16px; }
+.hs-link-head > span { color: var(--muted); font-size: 13px; }
+.hs-ledger-option .hs-check > span { display: grid; gap: 2px; }
+.hs-option-meta { color: var(--muted); font-size: 12px; }

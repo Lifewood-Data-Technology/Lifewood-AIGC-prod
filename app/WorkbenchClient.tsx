@@ -23274,7 +23274,7 @@ function Workspace({
         );
       case "projects":
 if (account.access === "project") return <ProjectManagementWorkspace platform={platform} locale={locale} search={search} initialClientId={projectClientFilter} onOpen={openProject} onBack={()=>navigate("projects")} listLocation={pmListLocation} onListLocation={setPMListLocation} onProjectDeleted={onProjectDeleted} refreshPlatform={refreshPlatform} mutate={projectActResult} toast={toast} renderFile={file=><ProjectFileActions file={file} locale={locale}/>}
-          projectExtras={hubspotActive(platform.hubspot) ? project => <HubSpotProjectLinks summary={platform.hubspot} project={project} languages={platform.languages} clients={platform.clients} locale={locale} refresh={refresh} accountEmail={platform.account.email} localize={message => localizedError(message, locale)} /> : undefined}
+          projectExtras={hubspotActive(platform.hubspot) ? project => <HubSpotProjectLinks summary={platform.hubspot} project={project} languages={platform.languages} clients={platform.clients} locale={locale} refresh={refresh} accountEmail={platform.account.email} localize={message => localizedError(message, locale)} openHubSpot={id => navigate("projects", { section: "hubspot", hsId: id })} /> : undefined}
           listSection={new URLSearchParams(projectOverviewQuery).get("section") === "hubspot" ? "hubspot" : new URLSearchParams(projectOverviewQuery).get("section") === "intake" ? "intake" : "projects"}
           onListSection={section => navigate("projects", section === "projects" ? {} : { section })}
           hubspotQuery={projectOverviewQuery} onHubSpotLocation={params => navigate("projects", params)}
@@ -23313,7 +23313,7 @@ if (account.access === "project") return <ProjectManagementWorkspace platform={p
       case "project-detail":
         if (account.access === "project") return <ProjectManagementWorkspace platform={platform} locale={locale} selectedProjectId={selectedProjectId} selectedLanguageId={selectedLanguageId} onOpen={openProject} onBack={returnFromProject} listLocation={pmListLocation} onListLocation={setPMListLocation} onProjectDeleted={onProjectDeleted} refreshPlatform={refreshPlatform} mutate={projectActResult} toast={toast} renderFile={file=><ProjectFileActions file={file} locale={locale}/>}
           onOpenDirectBrief={requestId => navigate("projects", { section: "intake", request: requestId })}
-          projectExtras={hubspotActive(platform.hubspot) ? project => <HubSpotProjectLinks summary={platform.hubspot} project={project} languages={platform.languages} clients={platform.clients} locale={locale} refresh={refresh} accountEmail={platform.account.email} localize={message => localizedError(message, locale)} /> : undefined}/>;
+          projectExtras={hubspotActive(platform.hubspot) ? project => <HubSpotProjectLinks summary={platform.hubspot} project={project} languages={platform.languages} clients={platform.clients} locale={locale} refresh={refresh} accountEmail={platform.account.email} localize={message => localizedError(message, locale)} openHubSpot={id => navigate("projects", { section: "hubspot", hsId: id })} /> : undefined}/>;
         if(account.access === "production") {
           const task=platform.languages.find(item=>item.id===selectedLanguageId&&item.project_id===selectedProjectId);
           const project=platform.projects.find(item=>item.id===selectedProjectId);
