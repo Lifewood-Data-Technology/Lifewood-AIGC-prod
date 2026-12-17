@@ -43,6 +43,48 @@ const pathOf=(project:Project)=>api+"/"+encodeURIComponent(project.id);
 const nameOf=(project:Project,locale:Locale)=>hubspotSanitizeText(project.name,locale)||"#"+project.externalProjectId;
 const syncTime=(ms:number|null,locale:Locale)=>translate(locale)("最近同步时间","Last synced")+" · "+
   (ms?new Date(ms).toLocaleString(locale==="zh"?"zh-CN":"en-GB",{hour12:false}):translate(locale)("暂无记录","No completed sync"));
+const syncShort=(ms:number|null,locale:Locale)=>ms
+  ? translate(locale)("同步于 ","Synced ") + new Date(ms).toLocaleTimeString(locale==="zh"?"zh-CN":"en-GB",{hour:"2-digit",minute:"2-digit",hour12:false})
+  : translate(locale)("暂无同步","Not synced");
+function InfoTip({text,label}:{text:string;label:string}){
+  const [hovered,setHovered]=useState(false);
+  const [pinned,setPinned]=useState(false);
+  const [pos,setPos]=useState<{top:number;left:number}|null>(null);
+  const btn=useRef<HTMLButtonElement>(null);
+  const pop=useRef<HTMLSpanElement>(null);
+  const id=useId();
+  const open=hovered||pinned;
+  const place=()=>{
+    const r=btn.current?.getBoundingClientRect();
+    if(!r || (!r.width && !r.height))return;
+    const width=Math.min(260,pop.current?.offsetWidth||220);
+    const left=Math.max(12,Math.min(window.innerWidth-width-12,r.left+r.width/2-width/2));
+    setPos({top:r.bottom+8,left});
+  };
+  const enter=()=>{place();setHovered(true);};
+  const close=()=>{setHovered(false);setPinned(false);};
+  return <span className={"hs-tip-wrap"+(open?" is-open":"")}
+    onMouseEnter={enter} onMouseLeave={()=>setHovered(false)}
+    onBlur={event=>{if(!event.currentTarget.contains(event.relatedTarget as Node|null))close();}}>
+    <button ref={btn} type="button" className="hs-tip-btn" aria-label={label} aria-expanded={open} aria-describedby={id}
+      onFocus={enter}
+      onClick={event=>{event.stopPropagation();place();if(pinned){setPinned(false);setHovered(false);}else setPinned(true);}}
+      onKeyDown={event=>{if(event.key==="Escape")close();}}>
+      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6.75" stroke="currentColor" strokeWidth="1.4"/><path d="M8 7.2v4M8 4.6v.4" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"/></svg>
+    </button>
+    <span ref={pop} id={id} role="tooltip" className="hs-tip-pop" style={pos?{top:pos.top,left:pos.left}:undefined}>{text}</span>
+  </span>;
+}
+function renderLedgerStatus(project:Pick<Project,"syncState"|"flags">,locale:Locale,unlinkedPill=false):ReactNode{
+  const t=translate(locale),state=project.syncState;
+  if(state==="pending_review")return <span className="hs-pill warn">{t("待复核","Needs review")}</span>;
+  if(state==="paused_recycled")return <span className="hs-pill muted">{t("已暂停","Paused")}</span>;
+  // Only a Project a PM set aside is "ignored"; a history-only row from the old ticket intake keeps its own name.
+  if(state==="history_only" && project.flags.includes("dismissed_in_aigc"))return <span className="hs-pill muted">{t("已忽略","Ignored")}</span>;
+  if(state==="staging")return unlinkedPill?<span className="hs-pill neutral">{t("未关联","Unlinked")}</span>:null;
+  if(state==="synced")return unlinkedPill?<span className="hs-pill ok">{t("已同步","Synced")}</span>:null;
+  return <HubSpotSyncBadge state={state} locale={locale}/>;
+}
 const busyText=(locale:Locale)=><><span className="hs-spin" aria-hidden="true"/>{translate(locale)("处理中…","Working…")}</>;
 function Loading({locale}:{locale:Locale}){
   return <div role="status" className="hs-ledger-loading"><span className="hs-spin"/>{translate(locale)("正在读取…","Loading…")}</div>;
@@ -107,7 +149,7 @@ function LedgerRead(props:ReadProps){
     if(id && previousId.current!==id)node?.querySelector("h2")?.focus();
     if(!id && previousId.current){
       const row=node?.querySelector<HTMLButtonElement>(`[data-project-id="${previousId.current}"]`);
-      (row??node?.querySelector<HTMLButtonElement>(".pm-tabs [aria-pressed=true]"))?.focus();
+      (row??node?.querySelector<HTMLButtonElement>(".hs-ledger-seg [aria-pressed=true]"))?.focus();
     }
     previousId.current=id;
   },[id,pending,error]);
@@ -130,7 +172,9 @@ function LedgerRead(props:ReadProps){
   },[id,path,locale,signedIn,version]);
   const controls={reload,done};
   return <>
-    {id && <button className="pm-link hs-ledger-back" onClick={()=>go({})}>{t("返回列表","Back to list")}</button>}
+    {id && <div className="hs-detail-nav"><button type="button" className="hs-ledger-back" onClick={()=>go({})}>
+      <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M10 3.5 5.5 8 10 12.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"/></svg>
+      {t("返回列表","Back to list")}</button></div>}
     {!error && pending && (value?<div className="hs-ledger-progress"><Loading locale={locale}/></div>:<Loading locale={locale}/>)}
     <div className="hs-ledger-content" ref={content} aria-busy={pending&&!error} inert={!error&&!!value&&pending&&(!!id||"project" in value)}>
       {value && "rows" in value && (!id||!error)?
@@ -172,47 +216,106 @@ function List({list,locale,go,q,deseret,reload,done,signedIn,refresh,pending,rea
       ? t("已恢复。该项目在 HubSpot 已取消、完成或删除，重新打开后才会出现在未关联列表。","Restored. HubSpot cancelled, completed or deleted this project. It will appear in Unlinked when reopened.")
       : t("已恢复到未关联列表。","Project restored to Unlinked."));
   };
+  const emptyAction=q
+    ? {label:t("清空搜索","Clear search"),run:()=>go({hsQ:"",hsPage:"1",hsView:view})}
+    : page>1
+    ? {label:t("返回第 1 页","Back to page 1"),run:()=>go({hsPage:"1"})}
+    : view==="linked" && counts.unlinked>0
+    ? {label:t(`查看未关联项目（${counts.unlinked}）`,`View unlinked (${counts.unlinked})`),run:()=>go({hsQ:"",hsPage:"1",hsView:"unlinked"})}
+    : (view==="linked" || view==="unlinked") && list.bindingEnabled
+    ? {label:t("添加 HubSpot 项目","Add HubSpot project"),run:()=>setForm("ingest")}
+    : view==="unlinked" && counts.linked>0
+    ? {label:t(`查看已关联项目（${counts.linked}）`,`View linked (${counts.linked})`),run:()=>go({hsQ:"",hsPage:"1",hsView:"linked"})}
+    : null;
+  const ticketScopeTip=t("仅统计 AIGC 工单管道内的工单。","Only tickets in the AIGC ticket pipeline are counted.");
   return <>
-    <div className="hs-ledger-bar"><div className="pm-tabs" role="group" aria-label={t("关联状态","Link status")}>
-      {views.map(key=><button key={key} aria-pressed={requestedView===key} onClick={()=>go({hsView:key,hsPage:"1"})}>{names[key]} <b className="pm-section-count">{counts[key]}</b></button>)}
-    </div><small>{syncTime(list.syncedThroughMs,locale)}</small></div>
-    <div className="hs-ledger-bar">
-      <form onSubmit={event=>{event.preventDefault();if(search.trim()===q && page===1)reload();else go({hsQ:search.trim(),hsPage:"1"});}}>
-        <input type="search" maxLength={100} value={search} onChange={event=>setSearch(event.target.value)}
-          aria-label={t("搜索项目","Search projects")} placeholder={t("名称、客户、Project ID","Name, customer or project ID")}/>
-        <button className="secondary-button">{t("搜索","Search")}</button></form>
-      <label className="hs-check"><input type="checkbox" role="switch" checked={deseret} onChange={()=>go({deseret:deseret?"0":"1",hsPage:"1"})}/>
-        {t("显示 Deseret 自动创建的项目","Show projects created automatically by Deseret")}</label>
-      {list.bindingEnabled && <button className="primary-button" disabled={pending} onClick={()=>setForm("ingest")}>{t("添加 HubSpot Project","Add HubSpot project")}</button>}
+    <div className="hs-ledger-head">
+      <div className="hs-ledger-seg" role="group" aria-label={t("关联状态","Link status")}>
+        {views.map(key=><button key={key} type="button" aria-pressed={requestedView===key} onClick={()=>go({hsView:key,hsPage:"1"})}>
+          <span>{names[key]}</span><b className="hs-seg-count">{counts[key]}</b>
+        </button>)}
+      </div>
+      <div className="hs-ledger-meta-tools">
+        <label className="hs-switch-control" title={t("开启后同时列出 Deseret 系统自动创建的 HubSpot 项目","Include HubSpot projects created automatically by Deseret")}>
+          <input type="checkbox" role="switch" checked={deseret} onChange={()=>go({deseret:deseret?"0":"1",hsPage:"1"})}/>
+          <span>{t("含 Deseret 自动项目","Auto Deseret")}</span>
+        </label>
+        <span className="hs-meta-sep" aria-hidden="true"/>
+        <small className="hs-sync-stamp" title={syncTime(list.syncedThroughMs,locale)}>{syncShort(list.syncedThroughMs,locale)}</small>
+      </div>
+    </div>
+    <div className="hs-ledger-toolbar">
+      <form className="hs-ledger-search" onSubmit={event=>{event.preventDefault();if(search.trim()===q && page===1)reload();else go({hsQ:search.trim(),hsPage:"1"});}}>
+        <div className="hs-search-box">
+          <svg className="hs-search-ico" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="7" cy="7" r="4.8" stroke="currentColor" strokeWidth="1.5"/><path d="m10.8 10.8 3 3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/></svg>
+          <input type="search" maxLength={100} value={search} onChange={event=>setSearch(event.target.value)}
+            aria-label={t("搜索项目","Search projects")} placeholder={t("名称、客户、Project ID","Name, customer or project ID")}/>
+          {search && <button type="button" className="hs-search-clear" aria-label={t("清空输入","Clear input")}
+            onClick={()=>{setSearch("");if(q)go({hsQ:"",hsPage:"1"});}}>×</button>}
+        </div>
+        <button className="secondary-button">{t("搜索","Search")}</button>
+      </form>
+      {list.bindingEnabled && <button type="button" className="hs-add-btn" disabled={pending} onClick={()=>setForm("ingest")}>
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round"/></svg>
+        {t("添加 HubSpot 项目","Add HubSpot project")}</button>}
     </div>
     {readError?<Problem message={readError} locale={locale} retry={reload}/>:<>
     {error && <Problem message={error} locale={locale} retry={()=>{setError("");reload();}}/>}
-    <small>{t("仅统计 AIGC 工单管道内的工单。","Only tickets in the AIGC ticket pipeline are counted.")}</small>
     {rows.length?<div className="hs-ledger-scroll" inert={pending}><table>
-      <thead><tr>{[t("HubSpot 项目","HubSpot project"),t("客户","Customer"),t("阶段","Stage"),t("服务类型","Service type"),t("目标截止","Target due date"),
-        t("AIGC 项目数","AIGC projects"),t("工单（已关闭 / 总数）","Tickets (closed / total)"),t("提示","Notes"),t("操作","Actions")].map(label=><th key={label}>{label}</th>)}</tr></thead>
-      <tbody>{rows.map(p=><tr key={p.id} className="hs-ledger-row" onClick={()=>open(p)}>
-        <td><button className="pm-link" data-project-id={p.id} onClick={event=>{event.stopPropagation();open(p);}}>{nameOf(p,locale)}</button><small>#{p.externalProjectId}</small></td>
-        <td>{p.clientName||p.companyName||"—"}</td><td><HubSpotProjectStageBadge stage={p.stage} locale={locale}/></td>
-        <td>{hubspotProjectService(p.serviceType,locale)}</td><td>{hubspotDate(p.dueDate)||"—"}</td>
-        <td>{p.bindingCount}</td><td>{p.knownTicketCount===0 && p.ticketCount?"—":p.closedTicketCount??"—"} / {p.flags.includes("ownership_changed")?"—":p.ticketCount}</td>
-        <td>{p.syncState==="pending_review"?<span className="hs-pill warn">{t("待复核","Needs review")}</span>:<HubSpotSyncBadge state={p.syncState} locale={locale}/>}
-          {!!p.nonAigcCount && <small>{t(`非 AIGC 创建 ${p.nonAigcCount} 张`,`${p.nonAigcCount} not created by AIGC`)}</small>}
-          {((p.knownTicketCount??0)<p.ticketCount || p.flags.includes(hubspotTicketOverflowFlag)) && <small>{t("部分工单状态未获取","Some ticket statuses unavailable")}</small>}</td>
-        <td onClick={event=>event.stopPropagation()}><div className="hs-ledger-actions"><button className="pm-link" onClick={()=>open(p)}>{t("查看","View")}</button>
-          {view==="unlinked" && p.syncState!=="pending_review" && <button className="pm-link" onClick={()=>setForm(p)}>{t("忽略","Ignore")}</button>}
-          {view==="dismissed" && <button className="pm-link" disabled={!!busy} onClick={()=>void restore(p)}>{busy===p.id?busyText(locale):t("恢复","Restore")}</button>}</div></td>
-      </tr>)}</tbody></table></div>:<div className="hs-empty" inert={pending}>
-      <p>{q?t("没有匹配的项目。请尝试客户名称或输入 Project ID。","No matches. Try a customer name or project ID."):
-        page>1?t("此页已无项目，请返回上一页。","This page is empty. Go back one page."):
-        view==="linked"?t("还没有关联的 HubSpot 项目。可在新增项目时选择，或从『未关联』中选择一个开始。","No linked HubSpot projects yet. Choose one when creating a project or start in Unlinked."):
-        view==="unlinked"?t("当前没有未关联的项目。","There are no unlinked projects."):t("还没有忽略过项目。","No projects have been ignored.")}</p>
-      <button className="secondary-button" onClick={()=>go({hsQ:"",hsPage:"1",hsView:q?view:view==="linked"?"unlinked":"linked"})}>{q?t("清空搜索","Clear search"):t("切换视图","Switch view")}</button></div>}
-    <div className="hs-ledger-bar" ref={pager}>
-      {page>1 && <button className="secondary-button" onClick={event=>move(event.currentTarget,page-1)}>{t("上一页","Previous")}</button>}
+      <thead><tr>
+        <th>{t("HubSpot 项目","HubSpot project")}</th>
+        <th>{t("客户","Customer")}</th>
+        <th>{t("阶段","Stage")}</th>
+        <th>{t("服务类型","Service type")}</th>
+        <th className="hs-col-num">{t("目标截止","Target due date")}</th>
+        <th className="hs-col-num">{t("AIGC 项目数","AIGC projects")}</th>
+        <th className="hs-col-num"><span className="hs-th-tip">{t("工单（已关闭 / 总数）","Tickets (closed / total)")}<InfoTip text={ticketScopeTip} label={t("工单统计口径说明","Ticket count scope")}/></span></th>
+        <th>{t("提示","Notes")}</th>
+        <th>{t("操作","Actions")}</th>
+      </tr></thead>
+      <tbody>{rows.map(p=>{
+        const statusBadge=renderLedgerStatus(p,locale,false);
+        const incompleteRow=((p.knownTicketCount??0)<p.ticketCount || p.flags.includes(hubspotTicketOverflowFlag));
+        const hasNotes=Boolean(statusBadge) || !!p.nonAigcCount || incompleteRow;
+        return <tr key={p.id} className="hs-ledger-row" onClick={()=>open(p)}>
+          <td><button className="pm-link hs-proj-link" data-project-id={p.id} onClick={event=>{event.stopPropagation();open(p);}}>{nameOf(p,locale)}</button><small className="hs-code">#{p.externalProjectId}</small></td>
+          <td>{p.clientName||p.companyName||<span className="hs-dash">—</span>}</td>
+          <td><HubSpotProjectStageBadge stage={p.stage} locale={locale}/></td>
+          <td>{hubspotProjectService(p.serviceType,locale)}</td>
+          <td className="hs-col-num hs-num">{hubspotDate(p.dueDate)||<span className="hs-dash">—</span>}</td>
+          <td className="hs-col-num hs-num">{p.bindingCount}</td>
+          <td className="hs-col-num hs-num">{p.knownTicketCount===0 && p.ticketCount?"—":p.closedTicketCount??"—"} / {p.flags.includes("ownership_changed")?"—":p.ticketCount}</td>
+          <td>{hasNotes?<div className="hs-note-stack">
+            {statusBadge}
+            {!!p.nonAigcCount && <span className="hs-note-tag">{t(`非 AIGC 创建 ${p.nonAigcCount} 张`,`${p.nonAigcCount} not created by AIGC`)}</span>}
+            {incompleteRow && <span className="hs-note-tag warn">{t("部分工单状态未获取","Some ticket statuses unavailable")}</span>}
+          </div>:<span className="hs-dash">—</span>}</td>
+          <td onClick={event=>event.stopPropagation()}><div className="hs-ledger-actions">
+            <button type="button" className="hs-act-btn primary" onClick={()=>open(p)}>{t("查看","View")}</button>
+            {view==="unlinked" && p.syncState!=="pending_review" && <button type="button" className="hs-act-btn subtle" onClick={()=>setForm(p)}>{t("忽略","Ignore")}</button>}
+            {view==="dismissed" && <button type="button" className="hs-act-btn primary" disabled={!!busy} onClick={()=>void restore(p)}>{busy===p.id?busyText(locale):t("恢复","Restore")}</button>}
+          </div></td>
+        </tr>;
+      })}</tbody></table></div>:<div className="hs-empty-card" inert={pending}>
+      <div className="hs-empty-icon" aria-hidden="true">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none"><rect x="3" y="4" width="18" height="16" rx="3" stroke="currentColor" strokeWidth="1.5"/><path d="M3 9h18M8 14h5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/></svg>
+      </div>
+      <p className="hs-empty-title">{q?t("没有匹配的项目","No matching projects"):
+        page>1?t("此页已无项目","This page is empty"):
+        view==="linked"?t("还没有关联的 HubSpot 项目","No linked HubSpot projects yet"):
+        view==="unlinked"?t("当前没有未关联的项目","No unlinked projects"):t("还没有忽略过项目","No ignored projects")}</p>
+      <p className="hs-empty-desc">{q?t("请尝试客户名称或输入 Project ID。","Try a customer name or project ID."):
+        page>1?t("请返回上一页查看列表。","Go back one page to view the list."):
+        view==="linked"?t("可在新增项目时选择，或从「未关联」中选择一个开始关联。","Choose one when creating a project or start from Unlinked."):
+        view==="unlinked"?t("如需收录历史项目，可按 Project ID 直接读取。","Add a legacy project directly by entering its Project ID."):
+        t("在「未关联」列表中忽略的项目会暂存于此，随时可恢复。","Projects ignored from Unlinked stay here and can be restored anytime.")}</p>
+      {emptyAction && <button type="button" className="secondary-button" onClick={emptyAction.run}>{emptyAction.label}</button>}
+    </div>}
+    {rows.length>0 && (page>1 || list.hasMore ? <div className="hs-ledger-bar hs-ledger-pager" ref={pager}>
+      <div className="hs-inline">{page>1 && <button className="secondary-button" onClick={event=>move(event.currentTarget,page-1)}>{t("上一页","Previous")}</button>}
       <small>{t(`第 ${page} 页 · 每页 50 行`,`Page ${page} · 50 per page`)}</small>
-      {list.hasMore && page<9999 && <button className="secondary-button" onClick={event=>move(event.currentTarget,page+1)}>{t("下一页","Next")}</button>}
-    </div>
+      {list.hasMore && page<9999 && <button className="secondary-button" onClick={event=>move(event.currentTarget,page+1)}>{t("下一页","Next")}</button>}</div>
+    </div> : <div className="hs-ledger-foot"><small>{t(`共 ${rows.length} 项`,`${rows.length} items`)}</small></div>)}
     </>}
     {form && <ListDialog locale={locale} form={form} close={()=>setForm(null)} signedIn={signedIn} finish={id=>{
       setForm(null);if(id){refresh();go({hsId:id});}else done(t("已忽略，可在「已忽略」中恢复。","Ignored. Restore it under Ignored."));}}/>}
@@ -242,7 +345,7 @@ function ListDialog({locale,form,close,finish,signedIn}:{locale:Locale;form:Proj
     }
     setBusy(false);
   }
-  return <Modal title={adding?t("添加 HubSpot Project","Add HubSpot project"):nameOf(form,locale)} close={close} locale={locale} busy={busy}
+  return <Modal title={adding?t("添加 HubSpot 项目","Add HubSpot project"):nameOf(form,locale)} close={close} locale={locale} busy={busy}
     footer={<button type="submit" form={formId} className="primary-button" disabled={busy}>{busy?busyText(locale):failed?t("重试","Retry"):adding?t("读取","Read"):t("确认忽略","Ignore project")}</button>}>
     <form id={formId} onSubmit={event=>{event.preventDefault();void submit();}}>
     <label className="hs-field">{adding?"Project ID":t("忽略原因","Reason for ignoring")}
@@ -312,23 +415,48 @@ function ProjectDetail(props:ReadProps & Controls & {detail:Detail;message:Messa
     if(result.data?.linkId!==p.id || !result.data.released?.includes(id))return fail(409);
     done(t(`工单 #${id} 已标为无需关联。`,`Ticket #${id} marked as needing no link.`));
   }
+  const [copiedId,setCopiedId]=useState(false);
+  const copyProjectId=()=>{
+    void navigator.clipboard?.writeText(p.externalProjectId).then(()=>{setCopiedId(true);window.setTimeout(()=>setCopiedId(false),1800);}).catch(()=>{});
+  };
+  const customerLabel=p.clientName||String(data.clients.find(c=>c.id===p.matchedClientId)?.name||p.companyName||"");
+  const detailTicketTip=t("总数仅统计 AIGC 工单管道内的工单，其他项目经理的工单不列明细。","Totals cover the AIGC ticket pipeline only. Other managers’ ticket details are hidden.");
   const groups:[string,string[],number][]=[
     [t("本人项目已关联","Linked to my projects"),detail.tickets.map(item=>item.ticketId),detail.tickets.length],
     [t("关联前已存在","Existing before linking"),stats.baselineTicketIds,stats.baseline],
     [t("关联后新增","Added after linking"),stats.unsettled?[]:stats.addedTicketIds,stats.added]
   ];
   return <>
-    <div className="hs-card">
-      <div className="hs-ledger-bar"><div><h2 tabIndex={-1}>{nameOf(p,locale)}</h2><HubSpotProjectStageBadge stage={p.stage} locale={locale}/> <HubSpotSyncBadge state={p.syncState} locale={locale}/></div>
+    <div className="hs-card hs-detail-hero">
+      <div className="hs-detail-top">
+        <div className="hs-detail-heading">
+          <div className="hs-detail-title-row">
+            <h2 tabIndex={-1}>{nameOf(p,locale)}</h2>
+            <button type="button" className="hs-id-chip" title={t("点击复制 Project ID","Copy Project ID")} onClick={copyProjectId}>
+              <span className="hs-code">#{p.externalProjectId}</span>
+              <span className="hs-id-copy">{copiedId?t("已复制","Copied"):t("复制","Copy")}</span>
+            </button>
+          </div>
+          <div className="hs-detail-badges">
+            <HubSpotProjectStageBadge stage={p.stage} locale={locale}/>
+            {renderLedgerStatus(p,locale,true)}
+            <span className="hs-meta-sep" aria-hidden="true"/>
+            <small className="hs-sync-stamp" title={syncTime(detail.syncedThroughMs,locale)}>{syncTime(detail.syncedThroughMs,locale)}</small>
+          </div>
+        </div>
         <div className="hs-inline">
-          {/^[0-9]+$/.test(detail.portalId) && <a target="_blank" rel="noopener noreferrer" className="secondary-button"
-            href={`https://app.hubspot.com/contacts/${detail.portalId}/record/0-970/${encodeURIComponent(p.externalProjectId)}`}>{t("在 HubSpot 打开","Open in HubSpot")}</a>}
+          {/^[0-9]+$/.test(detail.portalId) && <a target="_blank" rel="noopener noreferrer" className="secondary-button hs-ext-link"
+            href={`https://app.hubspot.com/contacts/${detail.portalId}/record/0-970/${encodeURIComponent(p.externalProjectId)}`}>{t("在 HubSpot 打开","Open in HubSpot")}<span aria-hidden="true">↗</span></a>}
           {detail.actions.includes("bind") && <button className="primary-button" onClick={()=>{if(signedIn())setLink(true);}}>{t("关联 AIGC 项目","Link AIGC projects")}</button>}
-        </div></div>
-      <dl className="hs-facts">{[[t("服务类型","Service type"),hubspotProjectService(p.serviceType,locale)],[t("所有者","Owner"),p.ownerEmail],
-        [t("目标截止","Target due date"),hubspotDate(p.dueDate)],["Project ID",p.externalProjectId],[t("客户","Customer"),p.clientName||String(data.clients.find(c=>c.id===p.matchedClientId)?.name||p.companyName||"")]].map(([label,value])=>
-        <div key={label}><dt>{label}</dt><dd>{value||"—"}</dd></div>)}</dl>
-      <small>{syncTime(detail.syncedThroughMs,locale)}</small>
+        </div>
+      </div>
+      <dl className="hs-detail-meta">{[
+        [t("客户","Customer"),customerLabel],
+        [t("服务类型","Service type"),hubspotProjectService(p.serviceType,locale)],
+        [t("所有者","Owner"),p.ownerEmail],
+        [t("目标截止","Target due date"),hubspotDate(p.dueDate)]
+      ].map(([label,value])=>
+        <div key={label}><dt>{label}</dt><dd className={label===t("目标截止","Target due date")?"hs-num":undefined}>{value||"—"}</dd></div>)}</dl>
     </div>
     {check && <Notice tone="warn" title={p.flags.includes("ownership_changed")?t("主公司已变更，待复核","Primary company changed. Review required."):t("项目待复核","Project needs review")}>
       <button className="pm-link" aria-expanded={review} onClick={()=>setReview(!review)}>{review?t("收起","Collapse"):t("查看","View")}</button>
@@ -342,45 +470,66 @@ function ProjectDetail(props:ReadProps & Controls & {detail:Detail;message:Messa
     {!check && !incomplete && detail.bindBlocked && <Notice tone="info" title={hubspotLinkRefusalText(locale,{status:409,code:detail.bindBlocked})}/>}
     <Flash message={message}>{undo && canOpen && <button className="pm-link" disabled={!!busy} onClick={()=>enable(undo)}>{t("撤销","Undo")}</button>}</Flash>
     {error && <Problem locale={locale} message={error} retry={()=>{setError("");reload();}}/>}
-    <h3>{t("已关联的 AIGC 项目","Linked AIGC projects")} · {p.bindingCount}</h3>
-    {p.sharedTicketsPaused && p.binding==="shared" && <p>{t("系统已暂停自动建单。下方显示项目设置，恢复后按届时符合条件的语言版本建单。","Automatic ticket creation is paused. The settings below apply to eligible versions when creation resumes.")}</p>}
-    {mine.length>0?<div className="hs-ledger-scroll"><table>
-      <thead><tr>{[t("项目","Project"),t("视频 / 语言","Videos / languages"),t("完成情况","Completed"),t("业务状态","Business status"),
-        t("自动创建工单","Automatic tickets"),t("操作","Actions")].map(label=><th key={label}>{label}</th>)}</tr></thead>
-      <tbody>{mine.map(b=><tr key={b.projectId}>
-        <td>{b.name}{b.terminatedOpenTickets>0 && <small className="hs-pill warn">{t(`已终止任务有 ${b.terminatedOpenTickets} 张工单尚未确认关闭`,`Closure unconfirmed for ${b.terminatedOpenTickets} tickets of terminated tasks`)}</small>}
-          {b.remoteTicketsRemain && <small>{t("删除本地项目后，HubSpot 仍保留工单。","Deleting the local project leaves its tickets in HubSpot.")}</small>}</td>
-        <td>{data.videos.filter(video=>video.project_id===b.projectId).length} / {b.languageCount}</td><td>{b.deliveredCount} / {b.languageCount}</td>
-        <td>{props.status(b.status)}</td><td>{canOpen||b.autoTicket?<button className={"hs-pill "+(b.autoTicket?"ok":"muted")} role="switch"
-          aria-checked={b.autoTicket} aria-label={b.name+" · "+t("自动创建工单","Automatic tickets")} disabled={!!busy}
-          onClick={()=>b.autoTicket?disable(b):enable(b)}>
-          {busy===b.projectId?busyText(locale):b.autoTicket?t("已开启","On"):t("已关闭","Off")}</button>:t("已关闭","Off")}</td>
-        <td>{b.unbindBlocked==="HAS_TICKETS"?t("已有工单，无法解除关联","Cannot unlink while tickets exist"):
-          b.unbindBlocked?t("有写入尚未完成，稍后再解除关联","Writes are pending. Try again later."):
-          <button className="pm-link danger-text" disabled={!!busy} onClick={()=>setPrompt({binding:b,count:null})}>{t("解除关联","Unlink")}</button>}</td>
-      </tr>)}</tbody></table></div>:<p className="hs-empty">{p.binding==="exclusive"&&p.bindingCount?t("一对一关联，请在项目详情中查看。","View this one-to-one link in project details."):t("暂无由你负责的关联项目。","No linked projects managed by you.")}</p>}
-    {hidden>0 && <p>{t(`另有 ${hidden} 个项目由其他项目经理负责`,`${hidden} more managed by other project managers`)}</p>}
-    <h3>{t("工单","Tickets")} · {p.flags.includes("ownership_changed")?"—":stats.total}</h3>
-    <small>{t("总数仅统计 AIGC 工单管道内的工单，其他项目经理的工单不列明细。","Totals cover the AIGC ticket pipeline only. Other managers’ ticket details are hidden.")}</small>
-    {stats.unsettled && <Notice tone="info" title={t("有工单正在创建，稍后显示。","Tickets are being created and will appear shortly.")}><button className="pm-link" onClick={reload}>{t("重新读取","Reload")}</button></Notice>}
-    {groups.map(([source,ids,count],index)=><details key={source} open className="hs-ledger-group"><summary>{source} · {count}</summary>
-      {ids.length>0?<div className="hs-ledger-scroll"><table><thead><tr>{[t("工单","Ticket"),t("来源","Source"),t("对应的语言版本","Language version"),t("状态","Status"),t("操作","Actions")].map(label=><th key={label}>{label}</th>)}</tr></thead>
-        <tbody>{ids.map(id=>{
-          const ticket=index===0?detail.tickets.find(item=>item.ticketId===id):null;
-          const local=ticket && data.languages.find(task=>task.id===ticket.languageProjectId && task.project_id===ticket.projectId);
-          const snapshot=ticket && summary.links.find(item=>item.ticketId===id && item.projectId===ticket.projectId && item.languageProjectId===ticket.languageProjectId);
-          const start=hubspotDate(local?.production_start_date),remote=hubspotDate(snapshot?.startDate);
-          return <tr key={id}><td>#{id}{snapshot?.subject && <small>{hubspotSanitizeText(snapshot.subject,locale)}</small>}</td>
-            <td><span className={"hs-pill "+["ok","muted","warn"][index]}>{!ticket?source:snapshot?.bindingMode==="aigc_origin"?t("AIGC 创建","Created by AIGC"):
-              snapshot?.bindingMode==="manual_bind"?t("手动关联","Linked manually"):t("已关联","Linked")}</span></td>
-            <td>{ticket?[mine.find(b=>b.projectId===ticket.projectId)?.name,local?.video_name,local && languageLabel(local.language_code,local.language,locale)].filter(Boolean).join(" · "):"—"}
-              {start && remote && start!==remote && <small className="hs-pill warn">{t("开始日期不一致","Start dates differ")} · AIGC {start} · HubSpot {remote}</small>}</td>
-            <td>{ticket?<><HubSpotSyncBadge state={ticket.syncState} locale={locale}/>{snapshot?.stage && <HubSpotStageBadge stage={snapshot.stage} locale={locale}/>}
-              {local?.status==="已终止" && snapshot?.stage && snapshot.stage!=="Completed" && <small className="hs-pill warn">{t("对应任务已终止，工单待处理","Task terminated. Ticket needs attention.")}</small>}</>:t("状态未获取","Status unavailable")}</td>
-            <td>{index===2 && canHandleAdded?<div className="hs-ledger-actions">{manualProjects.length>0 && <button className="pm-link" disabled={!!busy} onClick={()=>setManual(id)}>{t("关联到语言版本","Link to a language version")}</button>}
-              <button className="pm-link" disabled={!!busy} onClick={()=>setReleaseId(id)}>{t("无需关联","No link needed")}</button></div>:index===1?t("本期不处理","No action this phase"):"—"}</td></tr>;
-        })}</tbody></table></div>:<p className="hs-empty">{t("此组暂无可显示的工单。","No visible tickets in this group.")}</p>}
-    </details>)}
+    <section className="hs-section-card">
+      <div className="hs-section-head">
+        <h3>{t("已关联的 AIGC 项目","Linked AIGC projects")} <span className="hs-count-pill">{p.bindingCount}</span></h3>
+        {hidden>0 && <span className="hs-note-tag">{t(`另有 ${hidden} 个项目由其他项目经理负责`,`${hidden} more managed by other project managers`)}</span>}
+      </div>
+      {p.sharedTicketsPaused && p.binding==="shared" && <div className="hs-section-banner">{t("系统已暂停自动建单。下方显示项目设置，恢复后按届时符合条件的语言版本建单。","Automatic ticket creation is paused. The settings below apply to eligible versions when creation resumes.")}</div>}
+      {mine.length>0?<div className="hs-ledger-scroll hs-section-table"><table>
+        <thead><tr>{[t("项目","Project"),t("视频 / 语言","Videos / languages"),t("完成情况","Completed"),t("业务状态","Business status"),
+          t("自动创建工单","Automatic tickets"),t("操作","Actions")].map(label=><th key={label}>{label}</th>)}</tr></thead>
+        <tbody>{mine.map(b=><tr key={b.projectId}>
+          <td><strong>{b.name}</strong>{b.terminatedOpenTickets>0 && <small className="hs-pill warn">{t(`已终止任务有 ${b.terminatedOpenTickets} 张工单尚未确认关闭`,`Closure unconfirmed for ${b.terminatedOpenTickets} tickets of terminated tasks`)}</small>}
+            {b.remoteTicketsRemain && <small>{t("删除本地项目后，HubSpot 仍保留工单。","Deleting the local project leaves its tickets in HubSpot.")}</small>}</td>
+          <td className="hs-num">{data.videos.filter(video=>video.project_id===b.projectId).length} / {b.languageCount}</td>
+          <td className="hs-num">{b.deliveredCount} / {b.languageCount}</td>
+          <td>{props.status(b.status)}</td><td>{canOpen||b.autoTicket?<button className={"hs-pill hs-switch-pill "+(b.autoTicket?"ok":"muted")} role="switch"
+            aria-checked={b.autoTicket} aria-label={b.name+" · "+t("自动创建工单","Automatic tickets")} disabled={!!busy}
+            onClick={()=>b.autoTicket?disable(b):enable(b)}>
+            {busy===b.projectId?busyText(locale):b.autoTicket?t("已开启","On"):t("已关闭","Off")}</button>:t("已关闭","Off")}</td>
+          <td>{b.unbindBlocked==="HAS_TICKETS"?<span className="hs-inline-muted">{t("已有工单，无法解除关联","Cannot unlink while tickets exist")}</span>:
+            b.unbindBlocked?<span className="hs-inline-muted">{t("有写入尚未完成，稍后再解除关联","Writes are pending. Try again later.")}</span>:
+            <button className="pm-link danger-text" disabled={!!busy} onClick={()=>setPrompt({binding:b,count:null})}>{t("解除关联","Unlink")}</button>}</td>
+        </tr>)}</tbody></table></div>:<div className="hs-section-empty">
+        <p>{p.binding==="exclusive"&&p.bindingCount?t("一对一关联，请在项目详情中查看。","View this one-to-one link in project details."):t("暂无由你负责的关联项目。","No linked projects managed by you.")}</p>
+      </div>}
+    </section>
+    <section className="hs-tickets-section">
+      <div className="hs-section-head">
+        <h3>{t("工单","Tickets")} · {p.flags.includes("ownership_changed")?"—":stats.total}</h3>
+        <InfoTip text={detailTicketTip} label={t("工单统计口径说明","Ticket count scope")}/>
+      </div>
+      {stats.unsettled && <Notice tone="info" title={t("有工单正在创建，稍后显示。","Tickets are being created and will appear shortly.")}><button className="pm-link" onClick={reload}>{t("重新读取","Reload")}</button></Notice>}
+      {p.binding==="unlinked" ? <div className="hs-unlinked-tickets">
+        {p.flags.includes("ownership_changed") ?
+          <p>{t("主公司已变更，复核前不显示工单数量。","The primary company changed. The ticket count is hidden until it is reviewed.")}</p>
+        : stats.total>0 ? <>
+          <strong>{t(`HubSpot 名下当前已有 ${stats.total} 张工单`,`${stats.total} existing ticket(s) in HubSpot`)}</strong>
+          <p>{t("首次关联 AIGC 项目时，系统会实时核对并将已有工单归入「关联前已存在（基线）」，关联后即可查看完整分组明细。","When linked for the first time, existing tickets are verified and recorded as baseline. Full grouped details appear after linking.")}</p>
+        </> : <p>{t("当前 HubSpot 项目名下暂无工单。关联 AIGC 项目并开启自动建单后，新增视频将自动在此生成工单。","No tickets under this HubSpot project yet. Once linked with automatic tickets enabled, new videos will create tickets here.")}</p>}
+      </div> : <div className="hs-ticket-groups">
+        {groups.map(([source,ids,count],index)=><details key={source} open={ids.length>0} className={"hs-ledger-group"+(count===0?" is-empty":"")}>
+          <summary><span className="hs-group-title">{source}</span><span className="hs-count-pill">{count}</span></summary>
+          {ids.length>0?<div className="hs-ledger-scroll"><table><thead><tr>{[t("工单","Ticket"),t("来源","Source"),t("对应的语言版本","Language version"),t("状态","Status"),t("操作","Actions")].map(label=><th key={label}>{label}</th>)}</tr></thead>
+            <tbody>{ids.map(id=>{
+              const ticket=index===0?detail.tickets.find(item=>item.ticketId===id):null;
+              const local=ticket && data.languages.find(task=>task.id===ticket.languageProjectId && task.project_id===ticket.projectId);
+              const snapshot=ticket && summary.links.find(item=>item.ticketId===id && item.projectId===ticket.projectId && item.languageProjectId===ticket.languageProjectId);
+              const start=hubspotDate(local?.production_start_date),remote=hubspotDate(snapshot?.startDate);
+              return <tr key={id}><td className="hs-code">#{id}{snapshot?.subject && <small>{hubspotSanitizeText(snapshot.subject,locale)}</small>}</td>
+                <td><span className={"hs-pill "+["ok","muted","warn"][index]}>{!ticket?source:snapshot?.bindingMode==="aigc_origin"?t("AIGC 创建","Created by AIGC"):
+                  snapshot?.bindingMode==="manual_bind"?t("手动关联","Linked manually"):t("已关联","Linked")}</span></td>
+                <td>{ticket?[mine.find(b=>b.projectId===ticket.projectId)?.name,local?.video_name,local && languageLabel(local.language_code,local.language,locale)].filter(Boolean).join(" · "):"—"}
+                  {start && remote && start!==remote && <small className="hs-pill warn">{t("开始日期不一致","Start dates differ")} · AIGC {start} · HubSpot {remote}</small>}</td>
+                <td>{ticket?<div className="hs-status-stack"><HubSpotSyncBadge state={ticket.syncState} locale={locale}/>{snapshot?.stage && <HubSpotStageBadge stage={snapshot.stage} locale={locale}/>}
+                  {local?.status==="已终止" && snapshot?.stage && snapshot.stage!=="Completed" && <small className="hs-pill warn">{t("对应任务已终止，工单待处理","Task terminated. Ticket needs attention.")}</small>}</div>:t("状态未获取","Status unavailable")}</td>
+                <td>{index===2 && canHandleAdded?<div className="hs-ledger-actions">{manualProjects.length>0 && <button className="pm-link" disabled={!!busy} onClick={()=>setManual(id)}>{t("关联到语言版本","Link to a language version")}</button>}
+                  <button className="pm-link hs-muted-link" disabled={!!busy} onClick={()=>setReleaseId(id)}>{t("无需关联","No link needed")}</button></div>:index===1?<span className="hs-inline-muted">{t("本期不处理","No action this phase")}</span>:"—"}</td></tr>;
+            })}</tbody></table></div>:<p className="hs-empty">{t("此组暂无可显示的工单。","No visible tickets in this group.")}</p>}
+        </details>)}
+      </div>}
+    </section>
     {manual && manualProjects.length>0 && <HubSpotBindDialog locale={locale} summary={summary} languages={data.languages} project={manualProjects[0]}
       fixedTicket={{id:manual,projects:manualProjects,signedIn}} onClose={()=>setManual("")} onReload={refresh}
       onDone={()=>{setManual("");done(t("已关联语言版本。","Language version linked."));}}/>}

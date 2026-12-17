@@ -106,7 +106,7 @@ beforeEach(async()=>{
     if((mode==="slowList"&&url===api)||(mode==="slowRelease"&&url.endsWith("/release"))||(mode==="slowDetail"&&url===api+"/link-1"))
       await new Promise<void>(resolve=>{releaseResponse=resolve;});
     if(url===api) return mode==="offline"?reply({},503):reply({view:mode==="wrongList"?"linked":q.get("view"),page:Number(q.get("page")),pageSize:50,counts:{linked:51,unlinked:3,dismissed:2},
-      hasMore:q.get("page")==="1",rows:mode==="empty"?[]:[{...current.project,closedTicketCount:1,knownTicketCount:2,nonAigcCount:2}],bindingEnabled:true,syncedThroughMs:1777000000000});
+      hasMore:q.get("page")==="1",rows:mode==="empty"?[]:[{...current.project,closedTicketCount:mode==="cleanUnlinked"?0:1,knownTicketCount:mode==="cleanUnlinked"?1:2,nonAigcCount:mode==="cleanUnlinked"?0:2}],bindingEnabled:true,syncedThroughMs:1777000000000});
     if(url===api+"/ingest"){
       if(mode==="ingestFailed")return reply({},503);
       if(mode==="slowIngest")await new Promise<void>(resolve=>{releaseResponse=resolve;});
@@ -256,7 +256,7 @@ it("groups row actions with responsive spacing and clips the project label insid
   assert.match(css,/\.pm-hubspot-line:has\(> button\)\s*\{[^}]*overflow:\s*visible/);
 });
 it("focuses and submits single fields, showing retry only after a failed request",async()=>{
-  await show("&hsView=unlinked");await click("添加 HubSpot Project");
+  await show("&hsView=unlinked");await click("添加 HubSpot 项目");
   const input=dialog().querySelector("input")!;
   assert.ok(document.activeElement===input);assert.ok(input.form);
   await React.act(async()=>input.form!.requestSubmit());assert.ok(button("读取"));assert.ok(!button("重试"));
@@ -313,9 +313,9 @@ it("company review distinguishes my tickets from other managers' counts",()=>{
 });
 it("reads again after failure and adds by ID with validation and focus restoration",async()=>{
   mode="offline";await show("");assert.ok(document.querySelector('[role=alert]'));mode="";await click("重新读取");
-  const trigger=button("添加 HubSpot Project")!;trigger.focus();await click("添加 HubSpot Project");assert.ok(dialog().contains(document.activeElement));
+  const trigger=button("添加 HubSpot 项目")!;trigger.focus();await click("添加 HubSpot 项目");assert.ok(dialog().contains(document.activeElement));
   await key(document.activeElement!,"Escape");assert.ok(document.activeElement===trigger);
-  await click("添加 HubSpot Project");await click("读取");assert.ok(dialog().querySelector('[role=alert]'));await setValue(dialog().querySelector("input"),"501000001");await click("读取");
+  await click("添加 HubSpot 项目");await click("读取");assert.ok(dialog().querySelector('[role=alert]'));await setValue(dialog().querySelector("input"),"501000001");await click("读取");
   assert.deepEqual(writes("/ingest")[0].body,{externalProjectId:"501000001"});assert.match(window.location.search,/hsId=link-1/);
 });
 it("ignores with a reason and restores from the other view",async()=>{
@@ -515,7 +515,7 @@ it("explains why a restored closed project is absent from Unlinked",async()=>{
   mode="closed";await show("&hsView=dismissed");await click("恢复");assert.match(text(),/已恢复.*重新打开/);
 });
 it("a closed ID dialog cannot navigate away when a late read completes",async()=>{
-  mode="slowIngest";await show("");await click("添加 HubSpot Project");
+  mode="slowIngest";await show("");await click("添加 HubSpot 项目");
   await setValue(dialog().querySelector("input"),"501000001");await click("读取");await click("取消",dialog());
   await click(/^已忽略/);await React.act(async()=>releaseResponse());await flush();
   assert.match(window.location.search,/hsView=dismissed/);assert.doesNotMatch(window.location.search,/hsId/);
@@ -665,4 +665,60 @@ for(const action of ["retry","navigate","restore","switch","release"])it("stops 
   if(action==="switch")await toggle(document.querySelector("[role=switch]"));
   else await click(action==="retry"?"重新读取":action==="navigate"?"Spring Campaign":action==="restore"?"恢复":"无需关联");
   assert.equal(calls.length,before);assert.match(text(),/登录已变化，请重新打开此页/);assert.ok(!document.querySelector(".hs-spin"));
+});
+it("shows unlinked ticket guidance without contradictory empty groups or legacy missing-details badges",async()=>{
+  mode="cleanUnlinked";
+  current.project=candidate({binding:"unlinked",syncState:"staging",clientId:null,matchedClientId:"c1",bindingCount:0,ticketCount:1,nonAigcCount:0});
+  current.visibleBindings=[];
+  current.tickets=[];
+  current.ticketSummary={total:1,linked:0,added:0,baseline:0,elsewhere:0,released:0,unsettled:false,baselineTicketIds:[],addedTicketIds:[]};
+  await show("&hsView=unlinked");
+  assert.doesNotMatch(text(),/资料待补齐/);
+  const notesCell=document.querySelectorAll(".hs-ledger tbody tr:first-child td")[7];
+  assert.equal(text(notesCell!),"—");
+  const tipBtn=document.querySelector<HTMLButtonElement>(".hs-tip-btn")!;
+  await React.act(async()=>{tipBtn.dispatchEvent(new window.MouseEvent("mouseover",{bubbles:true}));});
+  await React.act(async()=>{tipBtn.click();});
+  assert.equal(tipBtn.getAttribute("aria-expanded"),"true");
+  await click("Spring Campaign");
+  assert.doesNotMatch(text(),/资料待补齐/);
+  assert.equal(document.querySelectorAll(".hs-ledger details").length,0);
+  assert.match(text(),/HubSpot 名下当前已有 1 张工单/);
+  assert.match(text(),/AIGC 工单管道/);
+});
+it("an unlinked Project whose company changed does not claim it has no tickets",async()=>{
+  current.project=candidate({binding:"unlinked",syncState:"pending_review",flags:["ownership_changed"],clientId:null,matchedClientId:"c1",bindingCount:0,ticketCount:2});
+  current.visibleBindings=[];current.tickets=[];
+  current.ticketSummary={total:2,linked:0,added:0,baseline:0,elsewhere:0,released:0,unsettled:false,baselineTicketIds:[],addedTicketIds:[]};
+  await show("&hsId=link-1");
+  const tickets=document.querySelector(".hs-tickets-section")!;
+  assert.match(text(tickets.querySelector("h3")!),/工单 · —/);
+  assert.doesNotMatch(text(tickets),/暂无工单/);
+  assert.match(text(tickets),/复核前不显示工单数量/);
+});
+it("only a Project a PM set aside is named ignored; an old history-only row keeps its own name",async()=>{
+  current.project=candidate({binding:"unlinked",syncState:"history_only",flags:["dismissed_in_aigc"],clientId:null,bindingCount:0,ticketCount:0});
+  await show("&hsView=dismissed");
+  assert.match(text(document.querySelectorAll(".hs-ledger tbody tr:first-child td")[7]!),/已忽略/);
+  current.project=candidate({binding:"unlinked",syncState:"history_only",flags:[],clientId:null,bindingCount:0,ticketCount:0});
+  current.visibleBindings=[];current.tickets=[];
+  current.ticketSummary={total:0,linked:0,added:0,baseline:0,elsewhere:0,released:0,unsettled:false,baselineTicketIds:[],addedTicketIds:[]};
+  await show("&hsId=link-1");
+  const badges=text(document.querySelector(".hs-detail-badges")!);
+  assert.doesNotMatch(badges,/已忽略/);assert.match(badges,/仅历史记录/);
+});
+it("an unlinked Project offers linking once, from the header",async()=>{
+  current.project=candidate({binding:"unlinked",syncState:"staging",clientId:null,matchedClientId:"c1",bindingCount:0,ticketCount:0});
+  current.visibleBindings=[];current.tickets=[];
+  await show("&hsId=link-1");
+  assert.ok(button("关联 AIGC 项目"));assert.ok(!button("选择项目关联"));
+});
+it("hides empty-list pagination and names the target view in empty-state guidance",async()=>{
+  mode="empty";
+  await show("");
+  assert.doesNotMatch(text(),/第 1 页 · 每页 50 行/);
+  assert.doesNotMatch(text(),/切换视图/);
+  assert.ok(button("查看未关联项目（3）"));
+  await click("查看未关联项目（3）");
+  assert.match(window.location.search,/hsView=unlinked/);
 });
