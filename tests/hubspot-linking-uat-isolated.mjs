@@ -268,7 +268,8 @@ const suite=mode=>withHubSpotHarness(async h=>{
   await picker(form(pm)).press('Enter');
   await confirm(pm).waitFor();
   assert.equal(await confirm(pm).locator('h2').innerText(),'关联到「Aurora package B」');
-  assert.deepEqual(await confirm(pm).locator('.hs-pl-first > .hs-pl-tickets > li').allInnerTexts(),handMade.slice(0,5).map(id=>'#'+id));
+  // 2026-12-18: each Ticket is named by its title (and language and due date where HubSpot has them).
+  assert.deepEqual((await confirm(pm).locator('.hs-pl-first > .hs-pl-tickets > li').allInnerTexts()).map(item=>item.replace(/\s+/g,'')),handMade.slice(0,5).map(id=>'#'+id+'Madebyhand'+id));
   assert.equal(await confirm(pm).locator('details summary').innerText(),'其余 2 张');
   assert.match(await confirm(pm).innerText(),/以上工单本次不作处理，也不会关联到本项目。/);
   assert.equal(await confirm(pm).locator('input[type="checkbox"]').isChecked(),true,'A new project starts with automatic Tickets on');
@@ -749,7 +750,9 @@ const suite=mode=>withHubSpotHarness(async h=>{
   await eventually(async()=>(await bindingOf(unknownProject.id))?.auto_ticket===0,'automatic Tickets off',30000);
   await shot(pm,'7b-04-auto-ticket-off-undo');
   // Unlink it again, from the row's menu: confirmed first.
-  await row7b.getByRole('button',{name:'更多'}).click();
+  // The page refreshes after the switch, which can close a menu opened in that moment: open it again until it stays.
+  await eventually(async()=>{await row7b.getByRole('button',{name:'更多'}).click();
+    return await pm.getByRole('menuitem',{name:'解除关联'}).waitFor({timeout:3000}).then(()=>true,()=>false);},'row menu open',30000);
   await pm.getByRole('menuitem',{name:'解除关联'}).click();
   await pm.getByRole('button',{name:'确认解除关联'}).waitFor({timeout:15000});
   await shot(pm,'7b-05-unlink-confirm');

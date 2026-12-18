@@ -187,7 +187,9 @@ export interface HubSpotProjectCandidate extends HubSpotLedgerProject {readonly 
    * (`ticketsElsewhere`). A linked Project's Tickets are on its own page. `baselineDigest` stands for all of the Tickets a
    * first link would leave alone, the ones past the 50 that are named included: the page sends it back with the
    * confirmation, and the server compares it with what HubSpot has then. None is sent while linking is switched off. */
-  readonly ticketIds?:string[];readonly ticketsElsewhere?:number;readonly baselineDigest?:string}
+  readonly ticketIds?:string[];readonly ticketsElsewhere?:number;readonly baselineDigest?:string;
+  /** 2026-12-18: what each of `ticketIds` is, for the first-link confirmation (hidden where it may not be told). */
+  readonly ticketFacts?:Record<string,HubSpotTicketMeta>}
 /** A typed HubSpot Project ID (design §11.3), as the page, the candidates and taking a Project in read it: a number
  * HubSpot could have given (no leading zero), of 6 to 38 digits. A shorter number is a word of a name. */
 export const hubspotProjectIdPattern=/^[1-9]\d{5,37}$/;
@@ -227,6 +229,10 @@ export interface HubSpotProjectDetail {
   /** Round 10 (design §11.12.5): the title and stage of a baseline or added Ticket, by the ID the detail names. A Ticket
    * with no local snapshot is not listed; one that may not be shown is `{hidden:true}`. */
   readonly ticketMeta?:Record<string,HubSpotTicketMeta>;
+  /** 2026-12-18 (Louie, Codex + Gemini review): a Project not linked yet lists its Tickets that belong to nobody, so the PM
+   * can tell what it is before linking (titles in `ticketMeta`). `elsewhere`: Tickets of AIGC projects, only counted;
+   * `unsettled`: a create is not settled, so none is named; `incomplete`: HubSpot listed more Tickets than were read. */
+  readonly preLink?:{readonly ticketIds:string[];readonly elsewhere:number;readonly unsettled:boolean;readonly incomplete:boolean};
 }
 /** 2026-12-18 (Louie): the language and due date say which language version a Ticket is for; sent when HubSpot has them. */
 export type HubSpotTicketMeta={readonly subject:string|null;readonly stage:HubSpotStage|null;readonly language?:string;readonly dueDate?:string}|{readonly hidden:true};

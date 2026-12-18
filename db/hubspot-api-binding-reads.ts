@@ -141,13 +141,19 @@ export async function projectCandidates(actor:Actor,query:{clientId?:unknown;q?:
     // Design §11.4: before a first link the PM is shown the Tickets the Project already has, as that link would record
     // them: a Ticket of an AIGC project or request, or one still being created, is another project's and is only counted.
     if(!unsettled) for(const ticketId of await ticketsOfAigc(c,conn.id,[...new Set(candidates.flatMap(candidate=>listed.get(candidate.id) ?? []))])) theirs.add(ticketId);
-    return {candidates:candidates.map(candidate=>{
+    const shaped=candidates.map(candidate=>{
       const tickets=listed.get(candidate.id);
       if(!tickets) return candidate;
       const free=tickets.filter(ticketId=>!theirs.has(ticketId));
       if(free.length && unsettled) return {...candidate,ticketIds:[],ticketsElsewhere:0};
       return {...candidate,ticketIds:free.slice(0,50),ticketsElsewhere:tickets.length-free.length,baselineDigest:baselineDigest(free)};
-    }),truncated};
+    });
+    // 2026-12-18 (Gemini review): the first-link confirmation names each Ticket by its title and language, not its number only.
+    const asking=shaped.filter(candidate=>candidate.binding==="unlinked" && candidate.ticketIds?.length);
+    const facts=await preLinkMeta(c,String(conn.id),asking.map(candidate=>({externalProjectId:candidate.externalProjectId,ticketIds:candidate.ticketIds!,
+      company:candidate.companyId ?? null,mappedClientId:candidate.needsCompanyConfirmation ? null : clientId})));
+    const factsOf=new Map(asking.map((candidate,index)=>[candidate.id,facts[index]]));
+    return {candidates:shaped.map(candidate=>factsOf.has(candidate.id) ? {...candidate,ticketFacts:factsOf.get(candidate.id)} : candidate),truncated};
   });
 }
 
@@ -311,6 +317,32 @@ async function ticketMetaOf(c:PoolConnection,row:RowDataPacket,config:HubSpotCon
   return meta;
 }
 
+/** 2026-12-18 (Louie, Codex + Gemini review): the title, language, due date and stage of the Tickets a Project not linked
+ * yet lists, where they belong to nobody. Held to the checks of ticketMetaOf with the customer check replaced, as the
+ * Project has no customer yet: the Ticket answers to the Project's primary company, and its customer, if it has one, is
+ * the customer that company maps to. Anything else is hidden. One read for all the Projects asked about. */
+type PreLinkAsk={externalProjectId:string;ticketIds:string[];company:string|null;mappedClientId:string|null};
+async function preLinkMeta(c:PoolConnection,connectionId:string,asks:PreLinkAsk[]) {
+  const ids=[...new Set(asks.flatMap(ask=>ask.ticketIds))],found=new Map<string,RowDataPacket>();
+  if(ids.length) for(const ticket of await hsRows(c,psql.P121,JSON.stringify(ids),connectionId)) found.set(String(ticket.ticket_id),ticket);
+  return asks.map(({externalProjectId,ticketIds,company,mappedClientId})=>{
+    const meta:Record<string,HubSpotTicketMeta>={};
+    for(const ticketId of ticketIds) {
+      const ticket=found.get(ticketId);
+      const flags=parsed(ticket?.intake_flags_json),projects=parsed(ticket?.project_ids),aliases=parsed(ticket?.alias_ids);
+      const shown=!!ticket && ticket.connection_id===connectionId && ticket.project_id==null && ticket.request_id==null && Number(ticket.creating)===0 &&
+        ticket.sync_state==="staging" && !!company && text(ticket.primary_company_id)===company &&
+        (ticket.client_id==null || (mappedClientId!==null && String(ticket.client_id)===mappedClientId)) &&
+        Array.isArray(flags) && Array.isArray(aliases) && aliases.includes(ticketId) && !!ticket.external_object_id &&
+        !flags.includes("ownership_changed") && !flags.includes("merged_collision") &&
+        Array.isArray(projects) && projects.map(String).includes(externalProjectId);
+      const language=shown ? text(ticket.language) : null,dueDate=shown ? text(ticket.due_date)?.slice(0,10) : null;
+      meta[ticketId]=shown ? {subject:text(ticket.subject),stage:hubspotStageName(ticket.stage_id),...(language?{language}:{}),...(dueDate?{dueDate}:{})} : {hidden:true};
+    }
+    return meta;
+  });
+}
+
 /** 2026-12-18 (Louie): what one of the account's own linked Tickets is, so the page says more than its number. Nothing after
  * a change of company (that content is the new customer's). */
 function linkedTicketFacts(link:RowDataPacket) {
@@ -356,7 +388,17 @@ export async function hubspotProjectDetail(actor:Actor,linkId:string,deps:Bindin
     // Round 10 (design §11.12.4–5): the projects of other PMs, read only, and the titles of the Tickets named here.
     const summaries=shared ? bindingSummaries(await hsRows(c,psql.P119,id,id,id),actor.email) : null;
     const addedIds=groups.unsettled ? [] : groups.added;
-    const ticketMeta=shared && !hide ? await ticketMetaOf(c,row,config,client,groups.baseline,addedIds) : {};
+    let ticketMeta=shared && !hide ? await ticketMetaOf(c,row,config,client,groups.baseline,addedIds) : {};
+    // 2026-12-18: before the first link, the Tickets that belong to nobody, as the first link would record them.
+    let preLink:HubSpotProjectDetail["preLink"];
+    if(project.binding==="unlinked" && !all.length && !hide) {
+      const listedIds=groups.ticketIds,unsettled=listedIds.length>0 && await unsettledCreate(c,conn!.id);
+      const theirs=unsettled ? new Set<string>() : await ticketsOfAigc(c,conn!.id,listedIds);
+      const free=unsettled ? [] : listedIds.filter(ticketId=>!theirs.has(ticketId));
+      preLink={ticketIds:free.slice(0,200),elsewhere:unsettled ? 0 : listedIds.length-free.length,unsettled,incomplete:flagsOf(row).includes(hubspotTicketOverflowFlag) || free.length>200};
+      [ticketMeta]=await preLinkMeta(c,String(row.connection_id),[{externalProjectId:String(row.external_project_id),ticketIds:preLink.ticketIds,
+        company:text(snapshotOf(row).primaryCompanyId),mappedClientId:matchedClientId}]);
+    }
     // The endpoint requires bind authority. visibleProjectLink already checked ownership for exclusive links.
     let manualClose:HubSpotProjectDetail["manualClose"];
     if(manualCloseEnabled(config) && manualCloseTarget(row) && (!shared || mine.length)){
@@ -366,7 +408,7 @@ export async function hubspotProjectDetail(actor:Actor,linkId:string,deps:Bindin
         else if(row.op_state!=="applied") manualClose={state:"processing"};
       } else if(project.stage!=="Completed") manualClose={state:"ready"};
     }
-    return {...(manualClose?{manualClose}:{}),project:{...project,clientId,matchedClientId},portalId:config.portalId,syncedThroughMs:syncedThrough(conn!),bindingModel:shared ? "shared" : "exclusive",bindingCount:all.length,hiddenBindingCount:all.length-mine.length,
+    return {...(manualClose?{manualClose}:{}),...(preLink?{preLink}:{}),project:{...project,clientId,matchedClientId},portalId:config.portalId,syncedThroughMs:syncedThrough(conn!),bindingModel:shared ? "shared" : "exclusive",bindingCount:all.length,hiddenBindingCount:all.length-mine.length,
       // The staged queue in the workspace summary is capped. Its absence cannot block a review here.
       ...(project.syncState==="pending_review" && !hide && (!shared || mine.length)
         ? {reviewChanges:projectReviewChanges(row.conflict_snapshot_json)} : {}),

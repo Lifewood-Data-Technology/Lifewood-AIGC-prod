@@ -405,6 +405,17 @@ describe("new project: 「所属 HubSpot 项目」", () => {
     await settle();
   });
 
+  // 2026-12-18 (Gemini review): the confirmation names each Ticket by its title and language where it may be told.
+  it("names the Tickets of a first link by title, language and due date, and a hidden one by number only", async () => {
+    routes[`GET ${api}/candidates`] = listed([firstLink({ ticketFacts: { "7001": { subject: "Thai cut", stage: "In Progress", language: "Thai", dueDate: "2027-01-07" }, "7002": { hidden: true } } })]);
+    await render(createDialog().node);
+    await chooseCustomer("c1");
+    await openPicker();
+    await choose("Autumn Launch");
+    const items = [...confirmDialog()!.querySelectorAll(".hs-pl-tickets.is-named")[0].querySelectorAll("li")].map(item => item.textContent);
+    assert.deepEqual(items.slice(0, 3), ["#7001Thai cut · 泰语 · 2027-01-07 截止", "#7002", "#7003"]);
+  });
+
   it("asks before the first link, listing five of the Tickets already there and folding the rest", async () => {
     routes[`GET ${api}/candidates`] = listed([firstLink()]);
     await render(createDialog().node);

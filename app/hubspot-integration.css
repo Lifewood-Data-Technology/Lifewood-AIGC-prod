@@ -941,3 +941,11 @@ fieldset.hs-step { gap: 10px; }
 .hs-ticket-table td.hs-num { white-space: nowrap; }
 .hs-suggest { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 6px; }
 .hs-suggest small { padding: 1px 6px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-size: 12px; font-weight: 600; }
+/* 2026-12-18: tickets named by title before the first link (detail card and first-link confirmation). */
+.hs-prelink > .hs-section-head > small { flex: 1 1 100%; }
+.hs-pl-tickets > li > .hs-num + .hs-pl-ticket-facts { margin-left: 8px; color: var(--muted); }
+.hs-pl-tickets.is-named { display: grid; gap: 4px; }
+.hs-pl-tickets.is-named > li { border: 0; padding: 4px 0; border-bottom: 1px solid var(--line); border-radius: 0; background: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hs-pl-tickets.is-named > li:last-child { border-bottom: 0; }
+/* A read-only table has no action column to keep in view. */
+.app-shell .pm-workspace .hs-ledger .hs-prelink table :is(td,th):last-child { position: static; box-shadow: none; }

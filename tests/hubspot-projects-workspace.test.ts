@@ -841,7 +841,27 @@ it("shows unlinked ticket guidance without contradictory empty groups or legacy 
   assert.doesNotMatch(text(),/资料待补齐/);
   // Design §11.13: an unlinked Project has no tabs, only how to link it and what the first link does with its Tickets.
   assert.equal(document.querySelector(".hs-ledger [role=tablist]"),null);
-  assert.match(text(),/已有 1 张工单。首次关联时，现有工单将归入「关联前已有」/);
+  assert.match(text(),/已有 1 张工单。/);assert.equal(document.querySelector(".hs-prelink"),null);
+});
+// 2026-12-18 (Louie, Codex + Gemini review): before the first link the PM sees what the Tickets are, read only.
+it("lists the tickets of an unlinked Project read only, nearest due date first, and counts the others",async()=>{
+  mode="cleanUnlinked";
+  current.project=candidate({binding:"unlinked",syncState:"staging",clientId:null,matchedClientId:"c1",bindingCount:0,ticketCount:4,nonAigcCount:0});
+  current.visibleBindings=[];current.tickets=[];
+  current.ticketSummary={total:4,linked:0,added:0,baseline:0,elsewhere:0,released:0,unsettled:false,baselineTicketIds:[],addedTicketIds:[]};
+  Object.assign(current,{preLink:{ticketIds:["71","72","73"],elsewhere:1,unsettled:false,incomplete:false},
+    ticketMeta:{"71":{subject:"Late cut",stage:"Not Started",language:"French"},"72":{subject:"Thai cut",stage:"In Progress",language:"Thai",dueDate:"2027-01-07"},"73":{hidden:true}}});
+  await show("&hsView=unlinked");
+  await click("Spring Campaign");
+  const card=document.querySelector(".hs-prelink")!;
+  assert.match(text(card),/工单3.*首次关联时，以下工单归入「关联前已有」，不会自动关联到语言版本。另有 1 张已属于其他 AIGC 项目或需求，不在此列出。/);
+  assert.deepEqual([...card.querySelectorAll("thead th")].map(th=>text(th)),["工单","语言","截止日期","HubSpot 阶段"]);
+  const rows=[...card.querySelectorAll("tbody tr")].map(row=>text(row));
+  assert.match(rows[0],/^#72 ↗\s*Thai cut.*泰语.*2027-01-07.*进行中/);
+  assert.match(rows[1],/^#71 ↗\s*Late cut.*法语.*—.*未开始/);
+  assert.match(rows[2],/^#73 ↗\s*—/);
+  assert.equal(card.querySelectorAll("button:not(.hs-tip-btn),input").length,0,"read only");
+  assert.doesNotMatch(text(),/首次关联时，现有工单将归入/);
 });
 it("an unlinked Project whose company changed does not claim it has no tickets",async()=>{
   current.project=candidate({binding:"unlinked",syncState:"pending_review",flags:["ownership_changed"],clientId:null,matchedClientId:"c1",bindingCount:0,ticketCount:2});

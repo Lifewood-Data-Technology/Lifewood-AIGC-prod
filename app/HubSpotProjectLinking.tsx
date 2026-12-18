@@ -8,7 +8,7 @@ import { type HubSpotPlatformSummary, type HubSpotProjectCandidate, type HubSpot
 import { tabHeaders, tabLineage } from "../lib/tab-session";
 import { browserRandomUUID } from "../lib/browser-crypto";
 import { hubspotProjectAutoTicket, hubspotProjectLinkFor } from "../lib/hubspot-project-links";
-import { HubSpotProjectStageBadge, HubSpotSyncBadge, Notice, hubspotErrorText, hubspotRequest, hubspotSanitizeText, type ApiResult, type HubSpotLocale } from "./HubSpotPanels";
+import { HubSpotProjectStageBadge, HubSpotSyncBadge, Notice, hubspotErrorText, hubspotLanguageLabel, hubspotRequest, hubspotSanitizeText, type ApiResult, type HubSpotLocale } from "./HubSpotPanels";
 
 type Row = Record<string, unknown>;
 const pick = (locale: HubSpotLocale, zh: string, en: string) => locale === "zh" ? zh : en;
@@ -644,6 +644,11 @@ export function FirstLinkDialog({ group = false, locale, host, choice, clientNam
     return () => { node?.close(); if (previous instanceof HTMLElement && previous.isConnected) previous.focus(); };
   }, []);
   const { candidate } = choice, named = candidate.ticketIds ?? [], elsewhere = candidate.ticketsElsewhere ?? 0, left = baselineCount(candidate), name = projectLabel(candidate, locale);
+  // 2026-12-18 (Gemini review): each Ticket by its title and language where they may be told, so the PM can check them.
+  const facts = candidate.ticketFacts ?? {}, titled = named.some(id => { const item = facts[id]; return Boolean(item && !("hidden" in item) && item.subject); });
+  const ticketItem = (id: string) => { const item = facts[id], known = item && !("hidden" in item) ? item : null;
+    const extra = [known?.subject ? hubspotSanitizeText(known.subject, locale) : "", known?.language ? hubspotLanguageLabel(known.language, locale) : "", known?.dueDate ? pick(locale, `${known.dueDate} 截止`, `due ${known.dueDate}`) : ""].filter(Boolean).join(" · ");
+    return <li key={id}><span className="hs-num">#{id}</span>{extra && <span className="hs-pl-ticket-facts">{extra}</span>}</li>; };
   // React events of a portal still reach the form the dialog was opened from, Escape (cancel) and a ticked box included:
   // they stop here, or closing this dialog would also ask the form behind it to close, and ticking would mark it changed.
   // eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- containment only; the dialog's own controls handle input
@@ -659,9 +664,9 @@ export function FirstLinkDialog({ group = false, locale, host, choice, clientNam
       <div id={noteId} className="hs-pl-first">
         {candidate.ticketCount > 0 ? <>
           <strong>{pick(locale, `该 HubSpot 项目下已有 ${candidate.ticketCount} 张工单`, `This HubSpot project already has ${candidate.ticketCount} ${candidate.ticketCount === 1 ? "ticket" : "tickets"}`)}</strong>
-          {named.length > 0 && <ul className="hs-pl-tickets">{named.slice(0, 5).map(id => <li key={id} className="hs-num">#{id}</li>)}</ul>}
+          {named.length > 0 && <ul className={titled ? "hs-pl-tickets is-named" : "hs-pl-tickets"}>{named.slice(0, 5).map(ticketItem)}</ul>}
           {left > 5 && <details><summary>{pick(locale, `其余 ${left - 5} 张`, `${left - 5} more`)}</summary>
-            <ul className="hs-pl-tickets">{named.slice(5).map(id => <li key={id} className="hs-num">#{id}</li>)}</ul>
+            <ul className={titled ? "hs-pl-tickets is-named" : "hs-pl-tickets"}>{named.slice(5).map(ticketItem)}</ul>
             {left > named.length && <p>{pick(locale, `另有 ${left - named.length} 张未列出，可在 HubSpot 查看。`, `${left - named.length} more are not listed; see them in HubSpot.`)}</p>}</details>}
           {elsewhere > 0 && <p>{pick(locale, `其中 ${elsewhere} 张属于 AIGC 的其他项目或需求，不在此列出。`, `${elsewhere} of them ${elsewhere === 1 ? "belongs" : "belong"} to other AIGC projects or requests and ${elsewhere === 1 ? "is" : "are"} not listed here.`)}</p>}
           {left > 0 && <p>{pick(locale, "以上工单本次不作处理，也不会关联到本项目。如其中包含即将在本项目添加的视频，请勿在 AIGC 重复添加。",

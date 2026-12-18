@@ -701,6 +701,7 @@ function ProjectDetail(props:ReadProps & Controls & {detail:Detail;message:Messa
   // The tickets tab: those not yet part of an AIGC project, by group; a search looks through both, and finds a Ticket of
   // the account's own projects by its number, to say where it is (R6.13).
   const [group,setGroup]=useState<"added"|"baseline"|"done">("added");
+  const [preQuery,setPreQuery]=useState(""),[prePage,setPrePage]=useState(1);
   const [ticketQuery,setTicketQuery]=useState(""),[ticketPage,setTicketPage]=useState(1);
   const subjectOf=(id:string)=>{const item=meta[id];return item && !("hidden" in item)?item.subject??"":"";};
   const needle=ticketQuery.trim().replace(/^#/,"").toLowerCase();
@@ -760,6 +761,34 @@ function ProjectDetail(props:ReadProps & Controls & {detail:Detail;message:Messa
     return <span className="hs-muted">{t("工单未注明语言","No language on the ticket")}</span>;
   };
   const manualHint=manual?suggestion(manual):null;
+
+  // 2026-12-18 (Louie, Codex + Gemini review): before the first link, what the Project's Tickets are, read only: the PM
+  // decides what to link by them. Tickets of AIGC projects are only counted. Nearest due date first, none last.
+  const preLinkCard=(pre:NonNullable<Detail["preLink"]>)=>{
+    const dueOf=(id:string)=>{const item=meta[id];return item && !("hidden" in item)?item.dueDate??"":"";};
+    const needle=preQuery.trim().replace(/^#/,"").toLowerCase();
+    const rows=[...pre.ticketIds].sort((a,b)=>{const da=dueOf(a),db=dueOf(b);return da===db?a.localeCompare(b):!da?1:!db?-1:da.localeCompare(db);})
+      .filter(id=>!needle || id.includes(needle) || subjectOf(id).toLowerCase().includes(needle));
+    const pages=Math.max(1,Math.ceil(rows.length/20)),at=Math.min(prePage,pages),shown=rows.slice((at-1)*20,at*20);
+    const note=pre.unsettled?t("有工单正在创建，暂不列出工单明细。","A ticket is being created. Ticket details are not listed for now.")
+      :[pre.ticketIds.length?t("首次关联时，以下工单归入「关联前已有」，不会自动关联到语言版本。","At the first link these tickets are recorded as “Before linking”. None is linked to a language version automatically."):"",
+        pre.elsewhere?t(`另有 ${pre.elsewhere} 张已属于其他 AIGC 项目或需求，不在此列出。`,`${pre.elsewhere} more belong to other AIGC projects or requests and are not listed.`):"",
+        pre.incomplete?t("HubSpot 中的工单较多，此处仅列出部分。","HubSpot has more tickets than are listed here."):""].filter(Boolean).join("");
+    const portal=detail.portalId && /^\d+$/.test(detail.portalId)?detail.portalId:"",dash=<span className="hs-dash">—</span>;
+    return <section className="hs-section-card hs-prelink">
+      <div className="hs-section-head"><h3>{t("工单","Tickets")}{pre.ticketIds.length>0 && <span className="hs-count-pill">{pre.ticketIds.length}</span>}</h3>
+        {pre.ticketIds.length>20 && <FilterBox value={preQuery} set={value=>{setPreQuery(value);setPrePage(1);}} label={t("搜索工单","Search tickets")} placeholder={t("工单号或标题","Ticket ID or title")}/>}
+        {note && <small>{note}</small>}</div>
+      {shown.length>0?<div className="hs-ledger-scroll hs-section-table"><table className="hs-ticket-table">
+        <thead><tr><th>{t("工单","Ticket")}</th><th>{t("语言","Language")}</th><th>{t("截止日期","Due")}</th><th>{t("HubSpot 阶段","HubSpot stage")}</th></tr></thead>
+        <tbody>{shown.map(id=>{const item=meta[id],facts=item && !("hidden" in item)?item:null;
+          return <tr key={id}><td className="hs-ticket-cell"><span className="hs-ticket-id"><HubSpotTicketNumber id={id} portal={portal} locale={locale}/></span>{ticketTitle(id)}</td>
+            <td>{facts?.language?hubspotLanguageLabel(facts.language,locale):dash}</td><td className="hs-num">{facts?.dueDate??dash}</td>
+            <td>{facts?.stage?<HubSpotStageBadge stage={facts.stage} locale={locale}/>:dash}</td></tr>;})}</tbody></table></div>
+      :pre.ticketIds.length>0 && <p className="hs-section-empty">{t("没有匹配的工单。","No matching tickets.")}</p>}
+      <Pager locale={locale} page={at} pages={pages} go={setPrePage}/>
+    </section>;
+  };
 
   const projectsPanel=<>
     {others && otherTotal>0 && <div className="hs-ledger-seg hs-scope-seg" role="group" aria-label={t("负责人范围","Whose projects")}>
@@ -908,12 +937,12 @@ function ProjectDetail(props:ReadProps & Controls & {detail:Detail;message:Messa
       </div>
       <div role="tabpanel" id={tabId+shownTab+"-panel"} aria-labelledby={tabId+shownTab} className="hs-tab-panel">{shownTab==="projects"?projectsPanel:ticketsPanel}</div>
     </section>
-    :<section className="hs-section-card"><div className="hs-section-empty">
+    :<><section className="hs-section-card"><div className="hs-section-empty">
       <p>{detail.actions.includes("bind") && !closedShared?t("尚未关联 AIGC 项目。请通过上方「关联 AIGC 项目」开始关联。","No AIGC projects linked yet. Start with Link AIGC projects above."):t("尚未关联 AIGC 项目。","No AIGC projects linked yet.")}</p>
-      {(hiddenTickets || stats.total>0) && <p className="hs-bind-foot">{hiddenTickets?t("主公司已变更，复核前不显示工单数量。","The primary company changed. The ticket count is hidden until it is reviewed.")
-        :stats.total>0?t(`此 HubSpot 项目下已有 ${stats.total} 张工单。首次关联时，现有工单将归入「关联前已有」。`,`This HubSpot project has ${stats.total} tickets. They are recorded as “Before linking” at the first link.`)
-        :""}</p>}
-    </div></section>}
+      {hiddenTickets?<p className="hs-bind-foot">{t("主公司已变更，复核前不显示工单数量。","The primary company changed. The ticket count is hidden until it is reviewed.")}</p>
+        :!detail.preLink && stats.total>0 && <p className="hs-bind-foot">{t(`此 HubSpot 项目下已有 ${stats.total} 张工单。`,`This HubSpot project has ${stats.total} tickets.`)}</p>}
+    </div></section>
+    {detail.preLink && !hiddenTickets && stats.total>0 && preLinkCard(detail.preLink)}</>}
     {manual && canHandleAdded && manualProjects.length>0 && <HubSpotBindDialog locale={locale} summary={summary} languages={data.languages} project={manualProjects[0]}
       fixedTicket={{id:manual,projects:manualProjects,signedIn,...(manualHint?.kind==="one"?{initial:{projectId:String(manualHint.task.project_id),languageProjectId:String(manualHint.task.id)}}:{})}} onClose={()=>setManual("")} onReload={refresh}
       onDone={()=>{setManual("");done(t("已关联语言版本。","Language version linked."));}}/>}

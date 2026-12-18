@@ -906,6 +906,46 @@ test("the expanded row lists the account's projects first, other PMs' read only 
   assert.deepEqual([capped.mine.length,capped.others.length,capped.total,capped.truncated,capped.mine[0].projectId],[1,199,202,true,"x201"]);
 });
 
+// 2026-12-18 (Louie, Codex + Gemini review): before its first link, a Project lists the Tickets that belong to nobody.
+test("a Project not linked yet lists its Tickets of nobody, by title, and only counts the others",async()=>{
+  const snap=(subject:string,company:string|null="22",projectIds:string[]=["5001"])=>JSON.stringify({primaryCompanyId:company,properties:{subject,hs_pipeline_stage:hubspotStageIds["In Progress"]},projectIds});
+  const free=(id:string,external:string,extra:Row={})=>ticket(id,"",{sync_state:"staging",client_id:null,project_id:null,language_project_id:null,external_object_id:external,raw_snapshot_json:snap("Ticket "+external),...extra});
+  const state=(company:string|null="22"):Partial<State>=>({links:[unlinked({raw_snapshot_json:snapshot("5001",company,{},["9001","9002","9003","9004","9005"])})],
+    tickets:[free("t1","9001"),ticket("t2","p9",{external_object_id:"9002"}),free("t3","9003",{raw_snapshot_json:snap("Other company","33")}),
+      free("t4","9004",{client_id:"client"}),free("t5","9005",{client_id:"other"})],
+    projects:[local("p9",{project_owner_email:"other@example.test"})],
+    aliases:[1,2,3,4,5].map(i=>({link_id:"t"+i,external_object_id:String(9000+i)}))});
+  const detail=await hubspotProjectDetail(pm,"L",deps(fakeDb(state())));
+  // 9002 is another PM's: counted, never named. 9003 answers to another company, 9005 to another customer.
+  assert.deepEqual(detail.preLink,{ticketIds:["9001","9003","9004","9005"],elsewhere:1,unsettled:false,incomplete:false});
+  assert.deepEqual(detail.ticketMeta,{"9001":{subject:"Ticket 9001",stage:"In Progress"},"9003":{hidden:true},"9004":{subject:"Ticket 9004",stage:"In Progress"},"9005":{hidden:true}});
+  // A company mapped to no customer: only Tickets of no customer are named.
+  const open=await hubspotProjectDetail(pm,"L",deps(fakeDb(state()),project(),{companyClients:{}}));
+  assert.deepEqual([open.ticketMeta?.["9001"],open.ticketMeta?.["9004"]],[{subject:"Ticket 9001",stage:"In Progress"},{hidden:true}]);
+  for(const patch of [{connection_id:"other"},{sync_state:"synced"},{intake_flags_json:'["ownership_changed"]'},{intake_flags_json:'["merged_collision"]'},
+    {raw_snapshot_json:snap("No association","22",["5999"])},{raw_snapshot_json:snap("No company",null)}]){
+    const bad=fakeDb(state());Object.assign(bad.s.tickets[0],patch);
+    assert.deepEqual((await hubspotProjectDetail(pm,"L",deps(bad))).ticketMeta?.["9001"],{hidden:true},JSON.stringify(patch));
+  }
+  const creating=fakeDb({...state(),jobs:[{operation:"create",link_id:"t1",state:"pending"}]});
+  assert.deepEqual((await hubspotProjectDetail(pm,"L",deps(creating))).ticketMeta?.["9001"],{hidden:true});
+  // A create that is not settled: none is named.
+  const unsettled=fakeDb(state());
+  unsettled.s.tickets.push(ticket("other","p9",{external_object_id:null}));
+  unsettled.s.jobs.push({link_id:"other",operation:"create",state:"uncertain",dispatched_ms:1,remote_object_id:null});
+  const waiting=await hubspotProjectDetail(pm,"L",deps(unsettled));
+  assert.deepEqual([waiting.preLink,waiting.ticketMeta],[{ticketIds:[],elsewhere:0,unsettled:true,incomplete:false},{}]);
+  // A change of company waiting for a review: nothing at all.
+  const moved=fakeDb(state());moved.s.links[0].intake_flags_json='["ownership_changed"]';
+  const hiddenDetail=await hubspotProjectDetail(pm,"L",deps(moved));
+  assert.deepEqual([hiddenDetail.preLink,hiddenDetail.ticketMeta],[undefined,{}]);
+  // The first-link confirmation names the same Tickets.
+  const offered=await projectCandidates(pm,{clientId:"client"},deps(fakeDb(state())));
+  const mine=offered.candidates.find(candidate=>candidate.id==="L");
+  assert.deepEqual(mine?.ticketFacts,{"9001":{subject:"Ticket 9001",stage:"In Progress"},"9003":{hidden:true},"9004":{subject:"Ticket 9004",stage:"In Progress"},"9005":{hidden:true}});
+  assert.equal(fakeDb(state()).s.writes.length,0);
+});
+
 test("the detail names other PMs' projects read only, and the titles of baseline and added Tickets it may show",async()=>{
   const snap=(subject:string,projectIds?:string[])=>JSON.stringify({primaryCompanyId:"22",properties:{subject,hs_pipeline_stage:hubspotStageIds["In Progress"]},...(projectIds ? {projectIds} : {})});
   const free=(id:string,external:string,extra:Row={})=>ticket(id,"",{sync_state:"staging",client_id:"client",project_id:null,language_project_id:null,external_object_id:external,raw_snapshot_json:snap("Ticket "+external,["5001"]),...extra});
