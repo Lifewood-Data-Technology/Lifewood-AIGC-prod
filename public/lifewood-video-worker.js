@@ -18,7 +18,8 @@ async function media(event,id){
     if(metadata.status>=400||event.request.method==='HEAD'){channel.port1.close();return new Response(null,{status:metadata.status,headers:selected});}
     let cancelled=false,pullTimer,finishPull;
     const stream=new ReadableStream({pull:controller=>new Promise(resolve=>{
-      finishPull=resolve;pullTimer=setTimeout(()=>{if(!cancelled)controller.error(Error('Preview stalled'));channel.port1.close();resolve();},35000);
+      // A page read may stall three times for 30 s, with 0.5 s and 1.5 s backoffs.
+      finishPull=resolve;pullTimer=setTimeout(()=>{if(!cancelled){channel.port1.postMessage({cancel:true});controller.error(Error('Preview stalled'));}channel.port1.close();resolve();},100000);
       channel.port1.onmessage=event=>{
         clearTimeout(pullTimer);if(cancelled){resolve();return;}
         const part=event.data;

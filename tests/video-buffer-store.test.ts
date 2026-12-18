@@ -1,0 +1,346 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { afterEach, describe, it } from "node:test";
+import { runInNewContext } from "node:vm";
+import { VideoBufferStore, videoBlockSize, videoSpanBlocks, videoWarmBlocks } from "../lib/video-buffer-store.ts";
+import { VideoBlockCache } from "../lib/video-cache-policy.ts";
+
+const url = "https://bucket.s3.ap-southeast-1.wasabisys.com/video.mp4?sig=1";
+const realFetch = globalThis.fetch;
+const MiB = 1024 * 1024;
+const byteAt = (position: number) => position % 251;
+const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+async function until(check: () => boolean, ms = 5000) { for (const end = Date.now() + ms; !check() && Date.now() < end;) await delay(10); return check(); }
+
+type Call = { start: number; end: number; at: number };
+/** A fake Wasabi: answers each Range request after `latency` ms, in 256 KiB chunks. */
+function fakeWasabi(size: number, options: { latency?: number; etag?: (call: number) => string; status?: (call: Call, index: number) => number; mime?: string; truncate?: boolean } = {}) {
+  const calls: Call[] = [];
+  let open = 0, maxOpen = 0;
+  globalThis.fetch = (async (_input: string, init: { headers: { Range: string }; signal: AbortSignal }) => {
+    const [, a, b] = /^bytes=(\d+)-(\d+)$/.exec(init.headers.Range)!;
+    const call = { start: Number(a), end: Math.min(Number(b), size - 1), at: Date.now() }, index = calls.push(call) - 1;
+    open++; maxOpen = Math.max(maxOpen, open);
+    let closed = false;
+    const done = () => { if (!closed) { closed = true; open--; } };
+    try {
+      await delay(options.latency ?? 5);
+      const status = options.status?.(call, index) ?? 206;
+      if (status !== 206) { done(); return new Response(null, { status }); }
+      const length = call.end - call.start + 1 - (options.truncate ? 100 : 0);
+      let sent = 0;
+      const body = new ReadableStream<Uint8Array>({ async pull(controller) {
+        if (init.signal.aborted) { done(); controller.error(Error("aborted")); return; }
+        const count = Math.min(256 * 1024, length - sent);
+        if (count <= 0) { done(); controller.close(); return; }
+        const chunk = new Uint8Array(count);
+        for (let i = 0; i < count; i++) chunk[i] = byteAt(call.start + sent + i);
+        sent += count; controller.enqueue(chunk);
+        await delay(0);
+      }, cancel: done });
+      return new Response(body, { status: 206, headers: { "content-range": `bytes ${call.start}-${call.end}/${size}`, "content-type": options.mime ?? "video/mp4", etag: options.etag?.(index) ?? '"same"' } });
+    } catch (error) { done(); throw error; }
+  }) as unknown as typeof fetch;
+  return { calls, maxOpen: () => maxOpen, idle: () => open === 0 };
+}
+function store(cacheMiB = 256) {
+  const states: string[] = [];
+  const value = new VideoBufferStore({ url, expiresAt: Date.now() + 110000 }, async () => ({ url, expiresAt: Date.now() + 110000 }), state => states.push(state), () => {}, { cache: new VideoBlockCache(cacheMiB * MiB) });
+  return { value, states };
+}
+async function readAll(response: Response) { return new Uint8Array(await response.arrayBuffer()); }
+const blockOf = (position: number) => Math.floor(position / videoBlockSize);
+
+afterEach(() => { globalThis.fetch = realFetch; });
+
+const turn = () => new Promise<void>(resolve => setImmediate(resolve));
+
+describe("concurrent preview regressions", () => {
+  it("drains even when a second preview pins a block in the shared cache", async t => {
+    const cache = new VideoBlockCache(32 * MiB);
+    function preview() {
+      const value = new VideoBufferStore({ url, expiresAt: Date.now() + 110000 }, async () => null, () => {}, () => {}, { cache });
+      t.after(() => value.close());
+      return value;
+    }
+    fakeWasabi(videoBlockSize);
+    const other = preview();
+    await other.open(); await other.fill();
+    // Bound the reproduction even if prefetch repeatedly replaces its own eldest block.
+    const wasabi = fakeWasabi(cache.limit, { status: (_, i) => i >= 10 ? 403 : 206 });
+    const value = preview();
+    await value.open(); await value.fill();
+    assert.equal(wasabi.calls.length, 8);
+    assert.equal(cache.residentBytes, cache.limit);
+    assert.equal((await value.response(null, "HEAD")).status, 200);
+  });
+
+  it("preserves partial and the retry cap until Continue loading, even as another lane finishes", async t => {
+    const { value, states } = store();
+    t.after(() => value.close());
+    let outage = true;
+    const wasabi = fakeWasabi(12 * MiB, { status: call => outage && call.start === 4 * MiB ? 503 : 206 });
+    const fetchRange = globalThis.fetch;
+    const hold = Promise.withResolvers<void>();
+    globalThis.fetch = async (input, init) => {
+      if (new Headers(init?.headers).get("range")?.startsWith(`bytes=${8 * MiB}-`)) await hold.promise;
+      return fetchRange(input, init);
+    };
+    await value.open();
+    const filling = value.fill();
+    const read = readAll(await value.response(`bytes=${4 * MiB}-${4 * MiB}`));
+    await assert.rejects(read);
+    assert.equal(states.at(-1), "partial");
+    hold.resolve();
+    await filling;
+    assert.equal(wasabi.calls.filter(call => call.start === 4 * MiB).length, 3);
+    assert.equal(states.at(-1), "partial");
+    assert.ok(!states.slice(states.indexOf("partial") + 1).includes("buffering"));
+    outage = false;
+    await value.fill();
+    assert.equal(states.at(-1), "complete");
+  });
+
+  it("makes room for seeks while the initial span and both lanes are still streaming", async t => {
+    const { value } = store();
+    t.after(() => value.close());
+    const active = new Set<number>();
+    let peak = 0;
+    globalThis.fetch = async (_, init) => {
+      const range = new Headers(init?.headers).get("range")!;
+      const start = Number(range.slice(6).split("-")[0]);
+      active.add(start);
+      peak = Math.max(peak, active.size);
+      const body = new ReadableStream({ start(controller) {
+        init!.signal!.addEventListener("abort", () => { active.delete(start); controller.error(Error("aborted")); });
+        controller.enqueue(new Uint8Array(videoBlockSize));
+      } });
+      return new Response(body, { status: 206, headers: { "content-type": "video/mp4", "content-range": range.replace("=", " ") + "/" + 64 * MiB } });
+    };
+    await value.open();
+    const filling = value.fill();
+    for (const start of [32 * MiB, 48 * MiB]) {
+      const read = readAll(await value.response(`bytes=${start}-${start}`));
+      await turn();
+      assert.ok(active.has(start));
+      assert.equal((await read).length, 1);
+    }
+    assert.ok(peak <= 3, `saw ${peak} simultaneous requests`);
+    value.close(); await filling;
+    assert.equal(active.size, 0);
+  });
+
+  it("starts a queued seek when a competing reader cancels without delivering a byte", async t => {
+    const { value } = store();
+    t.after(() => value.close());
+    const warm = fakeWasabi(64 * MiB);
+    await value.open();
+    assert.ok(await until(warm.idle));
+    const starts: number[] = [];
+    globalThis.fetch = (_, init) => new Promise((_, reject) => {
+      starts.push(Number(new Headers(init?.headers).get("range")!.slice(6).split("-")[0]));
+      init!.signal!.addEventListener("abort", () => reject(Error("aborted")));
+    });
+    const readers = [];
+    const reads = [];
+    for (const start of [16, 24, 32, 40]) {
+      const reader = (await value.response(`bytes=${start * MiB}-`)).body!.getReader();
+      readers.push(reader);
+      reads.push(reader.read().catch(() => null));
+    }
+    await turn();
+    assert.ok(!starts.includes(40 * MiB));
+    await readers[1].cancel();
+    await turn();
+    assert.ok(starts.includes(40 * MiB));
+    value.close();
+    await Promise.all(reads);
+  });
+
+  it("waits for prefetch to drain when fill starts with all slots serving readers", async t => {
+    const { value, states } = store();
+    t.after(() => value.close());
+    const wasabi = fakeWasabi(40 * MiB);
+    await value.open();
+    assert.ok(await until(wasabi.idle));
+    const responses = await Promise.all([12, 20, 28].map(start => value.response(`bytes=${start * MiB}-${start * MiB}`)));
+    const reads = responses.map(readAll);
+    await turn();
+    await Promise.all([value.fill(), ...reads]);
+    assert.equal(states.at(-1), "complete");
+    assert.ok(wasabi.idle());
+  });
+
+  it("drains on close during shared renewal and ignores its late result", async () => {
+    const renewal = Promise.withResolvers<{ url: string; expiresAt: number }>();
+    const states: string[] = [];
+    const wasabi = fakeWasabi(24 * MiB);
+    const value = new VideoBufferStore({ url, expiresAt: Date.now() + 110000 }, () => renewal.promise, state => states.push(state));
+    await value.open();
+    assert.ok(await until(wasabi.idle));
+    value.renew({ url, expiresAt: Date.now() + 3000 });
+    let drained = false;
+    const filling = value.fill().then(() => { drained = true; });
+    await turn();
+    value.close();
+    const count = wasabi.calls.length;
+    await turn();
+    const drainedBeforeRenewal = drained;
+    renewal.resolve({ url, expiresAt: Date.now() + 110000 });
+    await filling; await turn();
+    assert.equal(drainedBeforeRenewal, true);
+    assert.equal(wasabi.calls.length, count);
+    assert.ok(!states.includes("failed"));
+  });
+
+  it("never retries an inverted range if the stream errors after its last byte", async t => {
+    const { value, states } = store();
+    t.after(() => value.close());
+    const ranges: string[] = [];
+    globalThis.fetch = async (_, init) => {
+      const range = new Headers(init?.headers).get("range")!;
+      ranges.push(range);
+      if (!range.startsWith("bytes=0-")) return new Response(null, { status: 416 });
+      const body = new ReadableStream({
+        start(controller) { controller.enqueue(new Uint8Array([42])); },
+        pull(controller) { if (ranges.length === 1) controller.error(Error("interrupted")); else controller.close(); }
+      });
+      return new Response(body, { status: 206, headers: { "content-type": "video/mp4", "content-range": "bytes 0-0/1" } });
+    };
+    await value.open(); await value.fill();
+    assert.equal(states.at(-1), "complete");
+    assert.ok(ranges.every(range => range.startsWith("bytes=0-")), ranges.join(", "));
+    assert.deepEqual([...await readAll(await value.response(null))], [42]);
+  });
+
+  it("keeps the worker pull alive through two stalls and the final attempt", async () => {
+    let pullDeadline = 0;
+    const port1 = { onmessage: (() => {}) as (event: { data: unknown }) => void, postMessage() {}, close() {} };
+    const origin = "https://preview.example";
+    const client = { url: origin, postMessage() { port1.onmessage({ data: { status: 206 } }); } };
+    const worker = readFileSync(new URL("../public/lifewood-video-worker.js", import.meta.url), "utf8");
+    const media = runInNewContext(worker + "\nmedia", {
+      self: { addEventListener() {}, location: { origin }, clients: { get: () => client } },
+      URL, Headers, Response, ReadableStream, ArrayBuffer, Uint8Array,
+      MessageChannel: class { port1 = port1; port2 = {}; },
+      setTimeout(_: unknown, ms: number) { pullDeadline = ms; }, clearTimeout() {}
+    });
+    const response = await media({ clientId: "page", request: { method: "GET", headers: new Headers() } }, "a".repeat(32));
+    const reader = response.body!.getReader();
+    const read = reader.read();
+    await turn();
+    port1.onmessage({ data: { bytes: new Uint8Array([42]).buffer } });
+    assert.equal((await read).value![0], 42);
+    await reader.cancel();
+    assert.ok(pullDeadline > 3 * 30000 + 500 + 1500, `worker timed out at ${pullDeadline} ms`);
+  });
+});
+
+describe("video buffer reads from Wasabi", () => {
+  it("reads a whole file in spans of several blocks, two background lanes at a time", async () => {
+    const size = 20 * MiB + 1234, wasabi = fakeWasabi(size), { value, states } = store();
+    await value.open(); await value.fill();
+    const blocks = Math.ceil(size / videoBlockSize);
+    assert.ok(wasabi.calls.length <= Math.ceil(blocks / videoSpanBlocks) + 2, `${wasabi.calls.length} requests for ${blocks} blocks`);
+    assert.ok(wasabi.calls.every(call => call.end - call.start + 1 <= videoSpanBlocks * videoBlockSize));
+    assert.ok(wasabi.maxOpen() <= 3, `at most 3 requests open, saw ${wasabi.maxOpen()}`);
+    assert.ok(wasabi.maxOpen() >= 2, "background reads run in parallel");
+    assert.equal(states.at(-1), "complete");
+    const bytes = await readAll(await value.response(`bytes=${10 * MiB - 7}-${10 * MiB + 9}`));
+    assert.deepEqual([...bytes], Array.from({ length: 17 }, (_, i) => byteAt(10 * MiB - 7 + i)));
+    value.close();
+  });
+
+  it("is faster than one block per request when each request waits for the provider", async () => {
+    const size = 12 * MiB, wasabi = fakeWasabi(size, { latency: 60 }), { value } = store();
+    const started = Date.now(); await value.open(); await value.fill();
+    // One 512 KiB block per request, one at a time, waits 24 x 60 ms = 1.44 s at least.
+    assert.ok(Date.now() - started < 1000, `took ${Date.now() - started} ms`);
+    assert.ok(wasabi.calls.length <= 5);
+    value.close();
+  });
+
+  it("prefetches only the first seconds when a preview opens, the rest when it plays", async () => {
+    const size = 40 * MiB, wasabi = fakeWasabi(size), { value } = store();
+    await value.open(); await delay(150);
+    const furthest = Math.max(...wasabi.calls.map(call => blockOf(call.end)));
+    assert.ok(furthest < videoWarmBlocks + videoSpanBlocks, `warm read reached block ${furthest}`);
+    await value.fill();
+    assert.equal(Math.max(...wasabi.calls.map(call => blockOf(call.end))), Math.ceil(size / videoBlockSize) - 1);
+    value.close();
+  });
+
+  it("serves the playing position at once, without waiting behind prefetch", async () => {
+    const size = 60 * MiB, wasabi = fakeWasabi(size, { latency: 40 }), { value } = store();
+    await value.open(); void value.fill(); await delay(10);
+    const far = 50 * MiB, asked = Date.now();
+    const bytes = await readAll(await value.response(`bytes=${far}-${far + 99}`));
+    assert.equal(bytes[0], byteAt(far));
+    const call = wasabi.calls.find(item => item.start <= far && item.end >= far)!;
+    assert.ok(call.at - asked < 30, "the request for the playing position started at once");
+    value.close();
+  });
+
+  it("after a seek, prefetches from the new position instead of from the start", async () => {
+    const size = 60 * MiB, wasabi = fakeWasabi(size, { latency: 20 }), { value } = store();
+    await value.open(); void value.fill(); await delay(5);
+    const seek = 40 * MiB; await readAll(await value.response(`bytes=${seek}-${seek + 10}`));
+    const before = wasabi.calls.length;
+    assert.ok(await until(() => wasabi.calls.length >= before + 2), "prefetch went on after the seek");
+    const next = wasabi.calls.slice(before, before + 2).map(call => blockOf(call.start));
+    assert.ok(next.every(index => index > blockOf(seek)), `prefetch after the seek read blocks ${next.join(",")}`);
+    value.close();
+  });
+
+  it("retries a failed read of the playing position and keeps playing", async () => {
+    const size = 40 * MiB, at = 30 * MiB;
+    let failed = false;
+    const wasabi = fakeWasabi(size, { status: call => { if (!failed && call.start === at) { failed = true; return 503; } return 206; } });
+    const { value, states } = store();
+    await value.open();
+    const bytes = await readAll(await value.response(`bytes=${at}-${at + 3}`));
+    assert.deepEqual([...bytes], [0, 1, 2, 3].map(i => byteAt(at + i)));
+    assert.ok(states.includes("retrying"));
+    assert.ok(!states.includes("failed"));
+    assert.ok(wasabi.calls.filter(call => call.start === at).length >= 2);
+    value.close();
+  });
+
+  it("stops with an error, not other bytes, when the file changes while it is read", async () => {
+    const size = 8 * MiB;
+    fakeWasabi(size, { etag: index => index === 0 ? '"one"' : '"two"' });
+    const { value, states } = store();
+    await value.open();
+    await assert.rejects(readAll(await value.response(`bytes=${7 * MiB}-${7 * MiB + 3}`)));
+    assert.ok(states.includes("failed"));
+  });
+
+  it("refuses a body shorter than the range it answers, and anything not a video", async () => {
+    fakeWasabi(4 * MiB, { truncate: true });
+    // The first block is whole and is served; the span then fails and closes the preview.
+    const short = store(); await short.value.open();
+    assert.ok(await until(() => short.states.includes("failed")));
+    assert.equal((await short.value.response(`bytes=${4 * MiB - 10}-${4 * MiB - 1}`)).status, 410);
+    fakeWasabi(4 * MiB, { mime: "text/html" });
+    const page = store(); await assert.rejects(page.value.open());
+  });
+
+  it("keeps a file larger than the cache to a window ahead of the playing position", async () => {
+    const size = 40 * MiB, wasabi = fakeWasabi(size), { value } = store(32);
+    await value.open(); await value.fill();
+    const furthest = Math.max(...wasabi.calls.map(call => blockOf(call.end)));
+    assert.ok(furthest < 32 * MiB / videoBlockSize, `read up to block ${furthest} of ${size / videoBlockSize}`);
+    value.close();
+  });
+
+  it("reads a file shorter than one span with a single request", async () => {
+    const size = 700 * 1024 + 3, wasabi = fakeWasabi(size), { value, states } = store();
+    await value.open(); await value.fill();
+    assert.equal(wasabi.calls.length, 1);
+    assert.equal(states.at(-1), "complete");
+    const bytes = await readAll(await value.response(null));
+    assert.equal(bytes.byteLength, size);
+    assert.equal(bytes[size - 1], byteAt(size - 1));
+    value.close();
+  });
+});

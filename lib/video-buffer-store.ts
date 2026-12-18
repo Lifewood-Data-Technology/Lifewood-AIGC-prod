@@ -5,7 +5,17 @@ export type VideoAccess={url:string;expiresAt:number};
 export type VideoBufferState='buffering'|'retrying'|'complete'|'partial'|'failed';
 export type VideoBufferProgress={loadedBytes:number;totalBytes:number};
 class TransientVideoRead extends Error {}
+/** A cached block is the unit the service worker relays (at most 512 KiB per message). */
 export const videoBlockSize=512*1024,videoCacheLimit=videoFileLimit;
+/**
+ * Wasabi answers each request only after 0.3-0.9 s, so one block per request capped playback near 10 Mbps.
+ * One request now covers a span of blocks, each block usable as soon as its bytes arrive, and two background
+ * lanes plus the playing position share the browser's six HTTP/1.1 connections per host between two previews.
+ */
+export const videoSpanBlocks=8,videoBackgroundLanes=2,videoWarmBlocks=16,videoStallMs=30000;
+const maxSpans=videoBackgroundLanes+1;
+type Waiter={promise:Promise<Uint8Array>;resolve:(bytes:Uint8Array)=>void;reject:(error:unknown)=>void;readers:number};
+function waiter():Waiter{let resolve!:Waiter['resolve'],reject!:Waiter['reject'];const promise=new Promise<Uint8Array>((ok,fail)=>{resolve=ok;reject=fail;});promise.catch(()=>{});return {promise,resolve,reject,readers:0};}
 export class VideoBufferStore {
   private access:VideoAccess;
   private object:string;
@@ -13,12 +23,14 @@ export class VideoBufferStore {
   private mime='';
   private etag:string|null=null;
   private blocks=new Map<number,Uint8Array>();
-  private pending=new Map<number,Promise<Uint8Array>>();
-  private queue:Promise<unknown>=Promise.resolve();
+  private pending=new Map<number,Waiter>();
+  private active=new Map<AbortController,{claimed:Map<number,Waiter>;done:Promise<void>}>();
+  private waitingForSlot=new Set<()=>void>();
+  private evicted=new Set<number>();
+  private interrupted=false;
   private controller=new AbortController();
   private authorizing:Promise<void>|null=null;
-  private filling=false;
-  private remainingRetries=0;
+  private lanes=0;
   private loadedBytes=0;
   private cache:VideoBlockCache;
   private identity=crypto.randomUUID();
@@ -29,21 +41,40 @@ export class VideoBufferStore {
     this.cache=options.cache??new VideoBlockCache();
     const url=new URL(validateSignedTransferUrl(access.url));this.object=url.origin+url.pathname;this.access=access;this.renew(access);
   }
-  close(){this.controller.abort();this.cache.release(this);this.blocks.clear();this.loadedBytes=0;}
+  close(){
+    this.controller.abort();
+    for(const owner of this.active.keys())owner.abort();
+    for(const wake of this.waitingForSlot)wake();
+    for(const value of this.pending.values())value.reject(Error('Closed preview'));
+    this.pending.clear();
+    this.cache.release(this);this.blocks.clear();this.loadedBytes=0;
+  }
   private assertOpen(){if(this.controller.signal.aborted)throw Error('Closed preview');}
   renew(access:VideoAccess){
     this.assertOpen();const url=new URL(validateSignedTransferUrl(access.url));
-    if(url.origin+url.pathname!==this.object||!Number.isFinite(access.expiresAt)||access.expiresAt<=Date.now()||access.expiresAt>Date.now()+120000){this.close();throw Error('Invalid video access');}
+    if(url.origin+url.pathname!==this.object||!Number.isFinite(access.expiresAt)||access.expiresAt<=Date.now()||access.expiresAt>Date.now()+120000){this.onState('failed');this.close();throw Error('Invalid video access');}
     this.access={url:url.href,expiresAt:access.expiresAt};
   }
   async ensureAccess(){
     this.assertOpen();if(Date.now()<this.access.expiresAt-5000)return;
-    if(!this.authorizing)this.authorizing=(async()=>{const access=await this.authorize();if(!access)throw Error('Video access denied');this.renew(access);})().finally(()=>{this.authorizing=null;});
-    try{await this.authorizing;}catch(error){this.onState('failed');this.close();throw error;}
+    if(!this.authorizing){
+      const signal=this.controller.signal;
+      let cancel:()=>void;
+      const closed=new Promise<never>((_,reject)=>{cancel=()=>reject(Error('Closed preview'));signal.addEventListener('abort',cancel,{once:true});});
+      const request=Promise.resolve().then(()=>{this.assertOpen();return this.authorize();});
+      this.authorizing=Promise.race([request,closed]).then(access=>{
+        if(!access)throw Error('Video access denied');
+        this.renew(access);
+      }).catch(error=>{this.readFailure(error);throw error;})
+        .finally(()=>{signal.removeEventListener('abort',cancel);this.authorizing=null;});
+    }
+    await this.authorizing;
+    this.assertOpen();
   }
-  async open(){await this.block(0);}
+  /** The first block gives size and type; the next few seconds are fetched before the user presses play. */
+  async open(){await this.block(0);this.assertOpen();void this.runFill();}
   private readFailure(error:unknown){
-    if(!this.controller.signal.aborted){if(error instanceof TransientVideoRead)this.onState('partial');else{this.onState('failed');this.close();}}
+    if(!this.controller.signal.aborted){if(error instanceof TransientVideoRead){this.interrupted=true;this.onState('partial');}else{this.onState('failed');this.close();}}
   }
   private waitToRetry(milliseconds:number,signal:AbortSignal){
     return new Promise<void>((resolve,reject)=>{
@@ -53,53 +84,176 @@ export class VideoBufferStore {
       const timer=setTimeout(finish,milliseconds);signal.addEventListener('abort',cancel,{once:true});
     });
   }
-  private async block(index:number,background=false):Promise<Uint8Array>{
-    await this.ensureAccess();if(!background)this.focus=index;const cached=this.blocks.get(index);if(cached){this.cache.touch(this.cacheKey(index));return cached;}
-    const existing=this.pending.get(index);if(existing)return existing.catch(error=>{this.readFailure(error);throw error;});
-    const pending=this.queue.then(async()=>{
-      await this.ensureAccess();const start=index*videoBlockSize,end=this.size?Math.min(start+videoBlockSize-1,this.size-1):start+videoBlockSize-1;
-      const controller=new AbortController(),abort=()=>controller.abort();this.controller.signal.addEventListener('abort',abort,{once:true});const timer=setTimeout(abort,30000);
-      try{
-       for(;;){
-        try{
-        await this.ensureAccess();
-        let response:Response;
-        try{response=await fetch(this.access.url,{headers:{Range:`bytes=${start}-${end}`},credentials:'omit',cache:'no-store',redirect:'error',referrerPolicy:'no-referrer',signal:controller.signal});}
-        catch{throw new TransientVideoRead('Video network read failed');}
-        if(response.status===429||response.status>=500){await response.body?.cancel();throw new TransientVideoRead('Video provider unavailable');}
-        const range=/^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get('content-range')||''),size=range?Number(range[3]):0,mime=(response.headers.get('content-type')||'').split(';')[0],etag=response.headers.get('etag');
-        if(response.status!==206||!range||Number(range[1])!==start||Number(range[2])!==Math.min(end,size-1)||!Number.isSafeInteger(size)||size<=0||size>videoCacheLimit||!mime.startsWith('video/')||(this.size&&this.size!==size)||(this.mime&&this.mime!==mime)||(this.size>0&&this.etag!==etag)){
-          await response.body?.cancel();throw Error('Unsupported video response');
-        }
-        const expected=Number(range[2])-start+1,bytes=new Uint8Array(expected),reader=response.body?.getReader();if(!reader)throw Error('Missing video body');let offset=0;
-        try{for(;;){let part:ReadableStreamReadResult<Uint8Array>;try{part=await reader.read();}catch{throw new TransientVideoRead('Video stream interrupted');}if(part.done)break;if(offset+part.value.byteLength>expected)throw Error('Video range overflow');bytes.set(part.value,offset);offset+=part.value.byteLength;}if(offset!==expected)throw Error('Truncated video range');}
-        catch(error){await reader.cancel().catch(()=>{});throw error;}
-        this.assertOpen();this.size=size;this.mime=mime;this.etag=etag;this.cache.put(this.cacheKey(index),{owner:this,bytes,priority:index===0||index===Math.ceil(size/videoBlockSize)-1,evicted:()=>{const old=this.blocks.get(index);if(old){this.blocks.delete(index);this.loadedBytes-=old.byteLength;if(!this.controller.signal.aborted){this.onProgress({loadedBytes:this.loadedBytes,totalBytes:this.size});this.onState('buffering');}}}});
-        this.blocks.set(index,bytes);this.loadedBytes+=bytes.byteLength;
-        this.onProgress({loadedBytes:this.loadedBytes,totalBytes:size});
-        if(this.blocks.size===Math.ceil(size/videoBlockSize))this.onState('complete');else if(this.filling)this.onState('buffering');if(!background&&this.fillEnabled&&this.size>this.cache.limit)queueMicrotask(()=>void this.fill());return bytes;
-        }catch(error){
-          // Retry transient background reads only, never integrity or authorization failures.
-          // Two retries per fill share the original block's 30-second deadline.
-          if(!background||!(error instanceof TransientVideoRead)||!this.remainingRetries||controller.signal.aborted)throw error;
-          const delay=this.remainingRetries===2?500:1500;this.remainingRetries--;this.onState('retrying');await this.waitToRetry(delay,controller.signal);
-        }
-       }
-      }finally{clearTimeout(timer);this.controller.signal.removeEventListener('abort',abort);}
-    });
-    this.pending.set(index,pending);this.queue=pending.catch(()=>{});
-    try{return await pending;}catch(error){this.readFailure(error);throw error;}finally{this.pending.delete(index);}
+  private total(){return Math.ceil(this.size/videoBlockSize);}
+  private blockLength(index:number){return Math.min(videoBlockSize,this.size-index*videoBlockSize);}
+  private reclaimSlot(){
+    for(const [owner,{claimed}] of this.active){
+      if([...claimed.values()].some(value=>value.readers))continue;
+      owner.abort();
+      this.active.delete(owner);
+      for(const [key,value] of claimed){
+        this.pending.delete(key);
+        value.reject(Error('Superseded prefetch'));
+      }
+      return true;
+    }
+    return false;
   }
+  private async block(index:number,signal?:AbortSignal):Promise<Uint8Array>{
+    await this.ensureAccess();
+    this.assertOpen();signal?.throwIfAborted();
+    this.focus=index;
+    // Only live readers can hold all three slots. Reclaim a speculative tail before a seek.
+    while(!this.blocks.has(index)&&!this.pending.has(index)&&this.active.size>=maxSpans&&!this.reclaimSlot()){
+      await new Promise<void>(resolve=>{
+        const wake=()=>{this.waitingForSlot.delete(wake);signal?.removeEventListener('abort',wake);resolve();};
+        this.waitingForSlot.add(wake);
+        signal?.addEventListener('abort',wake,{once:true});
+      });
+      this.assertOpen();signal?.throwIfAborted();
+      await this.ensureAccess();
+      this.assertOpen();signal?.throwIfAborted();
+    }
+    if(this.size&&this.lanes<videoBackgroundLanes)queueMicrotask(()=>void this.runFill());
+    const cached=this.blocks.get(index);if(cached){this.cache.touch(this.cacheKey(index));return cached;}
+    // The playing position never queues behind prefetch: a missing block starts its own span at once.
+    if(!this.pending.has(index))void this.span(index,false).catch(()=>{});
+    const waiting=this.pending.get(index);if(!waiting)throw Error('Video block unavailable');
+    waiting.readers++;
+    const release=()=>{
+      waiting.readers--;
+      if(!waiting.readers)for(const wake of this.waitingForSlot)wake();
+    };
+    signal?.addEventListener('abort',release,{once:true});
+    try{return await waiting.promise;}
+    finally{signal?.removeEventListener('abort',release);if(!signal?.aborted)release();}
+  }
+  /** Claims the missing blocks from `first` (up to one span) and reads them with one Range request. */
+  private span(first:number,background=true):Promise<void>{
+    let last=first;const limit=this.size?this.total():first+videoSpanBlocks;
+    while(last+1<limit&&last+1<first+videoSpanBlocks&&!this.blocks.has(last+1)&&!this.pending.has(last+1)&&(!background||!this.evicted.has(last+1)))last++;
+    const claimed=new Map<number,Waiter>();
+    for(let index=first;index<=last;index++){const value=waiter();claimed.set(index,value);this.pending.set(index,value);}
+    const owner=new AbortController();
+    const done=this.readSpan(first,last,claimed,owner.signal).catch(error=>{
+      for(const [index,value]of claimed){if(this.pending.get(index)===value)this.pending.delete(index);value.reject(error);}
+      if(owner.signal.aborted)return;
+      this.readFailure(error);throw error;
+    }).finally(()=>{
+      if(this.active.delete(owner)&&!background&&this.active.size===videoBackgroundLanes&&this.lanes<videoBackgroundLanes)void this.runFill();
+    });
+    this.active.set(owner,{claimed,done});
+    return done;
+  }
+  private keep(index:number,bytes:Uint8Array,claimed:Map<number,Waiter>){
+    this.assertOpen();
+    this.cache.put(this.cacheKey(index),{owner:this,bytes,priority:index===0||index===this.total()-1,evicted:()=>{
+      if(!this.blocks.delete(index))return;
+      this.loadedBytes-=bytes.byteLength;
+      if(this.controller.signal.aborted)return;
+      // Two previews share the budget. Never chase an eviction within the same pass.
+      if(this.lanes)this.evicted.add(index);
+      this.onProgress({loadedBytes:this.loadedBytes,totalBytes:this.size});
+      if(!this.interrupted)this.onState('buffering');
+    }});
+    this.blocks.set(index,bytes);this.loadedBytes+=bytes.byteLength;
+    this.onProgress({loadedBytes:this.loadedBytes,totalBytes:this.size});
+    if(!this.interrupted){
+      if(this.blocks.size===this.total())this.onState('complete');else if(this.lanes)this.onState('buffering');
+    }
+    const value=claimed.get(index);if(value){claimed.delete(index);if(this.pending.get(index)===value)this.pending.delete(index);value.resolve(bytes);}
+  }
+  private async readSpan(first:number,last:number,claimed:Map<number,Waiter>,signal:AbortSignal){
+    // Retry transient reads only (network, 429, 5xx, a stall), never integrity or authorization failures.
+    // A retry resumes at the first block not yet delivered.
+    for(let retries=2,next=first;;){
+      try{
+        await this.ensureAccess();
+        signal.throwIfAborted();
+        const start=next*videoBlockSize,end=this.size?Math.min((last+1)*videoBlockSize-1,this.size-1):(last+1)*videoBlockSize-1;
+        const controller=new AbortController(),abort=()=>controller.abort();signal.addEventListener('abort',abort,{once:true});
+        let timer=setTimeout(abort,videoStallMs);const moving=()=>{clearTimeout(timer);timer=setTimeout(abort,videoStallMs);};
+        try{
+          let response:Response;
+          try{response=await fetch(this.access.url,{headers:{Range:`bytes=${start}-${end}`},credentials:'omit',cache:'no-store',redirect:'error',referrerPolicy:'no-referrer',signal:controller.signal});}
+          catch{throw new TransientVideoRead('Video network read failed');}
+          if(response.status===429||response.status>=500){await response.body?.cancel();throw new TransientVideoRead('Video provider unavailable');}
+          const range=/^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get('content-range')||''),size=range?Number(range[3]):0,mime=(response.headers.get('content-type')||'').split(';')[0],etag=response.headers.get('etag');
+          if(response.status!==206||!range||Number(range[1])!==start||Number(range[2])!==Math.min(end,size-1)||!Number.isSafeInteger(size)||size<=0||size>videoCacheLimit||!mime.startsWith('video/')||(this.size&&this.size!==size)||(this.mime&&this.mime!==mime)||(this.size>0&&this.etag!==etag)){
+            await response.body?.cancel();throw Error('Unsupported video response');
+          }
+          signal.throwIfAborted();
+          if(!this.size){
+            this.size=size;this.mime=mime;this.etag=etag;
+            // The first read may claim blocks past the end of a short file.
+            for(const [index,value]of claimed)if(index>=this.total()){claimed.delete(index);if(this.pending.get(index)===value)this.pending.delete(index);value.reject(Error('Past the end of the video'));}
+          }
+          const reader=response.body?.getReader();if(!reader)throw Error('Missing video body');
+          const stop=Number(range[2]);let position=start,bytes=new Uint8Array(this.blockLength(next)),offset=0;
+          try{
+            for(;;){
+              let part:ReadableStreamReadResult<Uint8Array>;
+              try{part=await reader.read();}catch{throw new TransientVideoRead('Video stream interrupted');}
+              signal.throwIfAborted();
+              if(part.done)break;moving();
+              if(position+part.value.byteLength>stop+1)throw Error('Video range overflow');
+              for(let used=0;used<part.value.byteLength;){
+                const count=Math.min(bytes.byteLength-offset,part.value.byteLength-used);
+                bytes.set(part.value.subarray(used,used+count),offset);offset+=count;used+=count;position+=count;
+                if(offset===bytes.byteLength&&position<=stop){this.keep(next,bytes,claimed);next++;bytes=new Uint8Array(this.blockLength(next));offset=0;}
+              }
+            }
+            if(position!==stop+1)throw Error('Truncated video range');
+            // Keep the final block pending until EOF validates the range, including on retry.
+            this.keep(next,bytes,claimed);
+          }catch(error){await reader.cancel().catch(()=>{});throw error;}
+          return;
+        }finally{clearTimeout(timer);signal.removeEventListener('abort',abort);}
+      }catch(error){
+        if(!(error instanceof TransientVideoRead)||!retries||signal.aborted)throw error;
+        const delay=retries===2?500:1500;retries--;if(!this.interrupted)this.onState('retrying');await this.waitToRetry(delay,signal);
+      }
+    }
+  }
+  /** First missing block to prefetch: ahead of the playing position, then (files that fit) the start, for replay. */
+  private nextMissing(){
+    if(!this.size||this.interrupted||this.active.size>=maxSpans)return null;
+    const total=this.total(),large=this.size>this.cache.limit,from=Math.min(this.focus,total-1);
+    const ahead=!this.fillEnabled?videoWarmBlocks:large?Math.max(1,Math.min(128,Math.floor(this.cache.limit/videoBlockSize/2))):total;
+    const ranges:[number,number][]=[[from,Math.min(total,from+ahead)]];if(this.fillEnabled&&!large)ranges.push([0,from]);
+    for(const [a,b]of ranges)for(let index=a;index<b;index++)if(!this.blocks.has(index)&&!this.pending.has(index)&&!this.evicted.has(index))return index;
+    return null;
+  }
+  private async lane(){
+    try{
+      for(;;){
+        if(this.controller.signal.aborted)return;
+        const first=this.nextMissing();if(first===null)return;
+        // A transient background failure keeps cached blocks; integrity/authorization failures close the preview.
+        try{await this.span(first);}catch{return;}
+      }
+    }finally{this.lanes--;}
+  }
+  private runFill(){
+    if(this.controller.signal.aborted)return;
+    if(!this.lanes){
+      this.evicted.clear();
+      if(this.nextMissing()===null)return;
+      this.onState('buffering');
+    }
+    // A lane claims its first span before it yields, so the next check sees that span as pending.
+    while(!this.controller.signal.aborted&&this.lanes<videoBackgroundLanes&&this.nextMissing()!==null){this.lanes++;void this.lane();}
+  }
+  /** Prefetches the whole file (or the window ahead, for a file larger than the cache); resolves when those reads end. */
   async fill(){
     this.fillEnabled=true;
-    if(this.filling||this.controller.signal.aborted)return;this.filling=true;this.remainingRetries=2;
-    const large=this.size>this.cache.limit,anchor=this.focus,total=Math.ceil(this.size/videoBlockSize);
-    // Large files prefetch a bounded forward window, never an entire eviction loop.
-    const start=large?anchor:0,end=large?Math.min(total,start+Math.max(1,Math.min(64,Math.floor(this.cache.limit/videoBlockSize)))):total;
-    if(this.blocks.size<total)this.onState('buffering');
-    try{for(let index=start;index<end;index++){if(large&&this.focus!==anchor)break;await this.block(index,true);}}
-    catch{ /* Transient background failure retains cached blocks; integrity/auth failures close them. */ }
-    finally{this.filling=false;if(large&&this.focus!==anchor&&!this.controller.signal.aborted)queueMicrotask(()=>void this.fill());}
+    if(this.interrupted&&!this.controller.signal.aborted){
+      this.interrupted=false;
+      this.onState(this.blocks.size===this.total()?'complete':'buffering');
+    }
+    this.runFill();
+    // A foreground span can free a slot and restart a lane. Include its successors.
+    while(this.active.size)await Promise.allSettled([...this.active.values()].map(span=>span.done));
   }
   async response(header:string|null,method='GET'){
     const headers={'cache-control':'private, no-store','x-content-type-options':'nosniff'};try{await this.ensureAccess();}catch{return new Response(null,{status:410,headers});}
@@ -107,12 +261,13 @@ export class VideoBufferStore {
     const match=header?/^bytes=(\d*)-(\d*)$/.exec(header):null;
     const start=!header?0:match?.[1]?Number(match[1]):match?.[2]?Math.max(0,this.size-Number(match[2])):NaN,end=match?.[1]&&match[2]?Math.min(Number(match[2]),this.size-1):this.size-1;
     if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||start>=this.size||end<start)return new Response(null,{status:416,headers:{...headers,'content-range':`bytes */${this.size}`}});
-    let position=start,cancelled=false;
+    let position=start;
+    const reader=new AbortController();
     const stream=new ReadableStream<Uint8Array>({pull:async controller=>{
-      try{const index=Math.floor(position/videoBlockSize),block=await this.block(index);if(cancelled)return;const offset=position-index*videoBlockSize,count=Math.min(block.byteLength-offset,end-position+1);
+      try{const index=Math.floor(position/videoBlockSize),block=await this.block(index,reader.signal);if(reader.signal.aborted)return;this.assertOpen();const offset=position-index*videoBlockSize,count=Math.min(block.byteLength-offset,end-position+1);
         controller.enqueue(block.slice(offset,offset+count));position+=count;if(position>end)controller.close();
-      }catch(error){if(!cancelled)controller.error(error);}
-    },cancel(){cancelled=true;}},{highWaterMark:0});
+      }catch(error){if(!reader.signal.aborted)controller.error(error);}
+    },cancel(){reader.abort();}},{highWaterMark:0});
     return new Response(method==='HEAD'?null:stream,{status:header?206:200,headers:{...headers,'content-type':this.mime,'accept-ranges':'bytes','content-length':String(end-start+1),...(header?{'content-range':`bytes ${start}-${end}/${this.size}`}:{})}});
   }
 }
