@@ -35,3 +35,10 @@ export async function qualityReviewTransition(db: Database, projectId: string, t
     : !approved || siblings.some(file => file.status === "rejected") ? "质检驳回" : "制作中";
   return { deseret: true, nextStatus: status, guard, sceneOrder: subject.order };
 }
+
+/** Part of the same guarded batch as the QC transition. Rejections leave the round open. */
+export function completePreviewRework(db:Database, languageId:string, nextStatus:string, now:string) {
+  return nextStatus==="待客户预览" ? [db.prepare(
+    "UPDATE feedback SET rework_completed_at=? WHERE language_project_id=? AND rework_number IS NOT NULL AND rework_completed_at IS NULL"
+  ).bind(now,languageId)] : [];
+}

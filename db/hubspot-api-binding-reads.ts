@@ -14,6 +14,7 @@ import { projectReviewChanges, verifiedProjectIntake } from "./hubspot-project.t
 import { audit, forbidden, hidden, invalidField, localId, recheck, type Actor } from "./hubspot-api-access.ts";
 import { baselineDigest, bindingEnabled, disabled, HubSpotBindRefused, linkable, readLinkableProject, settled, sharedTicketGroups, ticketsOfAigc, unavailable, unsettledCreate, type BindingDeps } from "./hubspot-api-bindings.ts";
 import { companySetting, visibleProjectLink } from "./hubspot-platform.ts";
+import { manualCloseEnabled,manualCloseTarget } from "./hubspot-manual-close.ts";
 import { PublicError } from "../lib/security-controls.ts";
 
 export type ProjectListView=HubSpotProjectListView;
@@ -304,9 +305,20 @@ async function ticketMetaOf(c:PoolConnection,row:RowDataPacket,config:HubSpotCon
       Array.isArray(flags) && Array.isArray(aliases) && aliases.includes(ticketId) && !!ticket.external_object_id &&
       !flags.includes("ownership_changed") && !flags.includes("merged_collision") &&
       Array.isArray(projects) && projects.map(String).includes(String(row.external_project_id)) && !merged;
-    meta[ticketId]=shown ? {subject:text(ticket.subject),stage:hubspotStageName(ticket.stage_id)} : {hidden:true};
+    const language=text(ticket.language),dueDate=text(ticket.due_date)?.slice(0,10);
+    meta[ticketId]=shown ? {subject:text(ticket.subject),stage:hubspotStageName(ticket.stage_id),...(language?{language}:{}),...(dueDate?{dueDate}:{})} : {hidden:true};
   }
   return meta;
+}
+
+/** 2026-12-18 (Louie): what one of the account's own linked Tickets is, so the page says more than its number. Nothing after
+ * a change of company (that content is the new customer's). */
+function linkedTicketFacts(link:RowDataPacket) {
+  if(link.subject===undefined) return {};
+  const flags=parsed(link.intake_flags_json);
+  if(!Array.isArray(flags) || flags.includes("ownership_changed")) return {};
+  const subject=text(link.subject),stage=hubspotStageName(link.stage_id),language=text(link.language),dueDate=text(link.due_date)?.slice(0,10);
+  return {...(subject?{subject}:{}),...(stage?{stage}:{}),...(language?{language}:{}),...(dueDate?{dueDate}:{})};
 }
 
 /** One HubSpot Project as its detail page shows it (design §11.7). */
@@ -345,7 +357,16 @@ export async function hubspotProjectDetail(actor:Actor,linkId:string,deps:Bindin
     const summaries=shared ? bindingSummaries(await hsRows(c,psql.P119,id,id,id),actor.email) : null;
     const addedIds=groups.unsettled ? [] : groups.added;
     const ticketMeta=shared && !hide ? await ticketMetaOf(c,row,config,client,groups.baseline,addedIds) : {};
-    return {project:{...project,clientId,matchedClientId},portalId:config.portalId,syncedThroughMs:syncedThrough(conn!),bindingModel:shared ? "shared" : "exclusive",bindingCount:all.length,hiddenBindingCount:all.length-mine.length,
+    // The endpoint requires bind authority. visibleProjectLink already checked ownership for exclusive links.
+    let manualClose:HubSpotProjectDetail["manualClose"];
+    if(manualCloseEnabled(config) && manualCloseTarget(row) && (!shared || mine.length)){
+      if(row.complete_requested_by && row.op==="project_complete"){
+        if(row.op_state==="blocked") manualClose={state:"blocked",reason:String(row.op_result_code)};
+        else if(row.op_state==="uncertain") manualClose={state:"uncertain"};
+        else if(row.op_state!=="applied") manualClose={state:"processing"};
+      } else if(project.stage!=="Completed") manualClose={state:"ready"};
+    }
+    return {...(manualClose?{manualClose}:{}),project:{...project,clientId,matchedClientId},portalId:config.portalId,syncedThroughMs:syncedThrough(conn!),bindingModel:shared ? "shared" : "exclusive",bindingCount:all.length,hiddenBindingCount:all.length-mine.length,
       // The staged queue in the workspace summary is capped. Its absence cannot block a review here.
       ...(project.syncState==="pending_review" && !hide && (!shared || mine.length)
         ? {reviewChanges:projectReviewChanges(row.conflict_snapshot_json)} : {}),
@@ -358,7 +379,8 @@ export async function hubspotProjectDetail(actor:Actor,linkId:string,deps:Bindin
         released:groups.released.length,unsettled:groups.unsettled,baselineTicketIds:groups.baseline,addedTicketIds:addedIds},
       otherBindings:summaries?.others ?? [],otherBindingTotal:summaries?.otherTotal ?? 0,videoCounts:summaries?.videos ?? {},ticketMeta,
       tickets:groups.links.filter(link=>own.has(String(link.project_id))).map(link=>({ticketId:String(link.external_object_id),projectId:String(link.project_id),
-        languageProjectId:link.language_project_id==null ? null : String(link.language_project_id),syncState:String(link.sync_state) as HubSpotSyncState})),
+        languageProjectId:link.language_project_id==null ? null : String(link.language_project_id),syncState:String(link.sync_state) as HubSpotSyncState,
+        ...linkedTicketFacts(link)})),
       actions:blocked ? [] : ["bind"],bindBlocked:blocked};
   });
 }

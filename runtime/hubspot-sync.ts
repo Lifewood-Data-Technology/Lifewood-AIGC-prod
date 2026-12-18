@@ -5,7 +5,7 @@ import { publicScopeConflict } from "../db/hubspot-api-access.ts";
 import type { PoolConnection,RowDataPacket } from "mysql2/promise";
 import { hubspotSql as sql } from "../db/hubspot-sql.ts";
 import { setHubSpotOutboundWaker,hsConnection,hsNow,hsRows,hsWrite,hsAudit,ingestHubSpotTicket,mergeStoredCompanyClients,one,ownedConnection,requestSnapshot,updateHubSpotLink,dateInstant,ticketIds,validHubSpotId,type HubSpotConfig,type HubSpotTicket } from "../db/hubspot-integration.ts";
-import { dispatchHubSpotHead,enqueueHubSpotStartDates,reconcileLink,retryAt,type HubSpotWorkerOptions } from "./hubspot-jobs.ts";
+import { dispatchHubSpotHead,enqueueHubSpotReworks,enqueueHubSpotStartDates,reconcileLink,retryAt,type HubSpotWorkerOptions } from "./hubspot-jobs.ts";
 export {HubSpotRejectedWrite,type HubSpotTransport,type HubSpotWorkerOptions} from "./hubspot-jobs.ts";
 export type {HubSpotConfig,HubSpotTicket} from "../db/hubspot-integration.ts";
 import type { HubSpotDatabase } from "../db/hubspot-integration.ts";
@@ -287,13 +287,13 @@ export async function setHubSpotProjectPrimaryCompany(externalId:string,companyI
   }
 }
 /** Plan v2 §7: the live HubSpot Project behind a staged link, read outside any transaction. */
-export async function readHubSpotProjectLive(externalId:string):Promise<HubSpotProject> {
+export async function readHubSpotProjectLive(externalId:string,purpose?:"close"):Promise<HubSpotProject> {
   if(!validHubSpotId(externalId)) throw Object.assign(Error("Invalid HubSpot Project ID"),{status:422});
   const {config,transport}=service().opts;
   if(!transport.readProject) throw Object.assign(Error("HubSpot Project transport unavailable"),{status:503});
-  const project=await transport.readProject(externalId,AbortSignal.timeout(10000));
+  const project=await transport.readProject(externalId,AbortSignal.timeout(10000),purpose);
   if(project.portalId!==config.portalId || project.id!==externalId) throw Object.assign(Error("HubSpot Project changed"),{status:409});
-  return withCompanyName(transport,config,project);
+  return purpose==="close"?project:withCompanyName(transport,config,project);
 }
 export async function readHubSpotTicket(id:string):Promise<HubSpotTicket> {
   if(!validHubSpotId(id)) throw Object.assign(Error("Invalid ticket ID"),{status:422});
@@ -405,6 +405,7 @@ async function pollRun(state:State,owner:string) {
     }
     // D-SYNC-1 §9.11: Project-mode outbound work is queued inside the same lease, after inbound state is current.
     if(config.intakeUnit==="project") {check();await enqueueHubSpotProjectWork(state.opts,owner)}
+    if(config.ticketUpdateEnabled && config.reworkWriteEnabled) {check();await enqueueHubSpotReworks(state.opts,owner)}
     if(config.ticketUpdateEnabled) {check();await enqueueHubSpotStartDates(state.opts,owner)}
     for(let i=0;i<50;i++) {check();if(!await dispatchHubSpotHead(state.opts,owner)) break}
     if(config.intakeUnit==="project") {check();await dispatchHubSpotProjectOps(state.opts,owner)}

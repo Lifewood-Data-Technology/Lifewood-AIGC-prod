@@ -55,6 +55,8 @@ async function render(node: ReactNode) { await React.act(async () => root.render
 const text = (scope: ParentNode = document.body) => scope.textContent ?? "";
 const button = (label: string | RegExp, scope: ParentNode = document) => [...scope.querySelectorAll("button")].find(item => typeof label === "string" ? item.textContent?.trim() === label : label.test(item.textContent ?? ""));
 async function click(label: string | RegExp, scope: ParentNode = document) { const target = button(label, scope); assert.ok(target, `missing button ${label}`); await React.act(async () => target.click()); await flush(); }
+/** 2026-12-18 (layout B): the list's sales, priority, due-date and HubSpot filters sit behind 「更多筛选」. */
+async function moreFilters() { const toggle = document.querySelector<HTMLButtonElement>(".pm-more-filters"); assert.ok(toggle, "missing more filters"); if (toggle.getAttribute("aria-expanded") !== "true") { await React.act(async () => toggle.click()); await flush(); } }
 async function setValue(element: Element | null, value: string) {
   assert.ok(element, "missing field");
   const proto = element instanceof window.HTMLSelectElement ? window.HTMLSelectElement.prototype : element instanceof window.HTMLTextAreaElement ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
@@ -576,7 +578,7 @@ describe("new project: 「所属 HubSpot 项目」", () => {
     assert.deepEqual(done, [], "the form stays open");
     const alert = document.querySelector('.project-form-dialog [role="alert"]');
     assert.match(text(alert!), /项目已创建，但尚未关联到 HubSpot 项目。/);
-    assert.match(text(alert!), /暂时读取不到 HubSpot，项目尚未关联。请稍后重新关联。/);
+    assert.match(text(alert!), /暂时无法读取 HubSpot 数据，项目尚未关联。请稍后重新关联。/);
     assert.doesNotMatch(text(alert!), /HubSpot is unavailable|HUBSPOT_/, "the server's own words are not shown");
     assert.ok(button("重新关联"), "the form's main button retries the link");
     assert.ok(button("暂不关联，完成"));
@@ -593,7 +595,7 @@ describe("new project: 「所属 HubSpot 项目」", () => {
     for (const [answer, expected] of [
       [bindOk(true), ["项目已创建，并已关联到 HubSpot 项目「Spring Campaign」。", "success"]],
       [() => ({ status: 503, body: { error: "HubSpot is unavailable.", code: "HUBSPOT_UNAVAILABLE" } }),
-        ["项目已创建，但尚未关联到 HubSpot 项目。暂时读取不到 HubSpot，项目尚未关联。请稍后重新关联。可在项目列表点「编辑」重新关联。", "error"]],
+        ["项目已创建，但尚未关联到 HubSpot 项目。暂时无法读取 HubSpot 数据，项目尚未关联。请稍后重新关联。可在项目列表中选择「更多 → 编辑项目」重新关联。", "error"]],
     ] as const) {
       let release = () => {};
       routes[`GET ${api}/candidates`] = listed([candidate()]);
@@ -683,7 +685,7 @@ describe("new project: 「所属 HubSpot 项目」", () => {
     // The project exists; the confirmation comes back with what HubSpot has now.
     const dialog = confirmDialog();
     assert.ok(dialog, "the first link is confirmed again");
-    assert.match(text(dialog), /该 HubSpot 项目下的已有工单有变化，请重新确认。/);
+    assert.match(text(dialog), /该 HubSpot 项目的工单已变更，请重新确认。/);
     assert.match(text(dialog), /该 HubSpot 项目下已有 9 张工单/);
     assert.match(text(dialog), /其中 1 张属于 AIGC 的其他项目或需求，不在此列出。/);
     assert.equal(dialog.querySelector("details summary")?.textContent, "其余 3 张");
@@ -753,7 +755,7 @@ describe("new project: 「所属 HubSpot 项目」", () => {
   const linkOf = `${api}/link-1/bindings/p-new`;
   const settles = settlings;
   const lost = () => { throw new Error("network"); };
-  const ended = "项目已创建，但尚未关联到 HubSpot 项目。已核对：尚未关联到 HubSpot 项目「Spring Campaign」，未应答的那次请求已作废。";
+  const ended = "项目已创建，但尚未关联到 HubSpot 项目。已核对：尚未关联到 HubSpot 项目「Spring Campaign」，此前未收到响应的关联请求已作废。";
 
   it("N07: when the answer to the link is lost, the request is settled at once, and a link that was made is a success", async () => {
     routes[`GET ${api}/candidates`] = listed([candidate()]);
@@ -923,8 +925,8 @@ describe("new project: 「所属 HubSpot 项目」", () => {
       assert.equal(alertText(), ended, String(status));
     }
     // The server answered, with its reason: nothing is left to settle.
-    for (const [status, code, said] of [[503, "HUBSPOT_UNAVAILABLE", "暂时读取不到 HubSpot，项目尚未关联。请稍后重新关联。"], [503, "HUBSPOT_BUSY", "系统正忙，项目尚未关联。请稍后重新关联。"],
-      [409, "HUBSPOT_CONFLICT", "该 HubSpot 项目刚有变化。请重新关联，系统会按最新内容处理。"]] as const) {
+    for (const [status, code, said] of [[503, "HUBSPOT_UNAVAILABLE", "暂时无法读取 HubSpot 数据，项目尚未关联。请稍后重新关联。"], [503, "HUBSPOT_BUSY", "系统正忙，项目尚未关联。请稍后重新关联。"],
+      [409, "HUBSPOT_CONFLICT", "该 HubSpot 项目已变更，请根据最新信息重新关联。"]] as const) {
       calls = [];
       routes[`POST ${api}/link-1/bindings`] = () => ({ status, body: { error: "Refused.", code } });
       const form = createDialog();
@@ -1250,7 +1252,7 @@ describe("new project: 「所属 HubSpot 项目」", () => {
     bind.release({ status: 503, body: { error: "HubSpot is unavailable.", code: "HUBSPOT_UNAVAILABLE" } });
     await flush(12);
     assert.equal(uploads, 2);
-    assert.deepEqual(form.announced, [["项目已创建，但尚未关联到 HubSpot 项目。暂时读取不到 HubSpot，项目尚未关联。请稍后重新关联。可在项目列表点「编辑」重新关联。1 份需求文档未能上传：b.txt。请重新上传。", "error"]]);
+    assert.deepEqual(form.announced, [["项目已创建，但尚未关联到 HubSpot 项目。暂时无法读取 HubSpot 数据，项目尚未关联。请稍后重新关联。可在项目列表中选择「更多 → 编辑项目」重新关联。1 份需求文档未能上传：b.txt。请重新上传。", "error"]]);
   });
 
   it("N04: a first link that must be confirmed again is asked for once the documents are done, not while they are uploading", async () => {
@@ -1452,7 +1454,7 @@ describe("new project: 「所属 HubSpot 项目」", () => {
     await click(`从 HubSpot 读取 #${long}`);
     await flush(6);
     const alert = field()!.querySelector('[role="alert"].hs-pl-error')!;
-    assert.match(text(alert), /暂时读取不到 HubSpot/);
+    assert.match(text(alert), /暂时无法读取 HubSpot 数据/);
     assert.doesNotMatch(text(alert), /不属于所选客户/);
     assert.equal(input.getAttribute("aria-invalid"), "true");
     assert.ok(input.getAttribute("aria-describedby")!.split(" ").includes(alert.id), "the error is read with the field");
@@ -1553,7 +1555,7 @@ describe("new project: 「所属 HubSpot 项目」", () => {
     assert.deepEqual(form.announced, []);
     await React.act(async () => root.render(null));
     await flush();
-    assert.deepEqual(form.announced, [["项目已创建，但尚未关联到 HubSpot 项目。暂时读取不到 HubSpot，项目尚未关联。请稍后重新关联。可在项目列表点「编辑」重新关联。", "error"]]);
+    assert.deepEqual(form.announced, [["项目已创建，但尚未关联到 HubSpot 项目。暂时无法读取 HubSpot 数据，项目尚未关联。请稍后重新关联。可在项目列表中选择「更多 → 编辑项目」重新关联。", "error"]]);
     // The PM finishes without the link: that was their choice, and nothing more is said.
     form = createDialog();
     await render(form.node);
@@ -1654,7 +1656,7 @@ describe("new project: 「所属 HubSpot 项目」", () => {
       const form = createDialog();
       await chosen(form);
       await fillAndSubmit();
-      assert.equal(alertText(), "项目已创建。暂时无法核实是否已关联到 HubSpot 项目「Spring Campaign」：本项目或该 HubSpot 项目现在无法访问（可能已删除或权限已变更）。请点击「重新核对」。", String(status));
+      assert.equal(alertText(), "项目已创建。暂时无法核实是否已关联到 HubSpot 项目「Spring Campaign」：本项目或该 HubSpot 项目当前无法访问（可能已删除或权限已变更）。请点击「重新核对」。", String(status));
       assert.ok(button("重新核对") && !button("重新关联"), String(status));
     }
   });
@@ -1669,7 +1671,7 @@ describe("new project: 「所属 HubSpot 项目」", () => {
     assert.equal(alertText(), unknown);
     await takeAway();
     // Said once through the page, naming the AIGC project only (design §6.5, D05).
-    assert.deepEqual(form.announced, [["项目「Aurora」已创建，关联结果未确认。请在项目列表点该项目的「编辑」，再点「重新核对」。", "error"]]);
+    assert.deepEqual(form.announced, [["项目「Aurora」已创建，关联结果未确认。请在项目列表中选择「更多 → 编辑项目 → 重新核对」。", "error"]]);
     // The project's edit form (the list has no link for it): the server says that the attempt is not settled, and it is
     // settled before anything else.
     const project = { id: "p-new", client_id: "c1", client_name: "Acme", name: "Aurora", status: "制作中" };
@@ -1680,7 +1682,7 @@ describe("new project: 「所属 HubSpot 项目」", () => {
     await click("重新核对");
     await flush(6);
     assert.deepEqual(settles().map(call => [call.url, call.body]), [[settleOf(0), { projectId: "p-new" }], [settleOf(0), { projectId: "p-new" }]]);
-    assert.match(text(field()!), /已核对：尚未关联到 HubSpot 项目「Spring Campaign」，未应答的那次请求已作废。/);
+    assert.match(text(field()!), /已核对：尚未关联到 HubSpot 项目「Spring Campaign」，此前未收到响应的关联请求已作废。/);
     assert.ok(picker());
   });
 
@@ -1729,7 +1731,7 @@ describe("new project: 「所属 HubSpot 项目」", () => {
       await click("确认关联", confirmDialog()!);
       await fillAndSubmit();
       assert.ok(!confirmDialog(), `refusal ${index}: nothing is put up to confirm`);
-      assert.equal(alertText(), "项目已创建，但尚未关联到 HubSpot 项目。该 HubSpot 项目下的已有工单有变化，但变化后的内容未能完整读取。请重新选择该 HubSpot 项目。", `refusal ${index}`);
+      assert.equal(alertText(), "项目已创建，但尚未关联到 HubSpot 项目。该 HubSpot 项目的工单已变更，未能读取完整清单。请重新选择该 HubSpot 项目。", `refusal ${index}`);
       assert.ok(picker(), `refusal ${index}: the Project is chosen again, from a list read afresh`);
     }
   });
@@ -1745,7 +1747,7 @@ describe("new project: 「所属 HubSpot 项目」", () => {
     await React.act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="关闭项目表单"]')!.click());
     await flush();
     await takeAway();
-    assert.deepEqual(form.announced, [["项目「Aurora」已创建，关联结果未确认。请在项目列表点该项目的「编辑」，再点「重新核对」。", "error"]]);
+    assert.deepEqual(form.announced, [["项目「Aurora」已创建，关联结果未确认。请在项目列表中选择「更多 → 编辑项目 → 重新核对」。", "error"]]);
   });
 
   it("F02 (decision B): the tab's storage plays no part: with writes to it refused, a link nobody could answer for is said the same way, and nothing of it is stored", async () => {
@@ -1763,7 +1765,7 @@ describe("new project: 「所属 HubSpot 项目」", () => {
       await chosen(form);
       await fillAndSubmit();
       await takeAway();
-      assert.deepEqual(form.announced, [["项目「Aurora」已创建，关联结果未确认。请在项目列表点该项目的「编辑」，再点「重新核对」。", "error"]]);
+      assert.deepEqual(form.announced, [["项目「Aurora」已创建，关联结果未确认。请在项目列表中选择「更多 → 编辑项目 → 重新核对」。", "error"]]);
       assert.deepEqual(written.filter(key => /hubspot|lineage/i.test(key)), [], "nothing of a link or a sign-in is written to the tab");
       assert.equal(ops[0].state, "open", "the server keeps the attempt, for the edit form to settle");
     } finally { window.Storage.prototype.setItem = setItem; }
@@ -1939,7 +1941,7 @@ describe("new project: 「所属 HubSpot 项目」", () => {
     await render(node);
     await chooseCustomer("c1");
     await openPicker();
-    assert.match(field()!.querySelector('[role="alert"]')?.textContent ?? "", /暂时读取不到 HubSpot/);
+    assert.match(field()!.querySelector('[role="alert"]')?.textContent ?? "", /暂时无法读取 HubSpot 数据/);
     assert.ok(button("重新读取", field()!));
     await fillAndSubmit();
     assert.equal(made.length, 1);
@@ -2116,14 +2118,14 @@ describe("edit project: the HubSpot Project of an existing project", () => {
     const confirm = [...field()!.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')].find(item => /确认 HubSpot 公司/.test(text(item.closest("label")!)))!;
     assert.equal(confirm.required, false, "saving the project's own fields is not blocked by a link that was not confirmed");
     assert.equal(confirm.getAttribute("aria-required"), "true");
-    assert.match(text(confirm.closest("label")!), /只对这个 HubSpot 项目生效，不改动客户与公司的对应设置。/);
+    assert.match(text(confirm.closest("label")!), /仅对该 HubSpot 项目生效，不改动客户与公司的对应设置。/);
     assert.equal(button("确认关联")!.disabled, true);
     await toggle(confirm);
     await click("确认关联");
     await React.act(async () => root.render(null));
     release();
     await flush(8);
-    assert.deepEqual(announced, [["项目「Aurora」尚未关联到 HubSpot 项目。暂时读取不到 HubSpot，项目尚未关联。请稍后重新关联。", "error"]]);
+    assert.deepEqual(announced, [["项目「Aurora」尚未关联到 HubSpot 项目。暂时无法读取 HubSpot 数据，项目尚未关联。请稍后重新关联。", "error"]]);
   });
 });
 
@@ -2304,7 +2306,7 @@ describe("edit project: how a link ended is never guessed (N06, N07, N08)", () =
     await choose("Spring Campaign");
     await click("确认关联");
     await flush(6);
-    assert.equal(alert(), "已核对：尚未关联到 HubSpot 项目「Spring Campaign」，未应答的那次请求已作废。");
+    assert.equal(alert(), "已核对：尚未关联到 HubSpot 项目「Spring Campaign」，此前未收到响应的关联请求已作废。");
     assert.ok(!button("重新核对", field()!) && button("确认关联", field()!));
     assert.equal(field()!.querySelector<HTMLButtonElement>("[data-hs-pl-clear]")!.disabled, false);
     await click("确认关联");
@@ -2407,7 +2409,7 @@ describe("edit project: how a link ended is never guessed (N06, N07, N08)", () =
     form = editor();
     await render(form.node);
     assert.ok(!picker() && !button("重新核对"));
-    assert.match(text(field()!), /本项目有一次关联还没有结果，请在 \d{2}:\d{2} 之后再试。/);
+    assert.match(text(field()!), /本项目有一次关联尚未返回结果，请于 \d{2}:\d{2} 之后重试。/);
     assert.doesNotMatch(text(field()!), /Spring Campaign/, "another account's HubSpot Project is not named");
   });
 
@@ -2464,7 +2466,7 @@ describe("edit project: how a link ended is never guessed (N06, N07, N08)", () =
     routes[SETTLE] = settledAs(false);
     await click("重新核对");
     await flush(6);
-    assert.equal(alert(), "已核对：尚未关联到 HubSpot 项目「Spring Campaign」，未应答的那次请求已作废。");
+    assert.equal(alert(), "已核对：尚未关联到 HubSpot 项目「Spring Campaign」，此前未收到响应的关联请求已作废。");
     assert.ok(!picker(), "settled, and still nothing to link here");
   });
 
@@ -2485,7 +2487,7 @@ describe("edit project: how a link ended is never guessed (N06, N07, N08)", () =
       assert.equal(opens().length, 1, elsewhere);
       if (elsewhere === "linked") assert.match(text(field()!), /本项目已有 HubSpot 项目关联，刷新后可在此查看。/);
       else {
-        assert.equal(alert(), "本项目的关联情况刚有变化，已重新读取。请重新选择。");
+        assert.equal(alert(), "本项目的关联状态已变更，列表已刷新。请重新选择。");
         assert.ok(picker(), "chosen again, from the version read now");
       }
     }
@@ -2514,7 +2516,7 @@ describe("edit project: how a link ended is never guessed (N06, N07, N08)", () =
     // The form that is open settles A: ended, not linked, and the project can be linked.
     await click("重新核对");
     await flush(6);
-    assert.equal(alert(), "已核对：尚未关联到 HubSpot 项目「Spring Campaign」，未应答的那次请求已作废。");
+    assert.equal(alert(), "已核对：尚未关联到 HubSpot 项目「Spring Campaign」，此前未收到响应的关联请求已作废。");
     assert.ok(picker());
   });
 
@@ -2631,7 +2633,7 @@ describe("edit project: how a link ended is never guessed (N06, N07, N08)", () =
     assert.deepEqual(form.announced, []);
     await React.act(async () => root.render(null));
     await flush();
-    assert.deepEqual(form.announced, [["项目「Aurora」的关联结果未确认。请在项目列表点该项目的「编辑」，再点「重新核对」。", "error"]]);
+    assert.deepEqual(form.announced, [["项目「Aurora」的关联结果尚未确认。请在项目列表中选择「更多 → 编辑项目 → 重新核对」。", "error"]]);
     // Checked again in the form (ended): closing it says nothing more.
     freshServer();
     const again = editor();
@@ -2671,7 +2673,7 @@ describe("edit project: how a link ended is never guessed (N06, N07, N08)", () =
       routes[SETTLE] = settledAs(false);
       await click("重新核对");
       await flush(6);
-      assert.equal(alert(), "已核对：尚未关联到 HubSpot 项目「Spring Campaign」，未应答的那次请求已作废。");
+      assert.equal(alert(), "已核对：尚未关联到 HubSpot 项目「Spring Campaign」，此前未收到响应的关联请求已作废。");
       assert.deepEqual(written.filter(key => /hubspot|lineage/i.test(key)), [], "nothing of a link or a sign-in is written to the tab");
       assert.deepEqual(Object.keys(sessionStorage).filter(key => /hubspot|lineage/i.test(key)), []);
     } finally { window.Storage.prototype.setItem = setItem; }
@@ -2770,23 +2772,22 @@ describe("project detail: the HubSpot Project it belongs to (R5.2)", () => {
   const bar = (hubspot: Summary) => React.createElement(P.HubSpotProjectLinks, { summary: hubspot, project, languages: [], locale: "zh", refresh: () => {}, accountEmail: "pm@example.test" });
   it("shows the Project's name next to its ID, for a shared and for a one-to-one link", async () => {
     await render(bar(summary({ projectLinks: [projectLink({ boundProjects: [{ projectId: "p1", autoTicket: true }], bindingCount: 2 })] })));
-    assert.match(text(document.querySelector(".hs-project-bar")!), /Spring Campaign/);
-    assert.match(text(document.querySelector(".hs-project-bar")!), /项目 #501000001/);
+    assert.match(text(document.querySelector(".hs-summary")!), /HubSpot 项目\s*Spring Campaign\s*#501000001/);
     await render(bar(summary({ projectLinks: [projectLink({ projectId: "p1", bindingModel: undefined, boundProjects: undefined, bindingCount: undefined, name: "Deseret Title" })] })));
-    assert.match(text(document.querySelector(".hs-project-bar")!), /Deseret Title/);
+    assert.match(text(document.querySelector(".hs-summary")!), /Deseret Title/);
   });
   it("N12: where linking is not switched on, a one-to-one link is shown as before, by its ID only", async () => {
     await render(bar(summary({ sharedBinding: undefined, projectLinks: [projectLink({ projectId: "p1", bindingModel: undefined, boundProjects: undefined, bindingCount: undefined, name: "Deseret Title" })] })));
     assert.ok(!document.querySelector(".hs-project-name"));
-    assert.match(text(document.querySelector(".hs-project-bar")!), /项目 #501000001/);
+    assert.match(text(document.querySelector(".hs-summary")!), /HubSpot 项目\s*#501000001/);
     // A shared link is only there once linking was on: it keeps its name for whoever may see it.
     await render(bar(summary({ sharedBinding: undefined, projectLinks: [projectLink({ boundProjects: [{ projectId: "p1", autoTicket: true }], bindingCount: 2 })] })));
     assert.match(text(document.querySelector(".hs-project-name")!), /Spring Campaign/);
   });
   it("shows no name while a change of company waits for a review", async () => {
     await render(bar(summary({ projectLinks: [projectLink({ name: null, syncState: "pending_review", flags: ["ownership_changed"], boundProjects: [{ projectId: "p1", autoTicket: true }] })] })));
-    const facts = document.querySelector(".hs-project-facts")!;
-    assert.match(text(facts), /项目 #501000001/);
+    const facts = document.querySelector(".hs-summary")!;
+    assert.match(text(facts), /HubSpot 项目\s*#501000001/);
     assert.ok(!facts.querySelector(".hs-project-name"));
   });
 });
@@ -2816,7 +2817,10 @@ describe("project list: the HubSpot Project of each project", () => {
     const node = React.createElement(Workspace, { platform: data, refreshPlatform: async () => data, locale: "zh", onOpen: () => {}, onBack: () => {}, toast: (message: string, kind?: string) => { toasts.push([message, kind]); },
       renderFile: () => null, mutate: async () => ({ ok: true }), ...extra } as never);
     return { node, toasts: () => toasts.filter(([message]) => message.includes("HubSpot")) }; };
-  const edit = async (name: string) => { const row = [...document.querySelectorAll(".pm-project-table tbody tr")].find(item => text(item).includes(name)); assert.ok(row, `missing row ${name}`); await click("编辑", row); };
+  const edit = async (name: string) => { const row = [...document.querySelectorAll(".pm-project-table tbody tr")].find(item => text(item).includes(name)); assert.ok(row, `missing row ${name}`);
+    // 2026-12-18 (layout B): 「编辑项目」 is in the row's 「更多」 menu.
+    const trigger = row.querySelector<HTMLButtonElement>(".row-menu-trigger"); assert.ok(trigger, "missing row menu"); await React.act(async () => trigger.click()); await flush();
+    await click("编辑项目", document.querySelector(".floating-row-menu") ?? document); };
 
   it("N09: what is ticked in the first-link confirmation is not an unsaved change of the edit form", async () => {
     let asked = 0;
@@ -2844,7 +2848,7 @@ describe("project list: the HubSpot Project of each project", () => {
 
   it("N09: a link that fails while the form is being saved is told once the save closes the form, whichever answer comes first", async () => {
     const failed = { status: 503, body: { error: "HubSpot is unavailable.", code: "HUBSPOT_UNAVAILABLE" } };
-    const told = [["项目「Borealis Intro」尚未关联到 HubSpot 项目。暂时读取不到 HubSpot，项目尚未关联。请稍后重新关联。", "error"]];
+    const told = [["项目「Borealis Intro」尚未关联到 HubSpot 项目。暂时无法读取 HubSpot 数据，项目尚未关联。请稍后重新关联。", "error"]];
     for (const order of ["link first", "save first", "save fails"] as const) {
       const save = held<Row | null>(), bind = held<Reply>();
       routes[`GET ${api}/candidates`] = listed([candidate()]);
@@ -2874,7 +2878,7 @@ describe("project list: the HubSpot Project of each project", () => {
       await flush(6);
       if (order === "link first") { assert.ok(!field(), "the form closed"); assert.deepEqual(page.toasts(), told, order); continue; }
       // The save failed: the form stays, the PM reads the failure there, and closing it says nothing more.
-      assert.match(text(field()!), /暂时读取不到 HubSpot，项目尚未关联。/);
+      assert.match(text(field()!), /暂时无法读取 HubSpot 数据，项目尚未关联。/);
       const realConfirm = window.confirm;
       window.confirm = () => true;
       try { await click("取消"); } finally { window.confirm = realConfirm; }
@@ -2947,6 +2951,7 @@ describe("project list: the HubSpot Project of each project", () => {
     await render(React.createElement(Workspace, { platform: data, refreshPlatform: async () => data, locale: "zh", onOpen: () => {}, onBack: () => {}, toast: () => {}, renderFile: () => null, mutate: async () => ({ ok: true }) }));
     const delta = rows().find(row => row.includes("Delta"))!;
     assert.doesNotMatch(delta, /HubSpot/);
+    await moreFilters();
     await setValue(document.querySelector('select[aria-label="所属 HubSpot 项目筛选"]'), "hubspot:unlinked");
     assert.deepEqual(rows().map(row => row.includes("Delta")), [false], "「未关联」 lists the PM's own unlinked projects only");
     assert.match(rows()[0], /Borealis Intro/);
@@ -2964,7 +2969,8 @@ describe("project list: the HubSpot Project of each project", () => {
   it("searches by the HubSpot Project's name, and follows it when the Project is renamed", async () => {
     await render(list(linked()));
     const search = document.querySelector<HTMLInputElement>('input[aria-label="搜索项目"]')!;
-    assert.match(search.placeholder, /HubSpot 项目/);
+    assert.match(search.placeholder, /HubSpot/);
+    assert.match(search.title, /HubSpot 项目/);
     await setValue(search, "spring camp");
     assert.equal(rows().length, 1);
     assert.match(rows()[0], /Aurora/);
@@ -2977,6 +2983,7 @@ describe("project list: the HubSpot Project of each project", () => {
 
   it("filters by HubSpot Project, and by 「未关联」", async () => {
     await render(list(linked()));
+    await moreFilters();
     const filter = document.querySelector<HTMLSelectElement>('select[aria-label="所属 HubSpot 项目筛选"]');
     assert.ok(filter, "missing filter");
     assert.deepEqual([...filter.options].map(option => option.textContent), ["全部", "未关联", "Deseret Title", "Spring Campaign"]);

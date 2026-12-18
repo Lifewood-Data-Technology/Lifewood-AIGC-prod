@@ -1,5 +1,6 @@
 import { apiError, authenticatedEmail } from "../../_auth";
 import { consumeRateLimit, PublicError, readBoundedJson } from "../../../../lib/security-controls";
+import { closeHubSpotProject, HubSpotCloseChanged } from "../../../../db/hubspot-api-close";
 import { bindTicket } from "../../../../db/hubspot-api-bind";
 import { acknowledgeProjectReview, dismissStagedProject, releaseExistingTickets, restoreDismissedProject } from "../../../../db/hubspot-api-project";
 import { completeProjectIntake } from "../../../../db/hubspot-api-intake";
@@ -18,13 +19,14 @@ type Operation="sync"|"diff"|"resolve"|"lookup"|"confirm"|"uncertain"|"reconcile
   // Many-to-one Spec §10: the HubSpot Projects page and linking AIGC projects to a HubSpot Project.
   |"projects"|"project"|"candidates"|"ingest"|"link"|"unlink"|"autoTicket"|"linkState"
   // Round 10 (design §11.12.3): the linked projects of one HubSpot Project, as the list's expanded row shows them.
-  |"summaryBindings"
+  |"summaryBindings"|"close"
   // Design §6.5 (round 7A, 2026-12-16): link attempts recorded by the server.
   |"linkOpen"|"linkOperation"|"linkSettle";
 const validFields:Record<Operation,readonly string[]>={
   sync:[],diff:[],uncertain:[],reconcile:[],adjudicate:["proposal","approvals"],release:["revision","ticketIds"],acknowledge:["revision"],
   projects:[],project:[],summaryBindings:[],candidates:[],ingest:["externalProjectId"],link:["operationId","revision","projectIds","confirmCompanyId","autoTicket","confirmedCandidates","firstLink"],unlink:["revision"],autoTicket:["revision","autoTicket","confirmedCandidates"],
   linkState:[],linkOpen:["operationId","linkId","projectIds","versions"],linkOperation:[],linkSettle:["projectId"],
+  close:["mode","requestId","revision","actualCompletionDate","note","acknowledgedWarnings"],
   complete:["revision","client","plannedDueDate","scope"],review:["revision","action","client"],dismiss:["revision","reason"],restore:["revision"],dismissed:[],
   lookup:["projectId","languageProjectId","ticketId","tombstoneOverrideReason"],confirm:["projectId","languageProjectId","ticketId","confirmationTicket","tombstoneOverrideReason"],
   resolve:["decision","receiptId","baseHash","remoteHash","expectedRevision","expectedPlanVersion","linkRevision"],
@@ -76,6 +78,7 @@ export async function hubspotEndpoint(request:Request,op:Operation,linkId?:strin
         break;
       case "release": result=await releaseExistingTickets(actor,localId(linkId),input);break;
       case "acknowledge": result=await acknowledgeProjectReview(actor,localId(linkId),input);break;
+      case "close": result=await closeHubSpotProject(actor,localId(linkId),input,{...binding(),readProject:id=>readHubSpotProjectLive(id,"close")});break;
       case "complete":
         result=await completeProjectIntake(actor,localId(linkId),input,{db:env.DB,config:getHubSpotConfig(),readProject:readHubSpotProjectLive,canManageCustomers:customerDecision,
           createCustomer:async(c,actorEmail,customer,now)=>(await import("../../../../db/backend")).createCustomerInTransaction(c,actorEmail,customer,now)});
@@ -143,6 +146,8 @@ export async function hubspotEndpoint(request:Request,op:Operation,linkId?:strin
     if(error instanceof HubSpotLinkInProgress)
       return Response.json({error:error.message,code:error.code,expiresMs:error.expiresMs,...(error.operation ? {operation:error.operation} : {})},{status:error.status,headers:{"cache-control":"no-store"}});
     // Turning automatic Tickets on for a number that is no longer the number: the new one goes back, to be confirmed.
+    if(error instanceof HubSpotCloseChanged)
+      return Response.json({error:error.message,code:error.code,preview:error.preview},{status:error.status,headers:{"cache-control":"no-store"}});
     if(error instanceof HubSpotPreviewChanged)
       return Response.json({error:error.message,code:error.code,candidates:error.candidates},{status:error.status,headers:{"cache-control":"no-store"}});
     const status=(error as {status?:number})?.status,driver=String((error as {code?:string})?.code);

@@ -49,7 +49,7 @@ import { FileDataBoundary, FileReadNotice, PlatformFilesContext, useFileRead } f
 import { PlatformFilesCache, FileReadError, type FileDetails, type DirectoryPage, type FolderPage } from "../lib/platform-files-cache";
 import { coreSyncReader, WorkbenchPoll, WorkspaceScope } from "../lib/platform-sync";
 import { withoutDeletedProjects } from "../lib/confirmed-project-deletion";
-import ProjectManagementWorkspace, { ProjectModal, ProjectFileActions, type PMListLocation } from "./ProjectManagementWorkspace";
+import ProjectManagementWorkspace, { CustomerRevisionReview, ProjectModal, ProjectFileActions, type PMListLocation } from "./ProjectManagementWorkspace";
 import { hubspotProjectLinkFor } from "../lib/hubspot-project-links";
 import { VideoAspect } from "./VideoAspect";
 import EditorTaskWorkspace from "./EditorTaskWorkspace";
@@ -72,7 +72,7 @@ import { VideoPlanEditor, flattenVideoPlans, newVideoPlan, readVideoSpecDrafts, 
 import ProjectFormDialog from "./ProjectFormDialog";
 import type { HubSpotPlatformSummary } from "../lib/hubspot-contract";
 import { isDeseretIntakeRow, pmIntakeQueue, type DeseretIntakeRow } from "../lib/intake-queue";
-import { HubSpotAcceptanceScope, HubSpotBriefNotice, HubSpotCompanySettingsDialog, HubSpotIntakePanel, HubSpotStagedQueue, hubspotQueueView, HubSpotLinkActions, HubSpotProjectLinks, HubSpotRequestComparison, HubSpotReviseDialog, hubspotIntakeHint, canReviseSubmitted, hubspotAcceptance, hubspotAcceptancePayload, hubspotActive, hubspotDeliveryConfirmNote, hubspotIntakeActive, hubspotSalesRequestsEnabled, hubspotLinkForRequest, hubspotProjectLinkForRequest, hubspotCompanyReviewPending, localizeHubSpotDeliveryError, hubspotRequestsNavEnabled, hubspotSanitizeText, useHubSpotDelivery, type HubSpotAcceptanceValue } from "./HubSpotPanels";
+import { HubSpotAcceptanceScope, HubSpotBriefNotice, HubSpotCompanySettingsDialog, HubSpotIntakePanel, HubSpotStagedQueue, hubspotQueueView, HubSpotLinkActions, HubSpotProjectLinks, hubspotTaskTickets, HubSpotRequestComparison, HubSpotReviseDialog, hubspotIntakeHint, canReviseSubmitted, hubspotAcceptance, hubspotAcceptancePayload, hubspotActive, hubspotDeliveryConfirmNote, hubspotIntakeActive, hubspotSalesRequestsEnabled, hubspotLinkForRequest, hubspotProjectLinkForRequest, hubspotCompanyReviewPending, localizeHubSpotDeliveryError, hubspotRequestsNavEnabled, hubspotSanitizeText, useHubSpotDelivery, type HubSpotAcceptanceValue } from "./HubSpotPanels";
 import { type ProgressTask } from "./UploadProgressDialog";
 import { uploadErrorForStaff } from "../lib/production-workspace-errors";
 import UploadFeedback from "./UploadFeedback";
@@ -756,6 +756,8 @@ function localizedError(message: string, locale: Locale) {
   const hubspotDeliveryError = localizeHubSpotDeliveryError(message, locale);
   if (hubspotDeliveryError) return hubspotDeliveryError;
   const mappings: Array<[string, string]> = [
+    ["customer feedback or language version changed", "客户反馈或语言版本已变更，请刷新后重新核对。"],
+    ["select at least one valid rework reason", "请至少选择一个有效的返修原因。"],
     ["choose an active assignee", "请选择启用中的负责人。"],
     ["invalid assignment selection", "人员安排选择无效，请重新核对。"],
     ["invalid assignment notes", "请核对交接原因和说明的长度。"],
@@ -4732,7 +4734,7 @@ function ProjectEditModal({
               required
             />
             {hubspotLinked && <small className="hs-field-note">{locale === "zh"
-              ? "这个项目关联了 HubSpot。这里改名只改 AIGC，不会同步修改 HubSpot 的项目或工单名称；需要一致时请同时在 HubSpot 里修改。"
+              ? "本项目已关联 HubSpot。此处改名仅修改 AIGC，不会同步修改 HubSpot 的项目或工单名称；如需保持一致，请同时在 HubSpot 中修改。"
               : "This project is linked to HubSpot. Renaming here changes AIGC only; HubSpot project and ticket names are not updated. Rename them in HubSpot too to keep them consistent."}</small>}
           </label>
           <label>
@@ -9927,73 +9929,8 @@ function PreviousProjectDetailPage({
                       </header>
                       <p>{<BusinessText value={s(item.requirements)} />}</p>
                       {s(item.status) === "待最终确认" && latestFeedback ? (
-                        <section className="pm-feedback-review">
-                          <div>
-                            <strong>
-                              {locale === "zh"
-                                ? "客户修改意见待确认"
-                                : "Customer revision needs confirmation"}
-                            </strong>
-                            <Status
-                              value={latestFeedback.status}
-                              locale={locale}
-                            />
-                          </div>
-                          <p>{<BusinessText value={s(latestFeedback.summary)} />}</p>
-                          <small>
-                            {s(latestFeedback.owner_name)} ·{" "}
-                            {formatDate(latestFeedback.created_at, locale)}
-                          </small>
-                          <div>
-                            <button
-                              className="secondary-button"
-                              onClick={async () => {
-                                if (
-                                  await act(
-                                    "project.customer_feedback.resolve",
-                                    {
-                                      feedbackId: s(latestFeedback.id),
-                                      outcome: "request_details",
-                                    },
-                                  )
-                                )
-                                  toast(
-                                    locale === "zh"
-                                      ? "已退回销售补充客户意见。"
-                                      : "Returned to sales for more detail.",
-                                  );
-                              }}
-                            >
-                              {locale === "zh"
-                                ? "退回销售补充"
-                                : "Request more detail"}
-                            </button>
-                            <button
-                              className="primary-button"
-                              disabled={!editorEmail}
-                              onClick={async () => {
-                                if (
-                                  await act(
-                                    "project.customer_feedback.resolve",
-                                    {
-                                      feedbackId: s(latestFeedback.id),
-                                      outcome: "assign_revision",
-                                    },
-                                  )
-                                )
-                                  toast(
-                                    locale === "zh"
-                                      ? "客户修改任务已下发剪辑师。"
-                                      : "Customer revision assigned to the editor.",
-                                  );
-                              }}
-                            >
-                              {locale === "zh"
-                                ? "确认并下发修改"
-                                : "Confirm and assign revision"}
-                            </button>
-                          </div>
-                        </section>
+                        <CustomerRevisionReview key={s(latestFeedback.id)} feedback={latestFeedback} task={{...item,editor_email:editorEmail}}
+                          locale={locale} mutate={async (action,payload)=>await act(action,payload)?{ok:true}:null}/>
                       ) : null}
                       <div className="language-assignment">
                         <strong>
@@ -10833,73 +10770,8 @@ function ProjectDetailPage({
                       <ReportedTaskProgress task={item} locale={locale} />
                       <div className="production-file-actions"><button type="button" onClick={()=>openProductionWorkspace(languageId,"files")}>{locale==="zh"?"查看任务文件":"View task files"}</button><button type="button" onClick={()=>openProductionWorkspace(languageId,"history")}>{locale==="zh"?"成片及关联资料":"Final and linked materials"}</button></div>
                       {s(item.status) === "待最终确认" && latestFeedback ? (
-                        <section className="pm-feedback-review">
-                          <div>
-                            <strong>
-                              {locale === "zh"
-                                ? "客户修改意见待确认"
-                                : "Customer revision needs confirmation"}
-                            </strong>
-                            <Status
-                              value={latestFeedback.status}
-                              locale={locale}
-                            />
-                          </div>
-                          <p>{<BusinessText value={s(latestFeedback.summary)} />}</p>
-                          <small>
-                            {s(latestFeedback.owner_name)} ·{" "}
-                            {formatDate(latestFeedback.created_at, locale)}
-                          </small>
-                          <div>
-                            <button
-                              className="secondary-button"
-                              onClick={async () => {
-                                if (
-                                  await act(
-                                    "project.customer_feedback.resolve",
-                                    {
-                                      feedbackId: s(latestFeedback.id),
-                                      outcome: "request_details",
-                                    },
-                                  )
-                                )
-                                  toast(
-                                    locale === "zh"
-                                      ? "已退回销售补充客户意见。"
-                                      : "Returned to sales for more detail.",
-                                  );
-                              }}
-                            >
-                              {locale === "zh"
-                                ? "退回销售补充"
-                                : "Request more detail"}
-                            </button>
-                            <button
-                              className="primary-button"
-                              disabled={!editorEmail}
-                              onClick={async () => {
-                                if (
-                                  await act(
-                                    "project.customer_feedback.resolve",
-                                    {
-                                      feedbackId: s(latestFeedback.id),
-                                      outcome: "assign_revision",
-                                    },
-                                  )
-                                )
-                                  toast(
-                                    locale === "zh"
-                                      ? "客户修改任务已下发剪辑师。"
-                                      : "Customer revision assigned to the editor.",
-                                  );
-                              }}
-                            >
-                              {locale === "zh"
-                                ? "确认并下发修改"
-                                : "Confirm and assign revision"}
-                            </button>
-                          </div>
-                        </section>
+                        <CustomerRevisionReview key={s(latestFeedback.id)} feedback={latestFeedback} task={{...item,editor_email:editorEmail}}
+                          locale={locale} mutate={async (action,payload)=>await act(action,payload)?{ok:true}:null}/>
                       ) : null}
                       <div className="prototype-task-actions"><button type="button" className="link-button" onClick={() => setTaskDialogId(languageId)}>{locale === "zh" ? "查看语言版本" : "View language version"}</button><button type="button" className="secondary-button assignment-dialog-trigger" disabled={assignmentLocked} onClick={() => setAssignmentDialogId(languageId)}>{currentEditorEmail || currentReviewerEmail ? (locale === "zh" ? "人员调度" : "Reassign team") : (locale === "zh" ? "分配人员" : "Assign team")}</button></div>
                       {assignmentDialogId === languageId ? <div className="modal-backdrop"><div className="modal-card assignment-prototype-dialog" role="dialog" aria-modal="true"><DialogSections><header><div><span className="eyebrow">{s(item.video_name)} · {s(item.language)}</span><h2>{currentEditorEmail || currentReviewerEmail ? (locale === "zh" ? "人员调度" : "Reassign team") : (locale === "zh" ? "人员分配" : "Team assignment")}</h2></div><button type="button" aria-label={t.cancel} onClick={() => setAssignmentDialogId("")}>×</button></header><div className="language-assignment modal-grid">
@@ -23275,6 +23147,7 @@ function Workspace({
       case "projects":
 if (account.access === "project") return <ProjectManagementWorkspace platform={platform} locale={locale} search={search} initialClientId={projectClientFilter} onOpen={openProject} onBack={()=>navigate("projects")} listLocation={pmListLocation} onListLocation={setPMListLocation} onProjectDeleted={onProjectDeleted} refreshPlatform={refreshPlatform} mutate={projectActResult} toast={toast} renderFile={file=><ProjectFileActions file={file} locale={locale}/>}
           projectExtras={hubspotActive(platform.hubspot) ? project => <HubSpotProjectLinks summary={platform.hubspot} project={project} languages={platform.languages} clients={platform.clients} locale={locale} refresh={refresh} accountEmail={platform.account.email} localize={message => localizedError(message, locale)} openHubSpot={id => navigate("projects", { section: "hubspot", hsId: id })} /> : undefined}
+          taskTickets={hubspotActive(platform.hubspot) ? project => hubspotTaskTickets({ summary: platform.hubspot, project, languages: platform.languages, locale, refresh, accountEmail: platform.account.email, localize: message => localizedError(message, locale) }) : undefined}
           listSection={new URLSearchParams(projectOverviewQuery).get("section") === "hubspot" ? "hubspot" : new URLSearchParams(projectOverviewQuery).get("section") === "intake" ? "intake" : "projects"}
           onListSection={section => navigate("projects", section === "projects" ? {} : { section })}
           hubspotQuery={projectOverviewQuery} onHubSpotLocation={params => navigate("projects", params)}
@@ -23313,7 +23186,8 @@ if (account.access === "project") return <ProjectManagementWorkspace platform={p
       case "project-detail":
         if (account.access === "project") return <ProjectManagementWorkspace platform={platform} locale={locale} selectedProjectId={selectedProjectId} selectedLanguageId={selectedLanguageId} onOpen={openProject} onBack={returnFromProject} listLocation={pmListLocation} onListLocation={setPMListLocation} onProjectDeleted={onProjectDeleted} refreshPlatform={refreshPlatform} mutate={projectActResult} toast={toast} renderFile={file=><ProjectFileActions file={file} locale={locale}/>}
           onOpenDirectBrief={requestId => navigate("projects", { section: "intake", request: requestId })}
-          projectExtras={hubspotActive(platform.hubspot) ? project => <HubSpotProjectLinks summary={platform.hubspot} project={project} languages={platform.languages} clients={platform.clients} locale={locale} refresh={refresh} accountEmail={platform.account.email} localize={message => localizedError(message, locale)} openHubSpot={id => navigate("projects", { section: "hubspot", hsId: id })} /> : undefined}/>;
+          projectExtras={hubspotActive(platform.hubspot) ? project => <HubSpotProjectLinks summary={platform.hubspot} project={project} languages={platform.languages} clients={platform.clients} locale={locale} refresh={refresh} accountEmail={platform.account.email} localize={message => localizedError(message, locale)} openHubSpot={id => navigate("projects", { section: "hubspot", hsId: id })} /> : undefined}
+          taskTickets={hubspotActive(platform.hubspot) ? project => hubspotTaskTickets({ summary: platform.hubspot, project, languages: platform.languages, locale, refresh, accountEmail: platform.account.email, localize: message => localizedError(message, locale) }) : undefined}/>;
         if(account.access === "production") {
           const task=platform.languages.find(item=>item.id===selectedLanguageId&&item.project_id===selectedProjectId);
           const project=platform.projects.find(item=>item.id===selectedProjectId);

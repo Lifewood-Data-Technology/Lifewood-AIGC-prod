@@ -23,6 +23,10 @@ function fixture(state="synced",stage:HubSpotStage="Not Started",language="Engli
     if(statement===sql.L04)return [scopes];
     if(statement===sql.K01)return [[{now_ms:100}]];
     if(statement===sql.J02){const job=jobs.get(String(args[0])+"|"+String(args[1]));return [job?[job]:[]];}
+    if(statement.startsWith("UPDATE hubspot_sync_jobs SET state='superseded',result_code='DELIVERED'")){
+      assert.match(statement,/idempotency_key LIKE 'rework:%'/);
+      return [{affectedRows:0}];
+    }
     if(statement===sql.J01){const sequence_no=jobs.size+4;jobs.set(String(args[0])+"|"+String(args[1]),{sequence_no,operation:String(args[2]),payload_json:String(args[3])});return [{affectedRows:1,insertId:sequence_no}];}
     if(statement===sql.L11){link.head_sequence_no=Number(args[0]);return [{affectedRows:1}];}
     if(statement.startsWith("SELECT lp.id,lp.status"))return [tasks];

@@ -5,6 +5,7 @@ import { hubspotProjectSql as psql } from "../db/hubspot-project-sql.ts";
 import { calendarDay, companyForClient as mappedCompany, companyForLink, dateInstant, enqueueHubSpotTaskOrigin, featureEnabled, hsAudit, hsConnection, hsRows, hsWrite, one, ownedConnection, validHubSpotId, writeScopeAllows, type HubSpotConfig } from "../db/hubspot-integration.ts";
 import { hashHubSpotProject, pendingProjectTickets, safeProject, type HubSpotProject } from "../db/hubspot-project.ts";
 import { hubspotProjectPipelineId, hubspotProjectStageIds, hubspotProjectStageName, hubspotStageName } from "../lib/hubspot-contract.ts";
+import {closeProjectIds,closeRemoteReason,closeScopeAllows,manualCloseEnabled,manualProjectCompletionAuthorization} from "../db/hubspot-manual-close.ts";
 import { readHubSpotDeliveryProof } from "../db/hubspot-delivery.ts";
 import { HubSpotRejectedWrite, retryAt, type HubSpotWorkerOptions } from "./hubspot-jobs.ts";
 
@@ -120,7 +121,7 @@ export async function projectCompletion(c:PoolConnection,link:RowDataPacket,time
   }
   return {ready:true,actualCompletionDate:latest};
 }
-async function eligibleForCompletion(c:PoolConnection,link:RowDataPacket) {
+async function automaticProjectCompletionEligibility(c:PoolConnection,link:RowDataPacket) {
   return link.binding_model==="exclusive" && link.origin==="aigc_origin" && Boolean(link.project_id) &&
     (await hsRows(c,psql.P73,link.project_id)).length>0;
 }
@@ -128,7 +129,7 @@ async function enqueueCompletions(c:PoolConnection,config:HubSpotConfig,conn:Row
   if(!config.projectCompleteEnabled) return 0;
   let queued=0;
   for await(const link of acceptedLinks(c,conn.id)) {
-    if(!writeScopeAllows(config,link.project_id)) continue;
+    if(link.complete_requested_by!=null || !writeScopeAllows(config,link.project_id)) continue;
     if(link.sync_state!=="synced" || (link.op_state && link.op_state!=="applied" && !(link.op_state==="blocked" && link.op_dispatched_ms==null && ["COMPLETION_CHANGED","PREFLIGHT_READ_FAILED"].includes(String(link.op_result_code))))) continue;
     const stage=hubspotProjectStageName(snapshotOf(link).properties?.hs_pipeline_stage);
     if(stage==="Completed") {
@@ -138,7 +139,7 @@ async function enqueueCompletions(c:PoolConnection,config:HubSpotConfig,conn:Row
       continue;
     }
     if(stage!=="Planning" && stage!=="Execution" && stage!=="Review") continue;
-    if(!await eligibleForCompletion(c,link)) continue;
+    if(!await automaticProjectCompletionEligibility(c,link)) continue;
     const result=await projectCompletion(c,link,config.timeZone);
     if(!result.ready) continue;
     one(await hsWrite(c,psql.P23,"project_complete",JSON.stringify({actualCompletionDate:result.actualCompletionDate,companyId:snapshotOf(link).primaryCompanyId}),now,link.id,link.revision));
@@ -188,7 +189,9 @@ function completionMatches(project:HubSpotProject,date:string,timeZone:string) {
   return hubspotProjectStageName(project.properties.hs_pipeline_stage)==="Completed" && calendarDay(project.properties.actual_completion_date,timeZone)===date;
 }
 /** Review #9: both written fields must show this integration as their latest source, after the dispatch marker. */
-function provesProjectCompletion(project:HubSpotProject,config:HubSpotConfig,dispatched:number,date:string,companyId?:string|null) {
+function provesProjectCompletion(project:HubSpotProject,config:HubSpotConfig,dispatched:number,date:string,companyId:string|null,manual?:{externalProjectId:string;identity:string}) {
+  if(manual && (project.id!==manual.externalProjectId || project.portalId!==config.portalId ||
+    (project.properties.aigc_project_id||"")!==manual.identity)) return false;
   if(!completionMatches(project,date,config.timeZone) || !config.integrationSourceId || project.archived) return false;
   if(companyId!==undefined && project.primaryCompanyId!==companyId) return false;
   if(project.properties.hs_pipeline!==(config.projectPipelineId ?? hubspotProjectPipelineId)) return false;
@@ -240,7 +243,7 @@ async function reconcileProjectOp(options:HubSpotWorkerOptions,owner:string,row:
       if(matches.length===1 && ownsCreatedProject(matches[0],config,row.project_id,payload.target) && (!validHubSpotId(payload.resultId) || matches[0].id===String(payload.resultId))) observed=matches[0];
     } else if(row.op==="project_complete" && transport.readProject && row.external_project_id) {
       const project=await transport.readProject(row.external_project_id,deadline());
-      if(provesProjectCompletion(project,config,Number(row.op_dispatched_ms),payload.actualCompletionDate,payload.companyId ?? null)) observed=project;
+      if(provesProjectCompletion(project,config,Number(row.op_dispatched_ms),payload.actualCompletionDate,payload.companyId ?? null,row.complete_requested_by ? payload:undefined)) observed=project;
     }
   } catch {observed=undefined}
   if(!observed) {
@@ -273,8 +276,13 @@ async function dispatchProjectOp(options:HubSpotWorkerOptions,owner:string,row:R
     // An expired lease without a dispatch marker may retry; with one it becomes uncertain (as J04), in any mode.
     await hsWrite(c,psql.P22,row.id,now);
     if(!writesAllowed(conn)) return null;
+    // The due list is a snapshot. Re-read the slot after locking, before deciding which switches apply.
+    const [current]=await hsRows(c,psql.P06,row.id);
+    if(!current || current.revision!==row.revision || current.op!==row.op) return null;
+    const manual=current.op==="project_complete" && current.complete_requested_by!=null;
+    if(manual && !manualCloseEnabled(config)) {await hsWrite(c,psql.P79,now+900000,row.id);return null}
     // UAT guard: outside the write allowlist the op waits, recoverably, before it is claimed or checked.
-    if(!writeScopeAllows(config,row.project_id)) {await hsWrite(c,psql.P47,now+900000,row.id);return null}
+    if(manual ? !closeScopeAllows(config,await closeProjectIds(c,current)) : !writeScopeAllows(config,current.project_id)) {await hsWrite(c,psql.P47,now+900000,row.id);return null}
     // Many-to-one Spec §12: with its switch off, a Project write not yet sent waits (nothing is read, sent or blocked) and
     // goes on by itself, through every check below, when the switch is back.
     if(!featureEnabled(config,String(row.op))) {await hsWrite(c,psql.P79,now+900000,row.id);return null}
@@ -283,10 +291,10 @@ async function dispatchProjectOp(options:HubSpotWorkerOptions,owner:string,row:R
     const [link]=await hsRows(c,psql.P06,row.id);
     if(link?.op_lease_owner!==token) return null;
     // Old queued completions can be ineligible even for a preflight GET. Recheck under lock below.
-    return {link,skipRead:link.op==="project_complete" && !await eligibleForCompletion(c,link)};
+    return {link,manual,skipRead:!manual && link.op==="project_complete" && !await automaticProjectCompletionEligibility(c,link)};
   });
   if(!claim) return false;
-  const {link:claimed,skipRead}=claim;
+  const {link:claimed,skipRead,manual}=claim;
   const payload=JSON.parse(claimed.op_payload_json||"{}"),op=String(claimed.op);
   let before:HubSpotProject|undefined,matches:HubSpotProject[]=[],readError=skipRead;
   try {
@@ -294,13 +302,14 @@ async function dispatchProjectOp(options:HubSpotWorkerOptions,owner:string,row:R
       await transport.prepareProjectCreate?.(deadline());
       matches=transport.findProjectByAigcId ? await transport.findProjectByAigcId(String(claimed.project_id),deadline()) : [];
     }
-    else if(!skipRead && transport.readProject) before=await transport.readProject(String(claimed.external_project_id),deadline());
+    else if(!skipRead && transport.readProject) before=await transport.readProject(String(claimed.external_project_id),deadline(),manual?"close":undefined);
   } catch {readError=true}
   const decision=await db.transaction(async c=>{
     const {conn,now}=await ownedConnection(c,config,owner),[link]=await hsRows(c,psql.P06,claimed.id);
     if(!link || link.op_lease_owner!==token || link.op_state!=="running" || link.op_dispatched_ms!=null || Number(link.op_lease_until_ms)<=now) return null;
     const finish=async(state:string,code:string,next=now)=>{one(await hsWrite(c,psql.P20,state,code,next,link.id,token));return null};
-    if(op==="project_complete" && !await eligibleForCompletion(c,link)) {
+    if(manual && (!manualCloseEnabled(config) || !config.projectCompleteEnabled)) return finish("retry","FEATURE_DISABLED",now+900000);
+    if(!manual && op==="project_complete" && !await automaticProjectCompletionEligibility(c,link)) {
       await finish("blocked","COMPLETION_NOT_ELIGIBLE");
       const [fresh]=await hsRows(c,psql.P06,link.id);
       one(await hsWrite(c,psql.P41,fresh.id,fresh.revision));
@@ -313,6 +322,18 @@ async function dispatchProjectOp(options:HubSpotWorkerOptions,owner:string,row:R
       : config.projectCompleteEnabled && transport.patchProject && transport.readProject;
     if(!writesAllowed(conn) || !enabled || !["synced","outbox_pending"].includes(String(link.sync_state))) return finish("blocked","LOCAL_SCOPE_CHANGED");
     if(readError) return finish(Number(link.op_attempts)>=8?"blocked":"retry","PREFLIGHT_READ_FAILED",retryAt(now,Number(link.op_attempts)));
+    if(manual) {
+      const ids=await closeProjectIds(c,link);
+      const reason=await manualProjectCompletionAuthorization(c,config,link,String(link.complete_requested_by),ids);
+      if(reason==="WRITE_SCOPE_EXCLUDED") return finish("retry",reason,now+900000);
+      if(reason) return finish("blocked",reason);
+      if(!before || link.complete_requested_by!==claimed.complete_requested_by || link.op_payload_json!==claimed.op_payload_json)
+        return finish("blocked","REMOTE_IDENTITY_CHANGED");
+      const remote=closeRemoteReason(config,link,before,payload);
+      if(remote) return finish("blocked",remote);
+      one(await hsWrite(c,psql.P19,now,link.id,token,now));
+      return {at:now,properties:{hs_pipeline_stage:hubspotProjectStageIds.Completed,actual_completion_date:String(payload.actualCompletionDate)}};
+    }
     const [project]=await hsRows(c,liveProject,link.project_id);
     if(!project || project.client_id!==link.client_id || !(await hsRows(c,sql.B06,link.client_id)).length) return finish("blocked","LOCAL_SCOPE_CHANGED");
     // UAT guard: outside the allowlist the work waits (recoverable), nothing is sent.
@@ -381,7 +402,7 @@ async function dispatchProjectOp(options:HubSpotWorkerOptions,owner:string,row:R
       if(found.length===1 && found[0].id===resultId && ownsCreatedProject(found[0],config,claimed.project_id,payload.target)) observed=found[0];
     } else if(op==="project_complete") {
       const project=await transport.readProject!(String(claimed.external_project_id),deadline());
-      if(provesProjectCompletion(project,config,decision.at,String(payload.actualCompletionDate),payload.companyId ?? null)) observed=project;
+      if(provesProjectCompletion(project,config,decision.at,String(payload.actualCompletionDate),payload.companyId ?? null,manual ? payload:undefined)) observed=project;
     }
   } catch {observed=undefined}
   await db.transaction(async c=>{

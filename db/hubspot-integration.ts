@@ -2,7 +2,7 @@ import type { NativeReader } from "./database";
 import { randomUUID } from "node:crypto";
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { hubspotSql as sql } from "./hubspot-sql.ts";
-import { canCloseHubSpotStage, describeHubSpotTicket, hashHubSpotProperties, hubspotProjectReviewFlags, hubspotPropertyNames, hubspotStageName, hubspotTicketOverflowFlag, mapHubSpotLanguage } from "../lib/hubspot-contract.ts";
+import { reworkReasons, hubspotStageIds, canCloseHubSpotStage, describeHubSpotTicket, hashHubSpotProperties, hubspotProjectReviewFlags, hubspotProjectStageName, hubspotPropertyNames, hubspotStageName, hubspotTicketOverflowFlag, mapHubSpotLanguage } from "../lib/hubspot-contract.ts";
 import { hubspotProjectSql as psql, ticketUpdateStages, ticketWriteBlockers } from "./hubspot-project-sql.ts";
 import { hubspotProjectScope, scopeUnavailable } from "./hubspot-project-scope.ts";
 import { deleteLinkOperations } from "./hubspot-link-operations.ts";
@@ -20,8 +20,9 @@ export interface HubSpotConfig {
   sharedBindingEnabled?:boolean;
   sharedTicketEnabled?:boolean;
   ticketUpdateEnabled?:boolean;
+  reworkWriteEnabled?:boolean;
   /** D-SYNC-1 §9.11: Project completion writeback and Deseret Project creation, each off unless explicitly enabled. */
-  projectCompleteEnabled?:boolean;deseretProjectEnabled?:boolean;uniqueProjectPropertyVerified?:boolean;
+  projectCompleteEnabled?:boolean;manualCloseEnabled?:boolean;deseretProjectEnabled?:boolean;uniqueProjectPropertyVerified?:boolean;
   deseretCompanyId?:string;deseretDealId?:string;deseretClientId?:string;
   /** Intake scope, first discovery only (spec §9.17): UAT allowlist of HubSpot Project IDs (HUBSPOT_INTAKE_PROJECT_ALLOWLIST) and
    * the go-live cut-off on a Project's create time (HUBSPOT_PROJECT_INTAKE_SINCE, epoch ms). Links already stored keep syncing. */
@@ -53,6 +54,8 @@ export interface HubSpotTicket {
   id:string;portalId:string;archived:boolean;properties:Record<string,string|null>;primaryCompanyId:string|null;
   /** HubSpot Projects (0-970) this Ticket is associated with; undefined when not read. */
   projectIds?:string[];
+  /** Only stored on a verified outbound update. safeTicket strips any untrusted input. */
+  localRework?:boolean;
   propertiesWithHistory?:Record<string,HubSpotHistoryEntry[]>;
 }
 export interface HubSpotDatabase {transaction<T>(work:(c:PoolConnection)=>Promise<T>):Promise<T>}
@@ -153,8 +156,10 @@ export async function updateHubSpotLink(c:PoolConnection,link:RowDataPacket,patc
   const n={...link,...patch};
   one(await hsWrite(c,sql.L06,n.external_object_id,n.hs_merged_object_ids,n.client_id,n.request_id,n.project_id,n.language_project_id,currentState(n.sync_state,link.head_sequence_no),n.external_due_date,n.raw_snapshot_json,n.conflict_snapshot_json,n.intake_flags_json,n.inbound_sync_hash,n.last_outbound_hash,n.remote_modified_ms,n.base_request_revision,n.base_plan_version,link.id,link.revision));
 }
-export async function resumeQueuedJobsAfterReview(c:PoolConnection,linkId:string,expectedRevision:number,reviewedTicket?:HubSpotTicket) {
-  const jobs=await hsRows(c,"SELECT sequence_no,operation,payload_json FROM hubspot_sync_jobs WHERE link_id=? AND dispatched_ms IS NULL AND state IN ('pending','retry') ORDER BY sequence_no FOR UPDATE",linkId);
+export async function resumeQueuedJobsAfterReview(c:PoolConnection,linkId:string,expectedRevision:number,reviewedTicket?:HubSpotTicket,previousRevision?:number) {
+  // An automatic snapshot upgrade can only carry forward jobs valid immediately before it.
+  const eligible=previousRevision===undefined ? "state IN ('pending','retry')" : "state IN ('pending','retry','running') AND expected_revision=?";
+  const jobs=await hsRows(c,`SELECT sequence_no,operation,payload_json FROM hubspot_sync_jobs WHERE link_id=? AND dispatched_ms IS NULL AND ${eligible} ORDER BY sequence_no FOR UPDATE`,linkId,...(previousRevision===undefined?[]:[previousRevision]));
   const snapshot=reviewedTicket ? safeTicket(reviewedTicket) : undefined;
   for(const job of jobs) {
     let payloadJson=String(job.payload_json);
@@ -163,7 +168,7 @@ export async function resumeQueuedJobsAfterReview(c:PoolConnection,linkId:string
       payload.before=snapshot;
       payloadJson=JSON.stringify(payload);
     }
-    one(await hsWrite(c,"UPDATE hubspot_sync_jobs SET expected_revision=?,payload_json=? WHERE sequence_no=? AND link_id=? AND dispatched_ms IS NULL AND state IN ('pending','retry')",expectedRevision,payloadJson,job.sequence_no,linkId));
+    one(await hsWrite(c,"UPDATE hubspot_sync_jobs SET expected_revision=?,payload_json=? WHERE sequence_no=? AND link_id=? AND dispatched_ms IS NULL AND state IN ('pending','retry','running')",expectedRevision,payloadJson,job.sequence_no,linkId));
   }
 }
 export async function lockTicketAliases(c:PoolConnection,connectionId:string,ids:string[]) {
@@ -341,10 +346,43 @@ export async function reviseFromHubSpot(c:PoolConnection,request:RowDataPacket,t
   await hsAudit(c,"hubspot.request_revised",request.id,JSON.stringify({revision:rev}),now);
   return {revision:rev,planVersion:Number(request.plan_version)+Number(planChanged)};
 }
+const newTicketFields=["rework_count","rework_completion_date"];
+function legacySnapshot(prior:HubSpotTicket) {
+  return !newTicketFields.some(key=>Object.hasOwn(prior.properties,key));
+}
+// Values that predate the old snapshot are a baseline, but a newer edit is evidence of a change.
+function newFieldsChangedSince(current:HubSpotTicket,since:number) {
+  return newTicketFields.some(key=>current.propertiesWithHistory?.[key]?.some(e=>!(dateInstant(e.timestamp)<=since)));
+}
+export async function matchesLegacyInbound(link:RowDataPacket,prior:HubSpotTicket,current:HubSpotTicket) {
+  return Boolean(link.inbound_sync_hash && legacySnapshot(prior) && !newFieldsChangedSince(current,Number(link.remote_modified_ms)) &&
+    Buffer.from(await hashHubSpotProperties(current.properties,1),"hex").equals(link.inbound_sync_hash));
+}
+export async function sameTicketProperties(prior:HubSpotTicket,current:HubSpotTicket) {
+  const p=prior.properties;
+  const version=legacySnapshot(prior)?1:2;
+  if(version===1 && newFieldsChangedSince(current,dateInstant(p.hs_lastmodifieddate))) return false;
+  return await hashHubSpotProperties(p,version)===await hashHubSpotProperties(current.properties,version);
+}
+export function localReworkEcho(prior:HubSpotTicket|undefined,current:HubSpotTicket) {
+  if(!prior?.localRework || prior.id!==current.id || prior.properties.hs_pipeline_stage!==hubspotStageIds.Rework ||
+    current.properties.hs_pipeline_stage!==hubspotStageIds.Rework) return false;
+  const since=dateInstant(prior.properties.hs_lastmodifieddate);
+  // A manual move away and back is external even if all final property values match.
+  const history=current.propertiesWithHistory?.hs_pipeline_stage;
+  if(!Number.isFinite(since)) return false;
+  if(!history?.length) return dateInstant(current.properties.hs_lastmodifieddate)===since;
+  return history.every(e=>dateInstant(e.timestamp)<=since);
+}
+export async function workflowEcho(prior:HubSpotTicket,current:HubSpotTicket) {
+  if(!localReworkEcho(prior,current) || prior.properties.aigc_rework_required==="true" ||
+    current.properties.aigc_rework_required!=="true") return false;
+  return await hashHubSpotProperties({...prior.properties,aigc_rework_required:"true"})===await hashHubSpotProperties(current.properties);
+}
 export async function ingestHubSpotTicket(db:HubSpotDatabase,config:HubSpotConfig,owner:string,ticket:HubSpotTicket) {
   const ids=ticketIds(ticket);
   if(ticket.portalId!==config.portalId) throw Error("Unexpected HubSpot portal");
-  const raw=safeTicket(ticket),json=JSON.stringify(raw),p=ticket.properties;
+  const raw:HubSpotTicket=safeTicket(ticket),p=ticket.properties;
   const hash=Buffer.from(await hashHubSpotProperties(p),"hex"),mtime=dateInstant(p.hs_lastmodifieddate);
   if(!Number.isFinite(mtime)) throw Error("Ticket modification time unavailable");
   return db.transaction(async c=>{
@@ -413,7 +451,36 @@ export async function ingestHubSpotTicket(db:HubSpotDatabase,config:HubSpotConfi
       return "ignored_scope";
     }
     const oldRaw=link ? JSON.parse(link.raw_snapshot_json) as HubSpotTicket:undefined;
-    const priorConflict=link?.conflict_snapshot_json ? JSON.parse(link.conflict_snapshot_json):null;
+    const ours=localReworkEcho(oldRaw,ticket);
+    // A failed readback stays under receipt review. A matching dispatch and
+    // integration stage history prevent an extra external dispute. Only the
+    // full reconciliation proof can set localRework or resume writes.
+    let awaitingProof=false;
+    if(!ours && stage==="Rework" && link?.head_sequence_no!=null && config.integrationSourceId) {
+      const head=String(link.head_sequence_no);
+      // A crashed worker may have sent the update but never recorded its readback.
+      // J03 cannot reap this lease once the incoming Rework puts the link in review.
+      if(link.sync_state==="outbox_pending") await hsWrite(c,sql.J09+" AND sequence_no=? AND lease_until_ms<=?",link.id,head,now);
+      const job=(await hsRows(c,sql.J10,link.id)).find(row=>String(row.sequence_no)===head);
+      const payload=job?.operation==="update" && job.dispatched_ms!=null && JSON.parse(job.payload_json);
+      if(payload?.rework && payload.properties?.hs_pipeline_stage===p.hs_pipeline_stage &&
+        payload.before?.id===ticket.id && await matchesRework(ticket,payload.properties)) {
+        const changes=ticket.propertiesWithHistory?.hs_pipeline_stage?.filter(e=>dateInstant(e.timestamp)>dateInstant(payload.before.properties.hs_lastmodifieddate) && dateInstant(e.timestamp)>=Number(job!.dispatched_ms))??[];
+        awaitingProof=changes.length===1 && changes[0].sourceType==="INTEGRATION" &&
+          changes[0].sourceId===config.integrationSourceId && changes[0].value===p.hs_pipeline_stage;
+      }
+    }
+    if(ours) raw.localRework=true;
+    if(ours || awaitingProof) {
+      f.flags=f.flags.filter(flag=>flag!=="external_rework");
+    }
+    const json=JSON.stringify(raw);
+    const legacy=link && oldRaw?.properties && await matchesLegacyInbound(link,oldRaw,ticket);
+    const workflow=oldRaw && await workflowEcho(oldRaw,ticket);
+    const upgrade=Boolean((legacy || workflow) && link?.last_outbound_hash && Buffer.from(link.last_outbound_hash).equals(link.inbound_sync_hash??Buffer.alloc(0)));
+    const outbound=upgrade ? hash : link?.last_outbound_hash;
+    const priorConflict=link?.conflict_snapshot_json ? JSON.parse(link.conflict_snapshot_json):
+      awaitingProof && link?.sync_state==="outbox_pending" ? {writeOnly:true,writeResult:"REMOTE_OUTCOME_UNKNOWN"}:null;
     const existingFlags:string[]=link ? JSON.parse(link.intake_flags_json):[];
     // D-SYNC-1 §9.11: in Project intake mode a Ticket bound to a project is owned by production (or created by AIGC
     // for the PM). Sales ownership and intake fields belong to the HubSpot Project, not to this Ticket.
@@ -433,7 +500,7 @@ export async function ingestHubSpotTicket(db:HubSpotDatabase,config:HubSpotConfi
     let state="synced",conflict=priorConflict;
     if(mismatch) state="paused_scope_mismatch";
     else if(!request && !link?.project_id && !admissible) state="staging";
-    else if(!admissible || ownershipChanged || stage==="Rework" || !stage || existingFlags.includes("merged_collision")) state="pending_review";
+    else if(!admissible || ownershipChanged || (stage==="Rework" && !ours) || !stage || existingFlags.includes("merged_collision")) state="pending_review";
     if(existingFlags.includes("merged_collision")) f.flags.push("merged_collision");
     // D-SYNC-1 §9.3 item 7: in Project intake mode a Ticket never becomes a request. It waits, staged, for its
     // HubSpot Project to be accepted and is then bound to a language task (S2) instead of duplicating the work.
@@ -463,7 +530,7 @@ export async function ingestHubSpotTicket(db:HubSpotDatabase,config:HubSpotConfi
           baseRev=revised.revision;basePlan=revised.planVersion;
         }
       }
-      if(stage==="Completed" && !link.last_outbound_hash?.equals(hash)) {state="pending_review";f.flags.push("verify_completion_receipt")}
+      if(stage==="Completed" && !hash.equals(outbound??Buffer.alloc(0))) {state="pending_review";f.flags.push("verify_completion_receipt")}
     }
     // A pending receipt check is cleared only by verifying the receipt (reconcileLink), never by a later read.
     if(link && existingFlags.includes("verify_completion_receipt") && !f.flags.includes("verify_completion_receipt")) {
@@ -477,7 +544,7 @@ export async function ingestHubSpotTicket(db:HubSpotDatabase,config:HubSpotConfi
     const client=link?.request_id || link?.project_id ? link.client_id:f.client;
     const patch={external_object_id:ticket.id,hs_merged_object_ids:JSON.stringify(ids.slice(1)),client_id:client,request_id:requestId,
       sync_state:state,external_due_date:p.target_completion_date??null,raw_snapshot_json:json,conflict_snapshot_json:conflict?JSON.stringify(conflict):null,
-      intake_flags_json:JSON.stringify(f.flags),inbound_sync_hash:hash,remote_modified_ms:mtime,base_request_revision:baseRev,base_plan_version:basePlan};
+      ...(upgrade?{last_outbound_hash:hash}:{}),intake_flags_json:JSON.stringify(f.flags),inbound_sync_hash:hash,remote_modified_ms:mtime,base_request_revision:baseRev,base_plan_version:basePlan};
     const newLink=!link;
     if(!link) {
       const id=randomUUID();
@@ -486,10 +553,19 @@ export async function ingestHubSpotTicket(db:HubSpotDatabase,config:HubSpotConfi
     }
     await persistTicketAliases(c,conn.id,link.id,ids,oldAliases);
     const different=Object.entries(patch).some(([k,v])=>Buffer.isBuffer(v) ? !v.equals(link![k]??Buffer.alloc(0)) : k==="sync_state" ? currentState(String(v),link!.head_sequence_no)!==link![k] : link![k]!==v);
-    if(different) await updateHubSpotLink(c,link,patch);
+    if(different) {
+      await updateHubSpotLink(c,link,patch);
+      if(link.head_sequence_no!=null && state==="synced" && oldRaw && (workflow || (legacy && Number(link.remote_modified_ms)===mtime))
+        && oldRaw.id===ticket.id && oldRaw.primaryCompanyId===ticket.primaryCompanyId &&
+        oldRaw.properties.aigc_origin_key===p.aigc_origin_key &&
+        JSON.stringify(ticketIds(oldRaw).sort())===JSON.stringify([...ids].sort()) &&
+        JSON.stringify(oldRaw.projectIds?.slice().sort())===JSON.stringify(ticket.projectIds?.slice().sort())) {
+        await resumeQueuedJobsAfterReview(c,link.id,Number(link.revision)+1,raw,Number(link.revision));
+      }
+    }
     if(link.head_sequence_no!=null && (mismatch || (stage==="On Hold" && !existingFlags.includes("external_hold")))) await freezeHubSpotJobs(c,link,state);
     if(state==="pending_review") return "conflict";
-    if(!newLink && link.last_outbound_hash?.equals(hash) && !different) return "ignored_echo";
+    if(!newLink && hash.equals(outbound??Buffer.alloc(0)) && !different) return "ignored_echo";
     return mismatch ? "ignored_scope":"applied";
   });
 }
@@ -499,19 +575,22 @@ export function completionProperties(proof:HubSpotCompletion) {
   if(proof.acceptanceDate && (!/^\d{4}-\d{2}-\d{2}$/.test(proof.acceptanceDate) || !Number.isFinite(dateInstant(proof.acceptanceDate)) || proof.acceptanceDate<proof.actualCompletionDate)) throw Error("Invalid acceptance date");
   return {hs_pipeline_stage:"4243065539",actual_completion_date:proof.actualCompletionDate+"T00:00:00.000Z",acceptance_status:"Accepted",...(proof.acceptanceDate?{acceptance_date:proof.acceptanceDate+"T00:00:00.000Z"}:{})};
 }
-export function operationAllowed(config:HubSpotConfig,conn:RowDataPacket,link:RowDataPacket,op:string) {
+export function operationAllowed(config:HubSpotConfig,conn:RowDataPacket,link:RowDataPacket,op:string,rework=false) {
   if(conn.mode!=="controlled_bidirectional" || !["synced","outbox_pending"].includes(link.sync_state)) return false;
   if(!writeScopeAllows(config,link.project_id)) return false;
   const flags:string[]=JSON.parse(link.intake_flags_json);
   if(ticketWriteBlockers.some(f=>flags.includes(f))) return false;
   if(op==="create") return config.createEnabled===true && config.uniqueRequestPropertyVerified===true && link.binding_mode==="aigc_origin" && !link.external_object_id;
-  const p=JSON.parse(link.raw_snapshot_json).properties;
+  const snapshot=JSON.parse(link.raw_snapshot_json),p=snapshot.properties;
   if(!p || p.service_type!=="video_generation" || p.hs_pipeline!==config.pipelineId || !link.external_object_id) return false;
+  const ours=snapshot.localRework===true && p.hs_pipeline_stage===hubspotStageIds.Rework;
+  if(op==="update" && rework) return featureEnabled(config,op) && config.reworkWriteEnabled===true && Boolean(link.project_id) &&
+    (ours || ticketUpdateStages.includes(p.hs_pipeline_stage));
   if(op==="update") return featureEnabled(config,op) && Boolean(link.project_id && link.language_project_id) && ticketUpdateStages.includes(p.hs_pipeline_stage);
   const stage=hubspotStageName(p.hs_pipeline_stage);
-  if(!stage || ["Draft","Rework","On Hold"].includes(stage)) return false;
+  if(!stage || stage==="Draft" || stage==="On Hold" || (stage==="Rework" && (!ours || op!=="patch"))) return false;
   if(op==="note") return config.noteEnabled===true && Boolean(config.workbenchOrigin);
-  return op==="patch" && (Number(conn.outbound_milestones)&1)===1 && Boolean(link.project_id) && (canCloseHubSpotStage(p.hs_pipeline_stage) || stage==="Completed");
+  return op==="patch" && (Number(conn.outbound_milestones)&1)===1 && Boolean(link.project_id) && (ours || canCloseHubSpotStage(p.hs_pipeline_stage) || stage==="Completed");
 }
 /** Iteration A (2026-12-10): an AIGC-side write to HubSpot wakes the sync at once instead of waiting for the 60-second poll.
  * The sync service registers the waker; hints are coalesced and fire after a short delay so the enclosing transaction has
@@ -535,7 +614,7 @@ export function hintHubSpotOutbound() {
   store.timer.unref?.();
 }
 async function enqueue(c:PoolConnection,conn:RowDataPacket,link:RowDataPacket,config:HubSpotConfig,key:string,operation:string,payload:object,priorRows?:RowDataPacket[]) {
-  if(!operationAllowed(config,conn,link,operation)) return null;
+  if(!operationAllowed(config,conn,link,operation,"rework" in payload && payload.rework===true)) return null;
   const [prior]=priorRows ?? await hsRows(c,sql.J02,link.id,key);
   const json=JSON.stringify(payload);
   if(prior) {
@@ -569,7 +648,19 @@ export function compareHubSpotStartDate(remote:string|null|undefined,day:string)
 }
 
 /** The complete allowlist for Ticket updates, including the only wire format we send. */
-export function validTicketUpdate(properties:unknown):properties is {aigc_start_date:string} {
+export function validTicketUpdate(properties:unknown):properties is Record<string,string> {
+  if(properties && typeof properties==="object" && Object.hasOwn(properties,"rework_count")) {
+    const p=properties as Record<string,unknown>;
+    const inProgress=p.hs_pipeline_stage===hubspotStageIds.Rework;
+    const keys=["hs_pipeline_stage","rework_count","rework_status","rework_reason","rework_notes"];
+    if(!inProgress) keys.push("rework_completion_date");
+    if(Object.keys(p).length!==keys.length || !keys.every(k=>Object.hasOwn(p,k) && typeof p[k]==="string") ||
+      !/^[1-9]\d*$/.test(String(p.rework_count)) || !String(p.rework_reason).split(";").every(r=>reworkReasons.includes(r)) ||
+      typeof p.rework_notes!=="string" || !p.rework_notes.trim()) return false;
+    if(inProgress) return p.rework_status==="In Rework";
+    return p.hs_pipeline_stage===hubspotStageIds["Client Review"] && p.rework_status==="Rework Completed" &&
+      validTicketUpdate({aigc_start_date:p.rework_completion_date});
+  }
   if(!properties || typeof properties!=="object" || Object.keys(properties).length!==1 || !Object.hasOwn(properties,"aigc_start_date")) return false;
   const value=(properties as Record<string,unknown>).aigc_start_date;
   if(typeof value!=="string" || !/^\d{4}-\d\d-\d\dT00:00:00\.000Z$/.test(value)) return false;
@@ -577,6 +668,35 @@ export function validTicketUpdate(properties:unknown):properties is {aigc_start_
   return Number.isFinite(instant) && new Date(instant).toISOString()===value;
 }
 
+/** Recompute under the dispatch lock too. The latest PM decision supplies the single
+ * reason/notes pair. Completion waits for the last covered language to return. */
+export async function ticketRework(c:PoolConnection,config:HubSpotConfig,link:RowDataPacket):Promise<Record<string,string>|null> {
+  const rounds=await hsRows(c,`SELECT f.rework_reasons,f.summary,f.rework_completed_at
+    FROM language_projects lp JOIN feedback f ON f.language_project_id=lp.id AND f.project_id=lp.project_id
+    WHERE lp.project_id=? AND (? IS NULL OR lp.id=?) AND f.rework_number IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM deseret_project_links d WHERE d.id=lp.project_id)
+    ORDER BY f.rework_confirmed_at DESC,f.rework_number DESC,f.id DESC FOR UPDATE`,
+    link.project_id,link.language_project_id,link.language_project_id);
+  if(!rounds.length) return null;
+  const fields={rework_count:String(rounds.length),rework_reason:rounds[0].rework_reasons,rework_notes:rounds[0].summary};
+  if(rounds.some(row=>!row.rework_completed_at))
+    return {...fields,hs_pipeline_stage:hubspotStageIds.Rework,rework_status:"In Rework"};
+  const day=calendarDay(rounds.map(row=>String(row.rework_completed_at)).sort().at(-1),config.timeZone);
+  return day ? {...fields,hs_pipeline_stage:hubspotStageIds["Client Review"],rework_status:"Rework Completed",
+    rework_completion_date:day+"T00:00:00.000Z"} : null;
+}
+export async function matchesRework(ticket:HubSpotTicket,properties:Record<string,string>) {
+  return await hashHubSpotProperties(ticket.properties)===await hashHubSpotProperties({...ticket.properties,...properties});
+}
+export async function enqueueTicketRework(c:PoolConnection,conn:RowDataPacket,config:HubSpotConfig,id:string) {
+  const [link]=await hsRows(c,sql.L02,id);
+  if(!link || link.connection_id!==conn.id || link.head_sequence_no!=null || !operationAllowed(config,conn,link,"update",true) ||
+    await sharedProjectOnHold(c,link)) return;
+  const properties=await ticketRework(c,config,link),before=JSON.parse(link.raw_snapshot_json);
+  if(!properties || !validTicketUpdate(properties) || await matchesRework(before,properties)) return;
+  const key="rework:"+link.revision+":"+await hashHubSpotProperties(properties);
+  await enqueue(c,conn,link,config,key,"update",{rework:true,properties,projectId:link.project_id,languageProjectId:link.language_project_id,before});
+}
 export async function enqueueHubSpotStartDate(c:PoolConnection,config:HubSpotConfig,linkId:string):
   Promise<{queued:number}|{skipped:"no_ticket"|"no_date"|"same"|"differs"|"not_allowed"|"rejected"|"written"}> {
   const conn=await hsConnection(c,config),[link]=await hsRows(c,sql.L02,linkId);
@@ -613,6 +733,17 @@ export async function enqueueHubSpotCompletion(c:PoolConnection,config:HubSpotCo
   const conn=await hsConnection(c,config),[link]=await hsRows(c,sql.L02,linkId);
   if(!link || link.connection_id!==conn.id) return null;
   completionProperties(proof);
+  // Final delivery supersedes an unsent preview, including one frozen by the feature gate.
+  // Never skip a dispatched or uncertain receipt.
+  if(link.head_sequence_no!=null && operationAllowed(config,conn,link,"patch")) {
+    const canceled=await hsWrite(c,`UPDATE hubspot_sync_jobs SET state='superseded',result_code='DELIVERED',lease_owner=NULL,lease_until_ms=NULL
+      WHERE link_id=? AND sequence_no=? AND operation='update' AND idempotency_key LIKE 'rework:%'
+      AND dispatched_ms IS NULL AND state IN ('pending','retry','running')`,link.id,link.head_sequence_no);
+    if(canceled.affectedRows) {
+      await advanceHubSpotHead(c,link);
+      Object.assign(link,(await hsRows(c,sql.L02,link.id))[0]);
+    }
+  }
   return enqueue(c,conn,link,config,"deliver:"+receiptKey,"patch",{proof,connectionRevision:Number(conn.revision),projectId:link.project_id,languageProjectId:link.language_project_id,before:JSON.parse(link.raw_snapshot_json)});
 }
 export async function enqueueHubSpotNote(c:PoolConnection,config:HubSpotConfig,linkId:string,receiptId:string) {
@@ -622,6 +753,10 @@ export async function enqueueHubSpotNote(c:PoolConnection,config:HubSpotConfig,l
   return enqueue(c,conn,link,config,"note:"+receiptId,"note",{receiptId,before:JSON.parse(link.raw_snapshot_json)});
 }
 /** D-SYNC-1 §9.11 (S3): one AIGC-created Ticket per language task of a project bound to a HubSpot Project. */
+export function projectStopsTicketCreation(link:Readonly<Record<string,unknown>>) {
+  // A refused (blocked) close never happened: Tickets go on until a PM confirms the close again.
+  return (link.complete_requested_by!=null && link.op_state!=="blocked") || hubspotProjectStageName(JSON.parse(String(link.raw_snapshot_json||"{}")).properties?.hs_pipeline_stage)==="Completed";
+}
 export async function enqueueHubSpotTaskOrigin(c:PoolConnection,config:HubSpotConfig,projectId:string,languageProjectId:string,clientId:string,expectedSharedLinkId?:string) {
   const conn=await hsConnection(c,config);
   if(conn.mode!=="controlled_bidirectional" || !config.createEnabled || !config.uniqueRequestPropertyVerified || !writeScopeAllows(config,projectId)) return null;
@@ -630,6 +765,7 @@ export async function enqueueHubSpotTaskOrigin(c:PoolConnection,config:HubSpotCo
   const scope=await hubspotProjectScope(c,projectId,{lock:true}).catch(scopeUnavailable);
   if(scope===false) return null;
   const shared=scope?.bindingModel==="shared";
+  if(scope && projectStopsTicketCreation(scope.projectLink)) return null;
   if(expectedSharedLinkId && (!shared || scope.projectLink.id!==expectedSharedLinkId)) return null;
   if(shared && (!config.sharedTicketEnabled || scope.projectLink.connection_id!==conn.id ||
     !companyForLink(config,scope.projectLink,JSON.parse(scope.projectLink.raw_snapshot_json).primaryCompanyId,clientId) ||

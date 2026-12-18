@@ -186,3 +186,27 @@ export function accountDisplayName(name: unknown, role: unknown, locale: "zh" | 
   const original = String(name ?? "");
   return locale === "en" && role === "system" && original === "系统管理员" ? "System administrator" : original;
 }
+
+/** Only localised explanations reach the PM, including for unknown worker results. */
+export function hubspotCloseReason(locale:BusinessLocale,reason:string) {
+  const messages:Record<string,[string,string]>={
+    REMOTE_STAGE_CHANGED:["HubSpot 阶段已变更，请核对后重新读取。只有计划、执行或审查阶段可以结项。","The HubSpot stage changed. Check that it is Planning, Execution or Review and reload."],
+    REMOTE_IDENTITY_CHANGED:["项目标识已变更，请核对 HubSpot 中的 AIGC 项目标识后重新读取。","The project identity changed. Verify the AIGC project ID in HubSpot and reload."],
+    REMOTE_SCOPE_CHANGED:["请核对 HubSpot 的主公司、管道和归档状态，等待同步后重新读取。","Check the primary company, pipeline and archive status in HubSpot. Reload once synchronization is complete."],
+    LOCAL_SCOPE_CHANGED:["项目尚未同步或待复核，请完成复核并等待同步后重试。","Check whether the project requires review. Complete any required review and wait for synchronization before retrying."],
+    CLOSE_BUSY:["该项目有其他操作正在处理，请待处理完成后重新读取。","A project operation is in progress. Wait for it to finish and reload."],
+    CLOSE_OPEN_WRITES:["系统正在核对该项目在 HubSpot 中的更新结果，请在核对完成后重新读取。","AIGC is verifying a HubSpot update for this project. Reload when verification is complete."],
+    CLOSE_OWNER_CHANGED:["提交人已不再负责关联项目，请由当前项目负责人重新提交。","The requester no longer manages a linked project. The current project manager must resubmit the request."],
+    CLOSE_PERMISSION_CHANGED:["提交人的权限已变更，请由具备权限的项目负责人重新提交。","The requester's permissions changed. An authorised project manager can retry."],
+    CLOSE_WRITES_DISABLED:["系统尚未启用 HubSpot 项目更新功能，请在启用后重试。","Updates to HubSpot projects are disabled. Retry after an administrator enables updates."],
+    WRITE_SCOPE_EXCLUDED:["系统未获准更新部分关联项目，请联系管理员核对 HubSpot 更新权限后重试。","AIGC cannot update all linked projects. Ask an administrator to check which projects AIGC may update before retrying."],
+    HUBSPOT_CLOSE_DISABLED:["人工结项功能未开启，请刷新页面。","Manual close is disabled. Refresh the page."],
+    HUBSPOT_CLOSE_NOT_ELIGIBLE:["项目不符合人工结项条件，请核对关联后重新读取。","Check the project links and reload. This project is ineligible for manual close."],
+    PREFLIGHT_READ_FAILED:["未能读取 HubSpot，请检查连接后重试。","Could not read HubSpot. Check the connection and retry."],
+    HTTP_403:["HubSpot 拒绝了结项请求，请核对集成权限后重试。","HubSpot denied the closure request. Check integration permissions and retry."],
+    HTTP_400:["HubSpot 拒绝了提交内容，请核对阶段和日期后重试。","HubSpot rejected the submitted values. Check the stage and date and retry."],
+  };
+  const key=reason==="HTTP_401"?"HTTP_403":reason==="HTTP_422"?"HTTP_400":reason;
+  return Object.hasOwn(messages,key)?messages[key][locale==="zh"?0:1]:
+    locale==="zh"?"结项未完成，请重新读取项目后重试。":"The project was not closed. Reload the project and retry.";
+}

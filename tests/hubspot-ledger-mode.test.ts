@@ -635,6 +635,28 @@ test("the transport reports an oversized Ticket list as its own kind of failure"
   assert.equal(pages,11);
 });
 
+test("close preview uses live ticket stages and tolerates missing statistics only for the preview",async()=>{
+  let failure=false;
+  const send:typeof fetch=async(input,init)=>{
+    const {pathname}=new URL(String(input));
+    if(pathname==="/account-info/v3/details")return Response.json({portalId:700});
+    if(pathname.endsWith("/5001"))return Response.json({id:"5001",properties:{hs_lastmodifieddate:modified}});
+    if(pathname.endsWith("/associations/tickets"))return Response.json({results:[{toObjectId:"901",associationTypes:[]}]});
+    if(pathname.endsWith("/tickets/batch/read")){
+      if(failure)return Response.json({}, {status:503});
+      assert.ok(JSON.parse(String(init?.body)).properties.includes("hs_pipeline_stage"));
+      return Response.json({results:[{id:"901",properties:{hs_pipeline:"31",hs_pipeline_stage:"4243065534"}}]});
+    }
+    return Response.json({results:[]});
+  };
+  const transport=createHubSpotTransport(ledgerMode,"token",send),signal=AbortSignal.timeout(3000);
+  assert.deepEqual((await transport.readProject!("5001",signal,"close")).ticketStages,{"901":"4243065534"});
+  failure=true;
+  const partial=await transport.readProject!("5001",signal,"close");
+  assert.deepEqual(partial.ticketIds,["901"]);assert.deepEqual(partial.ticketStages,{});
+  await assert.rejects(transport.readProject!("5001",signal),{status:503});
+});
+
 test("an answer without a body is accepted only where none is expected",async()=>{
   // The label archive answers 204 (tests/hubspot-fake-crm.test.ts covers that call). Anywhere else an empty success is a
   // malformed answer and says so, instead of handing an undefined object to the caller.

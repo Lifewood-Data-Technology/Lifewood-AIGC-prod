@@ -133,13 +133,13 @@ export function createFakeCrm({tickets,writes,identity}) {
    ...(start+limit<found.length?{paging:{next:{after:String(start+limit)}}}:{})};
  }
 
- async function handle({method,path,url,json,req,res}) {
+ async function handle({method,path,url,json,req,res,onRecord}) {
   // Every request that writes is recorded exactly once, whether it was applied, refused or its answer lost.
   const writing=isWrite(method,path);
   let recorded=false;
   const send=(status,value,headers={})=>{res.writeHead(status,{'content-type':'application/json',...headers});res.end(value===undefined?undefined:JSON.stringify(value));return true;};
   const problem=(status,category,message,headers,entry={})=>{
-   if(writing&&!recorded){writes.push({method,path,outcome:'refused',...entry});recorded=true;}
+   if(writing&&!recorded){writes.push({method,path,outcome:'refused',...entry});recorded=true;onRecord?.();}
    return send(status,{status:'error',category,message,correlationId:randomUUID(),...(status===429?{errorType:'RATE_LIMIT'}:{})},headers);
   };
   const index=faults.findIndex(f=>f.match(method,path));
@@ -160,7 +160,7 @@ export function createFakeCrm({tickets,writes,identity}) {
    if(after==='response-lost'||after==='response-lost-unreadable'){req.socket.destroy();return true;}
    return send(status,value);
   };
-  const record=(entry)=>{writes.push({method,path,outcome:after?.startsWith('response-lost')?'applied-response-lost':'applied',...entry});recorded=true;};
+  const record=(entry)=>{writes.push({method,path,outcome:after?.startsWith('response-lost')?'applied-response-lost':'applied',...entry});recorded=true;onRecord?.();};
   const page=(rows)=>{
    const limit=Math.max(1,Math.min(500,Number(url.searchParams.get('limit'))||100)),start=Number(url.searchParams.get('after'))||0;
    return send(200,{results:rows.slice(start,start+limit),...(start+limit<rows.length?{paging:{next:{after:String(start+limit)}}}:{})});

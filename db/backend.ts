@@ -7,7 +7,7 @@ import { enqueueHubSpotOrigin, applyHubSpotLifecycle } from "./hubspot-integrati
 import { hubSpotPlatformSummary } from "./hubspot-platform";
 import { parseAssignments } from "../lib/assignment-request";
 import { auditRequestContext } from "./audit-context";
-import { qualityReviewTransition } from "./deseret-quality-review";
+import { completePreviewRework, qualityReviewTransition } from "./deseret-quality-review";
 import { deseretSceneSubmission } from "./deseret-scene-submission";
 import { batchHandoverCheckpoint, deseretHandoverStatements, plannedHandoverArchive } from "./deseret-production-archive";
 import { nextVideoCode } from "../lib/video-code";
@@ -30,6 +30,7 @@ import { hierarchyInsertStatements, type InsertRow } from "./hierarchy-insert";
 import { hasJpegStructure } from "../lib/jpeg-structure";
 import { env, waitUntil } from "../runtime/node-environment";
 import { permissionAllowedForRole, isAdminPermission } from "../lib/account-management";
+import { reworkReasons } from "../lib/hubspot-contract";
 import { guardedMutation } from "./mutation-guard";
 import { editedVideoAspect, storedAspectSource, videoAspectSource, type AspectLink } from "./deseret-video-aspect";
 import { deseretOutboxStatement, readDeseretState } from "./deseret-integration";
@@ -2835,7 +2836,7 @@ async function readPlatformData(email: string, view: "full" | "core", db: Databa
   const languages = (
     await db
       .prepare(
-        `SELECT lp.*, CASE WHEN integration.id IS NOT NULL THEN 'deseret_book' ELSE NULL END AS source_system, json_extract(integration.state_json,'$.intake') AS deseret_intake, json_extract(integration.state_json,'$.stage') AS deseret_stage, lp.language AS type_name_zh, lp.language AS type_name_en, p.name AS project_name, c.name AS client_name, pv.video_code, pv.name AS video_name, pv.name_zh AS video_name_zh, pv.name_en AS video_name_en, pv.duration_seconds, pv.aspect_ratio, pv.priority AS video_priority, pv.due_date AS video_due_date, editor.name AS editor_name, reviewer.name AS reviewer_name FROM language_projects lp JOIN projects p ON p.id = lp.project_id JOIN clients c ON c.id = p.client_id LEFT JOIN deseret_project_links integration ON integration.id=p.id LEFT JOIN project_videos pv ON pv.id = lp.video_id LEFT JOIN accounts editor ON editor.email = lp.editor_email LEFT JOIN accounts reviewer ON reviewer.email = lp.reviewer_email WHERE ${scopedLanguages.sql} ORDER BY pv.sort_order, lp.updated_at DESC`,
+        `SELECT lp.*, (SELECT COUNT(*) FROM feedback f WHERE f.language_project_id=lp.id AND f.rework_number IS NOT NULL) AS rework_count, CASE WHEN integration.id IS NOT NULL THEN 'deseret_book' ELSE NULL END AS source_system, json_extract(integration.state_json,'$.intake') AS deseret_intake, json_extract(integration.state_json,'$.stage') AS deseret_stage, lp.language AS type_name_zh, lp.language AS type_name_en, p.name AS project_name, c.name AS client_name, pv.video_code, pv.name AS video_name, pv.name_zh AS video_name_zh, pv.name_en AS video_name_en, pv.duration_seconds, pv.aspect_ratio, pv.priority AS video_priority, pv.due_date AS video_due_date, editor.name AS editor_name, reviewer.name AS reviewer_name FROM language_projects lp JOIN projects p ON p.id = lp.project_id JOIN clients c ON c.id = p.client_id LEFT JOIN deseret_project_links integration ON integration.id=p.id LEFT JOIN project_videos pv ON pv.id = lp.video_id LEFT JOIN accounts editor ON editor.email = lp.editor_email LEFT JOIN accounts reviewer ON reviewer.email = lp.reviewer_email WHERE ${scopedLanguages.sql} ORDER BY pv.sort_order, lp.updated_at DESC`,
       )
       .bind(...scopedLanguages.values)
       .all<Record<string, unknown>>()
@@ -11348,6 +11349,7 @@ export async function runWorkflowAction(
           `UPDATE language_projects SET status = ?, updated_at = ?, revision = revision + 1 WHERE id = ?`,
         )
         .bind(nextStatus, now, file.language_project_id),
+      ...completePreviewRework(db,String(file.language_project_id),nextStatus,now),
       projectSummaryUpdateStatement(db, String(file.project_id)),
       prepareAuditStatement(db, `INSERT INTO audit_logs (action, actor_email, subject, details, created_at) VALUES ('quality.reviewed', ?, ?, ?, ?)`)
         .bind(
@@ -11656,7 +11658,7 @@ export async function runWorkflowAction(
       throw new PublicError("Choose a valid feedback resolution.");
     const target = await db
       .prepare(
-        `SELECT f.id, f.project_id, f.language_project_id, f.file_id, f.summary, f.status AS feedback_status, lp.status AS workflow_status, lp.language, lp.editor_email, p.name AS project_name, p.sales_email, p.project_owner_email FROM feedback f JOIN language_projects lp ON lp.id = f.language_project_id JOIN projects p ON p.id = f.project_id WHERE f.id = ?`,
+        `SELECT f.id, f.project_id, f.language_project_id, f.file_id, f.summary, f.status AS feedback_status, lp.revision, (SELECT COUNT(*) FROM feedback prior WHERE prior.language_project_id=lp.id AND prior.rework_number IS NOT NULL) AS rework_count, lp.status AS workflow_status, lp.language, lp.editor_email, p.name AS project_name, p.sales_email, p.project_owner_email FROM feedback f JOIN language_projects lp ON lp.id = f.language_project_id JOIN projects p ON p.id = f.project_id WHERE f.id = ?`,
       )
       .bind(payload.feedbackId)
       .first<Record<string, unknown>>();
@@ -11664,22 +11666,24 @@ export async function runWorkflowAction(
       !target ||
       target.project_owner_email !== actor.email ||
       target.workflow_status !== "待最终确认" ||
-      target.feedback_status !== "Pending PM review"
+      target.feedback_status !== "Pending PM review" ||
+      (payload.expectedRevision !== undefined && Number(payload.expectedRevision) !== Number(target.revision))
     )
       throw new PublicError(
-        "This customer feedback is no longer awaiting project confirmation.",
+        "Customer feedback or language version changed. Refresh before reviewing again.", 409, "STALE_RECORD",
       );
     const assignRevision = payload.outcome === "assign_revision";
+    const selected = typeof payload.reworkReasons === "string" ? payload.reworkReasons.split(";") : [];
+    if (assignRevision && (!selected.length || selected.some(value => !reworkReasons.includes(value))))
+      throw new PublicError("Select at least one valid rework reason.", 422, "INVALID_REWORK_REASON");
     const statements: DatabaseStatement[] = [
-      db
-        .prepare(`UPDATE feedback SET status = ? WHERE id = ?`)
-        .bind(
-          assignRevision ? "Assigned for revision" : "Needs clarification",
-          target.id,
-        ),
+      assignRevision ? db.prepare(`UPDATE feedback SET status='Assigned for revision', rework_number=?,
+        rework_reasons=?, rework_confirmed_email=?, rework_confirmed_at=? WHERE id=?`)
+        .bind(Number(target.rework_count)+1, reworkReasons.filter(reason=>selected.includes(reason)).join(";"), actor.email, now, target.id)
+        : db.prepare("UPDATE feedback SET status='Needs clarification' WHERE id=?").bind(target.id),
       db
         .prepare(
-          `UPDATE language_projects SET status = ?, updated_at = ? WHERE id = ?`,
+          `UPDATE language_projects SET status = ?, updated_at = ?, revision=revision+1 WHERE id = ?`,
         )
         .bind(
           assignRevision ? "客户要求修改" : "待客户预览",
@@ -11751,7 +11755,19 @@ export async function runWorkflowAction(
           ),
       );
     }
-    await db.batch(statements);
+    const authority = await authorityGuard("projects.manage");
+    await guardedMutation(db, `${authority.sql} AND EXISTS (
+      SELECT 1 FROM feedback f JOIN language_projects lp ON lp.id=f.language_project_id AND lp.project_id=f.project_id
+      JOIN projects p ON p.id=f.project_id
+      WHERE f.id=? AND f.decision='revision' AND f.status='Pending PM review' AND f.rework_number IS NULL
+      AND lp.id=? AND lp.status='待最终确认' AND lp.revision=? AND p.project_owner_email=?
+      AND NOT EXISTS (SELECT 1 FROM deseret_project_links d WHERE d.id=p.id))`,
+      [...authority.values, String(target.id), String(target.language_project_id), Number(target.revision), actor.email], statements)
+      .catch(error=>{
+        if(error instanceof PublicError && error.code==="STALE_RECORD")
+          throw new PublicError("Customer feedback or language version changed. Refresh before reviewing again.",409,"STALE_RECORD");
+        throw error;
+      });
     return { ok: true, status: assignRevision ? "客户要求修改" : "待客户预览" };
   }
   if (action === "project.materials.request") {

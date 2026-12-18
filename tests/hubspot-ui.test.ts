@@ -50,6 +50,10 @@ beforeEach(() => {
 const flush = async (rounds = 4) => { for (let i = 0; i < rounds; i += 1) await React.act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); }); };
 async function render(node: import("react").ReactNode) { await React.act(async () => root.render(null)); await React.act(async () => root.render(node)); await flush(); }
 const text = () => document.body.textContent ?? "";
+// 2026-12-18 (layout B): the project summary line opens what needs a person with one 「需要处理」 toggle.
+const attention = () => document.querySelector<HTMLButtonElement>(".hs-summary-attention");
+const attentionOpen = () => attention()?.getAttribute("aria-expanded") ?? null;
+async function toggleAttention() { const target = attention(); assert.ok(target, "missing attention toggle"); await React.act(async () => target.click()); await flush(); }
 const button = (label: string | RegExp, scope: ParentNode = document) => [...scope.querySelectorAll("button")].find(item => typeof label === "string" ? item.textContent?.trim() === label : label.test(item.textContent ?? ""));
 async function click(label: string | RegExp, scope: ParentNode = document) { const target = button(label, scope); assert.ok(target, `missing button ${label}`); await React.act(async () => target.click()); await flush(); }
 async function setValue(element: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement, value: string) {
@@ -190,6 +194,11 @@ describe("touchpoint A · diff and reconcile", () => {
     assert.equal(refreshed, 1);
     assertHygiene("diff en");
   });
+  it("displays an outbound rework without an external review warning",async()=>{
+    await render(React.createElement(P.HubSpotLinkActions,{link:link({stage:"Rework",localRework:true,flags:[],syncState:"synced",reworkStatus:"In Rework"}),locale:"en",refresh:noop,badges:true}));
+    assert.match(text(),/Rework/);
+    assert.doesNotMatch(text(),/External rework|review required/i);
+  });
   it("shows rework read-only context, conflicts and read-only views", async () => {
     routes["GET /api/integrations/hubspot/links/link-1/diff"] = () => ({ status: 200, body: diffDto({ actions: [] }) });
     await render(React.createElement(P.HubSpotLinkActions, { link: link({ stage: "Rework", syncState: "pending_review", flags: ["external_rework"], reworkReason: "Style Mismatch;Client Requirement Change", reworkNotes: "Warmer grade", actions: ["diff"] }), locale: "zh", refresh: noop }));
@@ -231,7 +240,7 @@ describe("touchpoint A · diff and reconcile", () => {
     await render(React.createElement(P.HubSpotLinkActions, { link: link({ syncState: "pending_review", actions: ["diff", "reconcile"] }), locale: "zh", refresh: noop }));
     await click("核对差异");
     assert.match(dialog()!.textContent!, held);
-    assert.match(dialog()!.textContent!, /这里不显示它的号码和内容。本次建单无法在这里确认，也不要重新创建；请联系 HubSpot 管理员处理。/);
+    assert.match(dialog()!.textContent!, /此处不显示工单编号及内容。此处无法确认本次建单结果。请勿重复建单。请联系 HubSpot 管理员处理。/);
     assert.equal(dialog()!.querySelector("table"), null, "no columns of a Ticket that is not this create's");
     assert.equal(button("确认裁决", dialog()!), undefined);
     await click("关闭", dialog()!);
@@ -248,7 +257,7 @@ describe("touchpoint A · diff and reconcile", () => {
     await click("关闭", dialog()!);
     await click("核对差异");
     assert.match(dialog()!.textContent!, held);
-    assert.doesNotMatch(dialog()!.textContent!, /这里不显示/);
+    assert.doesNotMatch(dialog()!.textContent!, /此处不显示/);
     assert.ok(dialog()!.querySelector("table"));
   });
 });
@@ -539,6 +548,7 @@ describe("touchpoint C · final delivery closes in HubSpot", () => {
     assert.equal(early.ok, false);
     assert.match((early as { error: string }).error, /cannot be earlier than the delivery business date \(2026-12-05\)/);
     assert.equal(P.hubspotDeliveryPayload(ready, { status: "Accepted", date: "2026-02-30" }, "2026-12-05", "en").ok, false);
+    assert.equal(P.hubspotDeliveryContext(s2({stage:"Rework",localRework:true}),language,[language],"en")?.kind,"ready");
     const blocked = P.hubspotDeliveryContext(s2({ stage: "Rework" }), language, [language], "en");
     assert.deepEqual(P.hubspotDeliveryPayload(blocked, { status: "Accepted", date: "1999-01-01" }, "2026-12-05", "en"), { ok: true, payload: {} });
   });
@@ -618,21 +628,73 @@ describe("touchpoint D · historical binding", () => {
   const project = { id: "p1", name: "Folio Archive", client_name: "Folio Atelier", status: "制作中", project_owner_email: "pm@example.test" };
   const tasks = [{ id: "lp-1", project_id: "p1", video_name: "Winter catalogue", language: "English", language_code: "en-US", status: "制作中" }, { id: "lp-2", project_id: "p1", video_name: "Winter catalogue", language: "Japanese", status: "已终止" }];
   const lookupBody = { confirmationTicket: "ticket-token", expiresAt: Date.now() + 300000, ticket: { id: "970009901", stage: "Completed", subject: "Bookbinding", language: "English", modifiedAt: 1760400000000 } };
+  it("offers the first language and project links only in an eligible scope", async () => {
+    const props = { project, languages: tasks, locale: "zh" as const, refresh: noop, accountEmail: project.project_owner_email };
+    const standalone = summary({ actions: ["bind"], intakeUnit: "project" });
+    const scoped = summary({ ...standalone, requiresProjectLink: true });
+    for (const view of [summary({ actions: ["bind"] }), standalone, scoped]) {
+      const cell = P.hubspotTaskTickets({ ...props, summary: view });
+      const eligible = !view.requiresProjectLink;
+      assert.equal(Boolean(cell), eligible);
+      await render(React.createElement(React.Fragment, null,
+        React.createElement(P.HubSpotProjectLinks, { ...props, summary: view }), tasks.map(task => cell?.(task))));
+      assert.equal(Boolean(button("关联整项目工单")), eligible);
+      assert.equal(document.querySelectorAll(".hs-task-bind").length, eligible ? 1 : 0);
+      if (eligible) {
+        await click("关联工单");
+        assert.match(dialog()!.textContent!, /Winter catalogue · English/);
+        assert.ok(button("查询核对", dialog()!));
+        await click("取消", dialog()!);
+      }
+    }
+  });
+  it("requires a current project link in scoped mode and pauses shared ticket actions during creation", async () => {
+    const props = { project, languages: tasks, locale: "zh" as const, refresh: noop, accountEmail: project.project_owner_email };
+    const shared = { id: "pl", bindingModel: "shared", projectId: null, boundProjects: [{ projectId: "p1" }],
+      syncState: "synced", flags: [], ticketIds: [], pendingTicketIds: [] } as unknown as import("../lib/hubspot-contract").HubSpotProjectLinkSummary;
+    for (const state of ["synced", "pending_review", "unsettled"] as const) {
+      const view = summary({ actions: ["bind"], requiresProjectLink: true,
+        sharedTicketsUnsettled: state === "unsettled" ? true : undefined,
+        projectLinks: [{ ...shared, syncState: state === "pending_review" ? state : "synced" }] });
+      const cell = P.hubspotTaskTickets({ ...props, summary: view })!;
+      await render(React.createElement(React.Fragment, null,
+        React.createElement(P.HubSpotProjectLinks, { ...props, summary: view }), cell(tasks[0])));
+      assert.equal(Boolean(button("关联整项目工单")), state === "synced");
+      assert.equal(Boolean(button("关联工单")), state === "synced");
+      if (state === "unsettled") assert.match(text(), /工单正在创建，暂无法关联。/);
+    }
+  });
+  it("shows a sanitized subject and no empty ticket link during creation", async () => {
+    for (const locale of ["zh", "en"] as const) {
+      const subject = "Swatch film · video_generation";
+      const view = summary({ portalId: "123", links: [link({ projectId: "p1", languageProjectId: "lp-1",
+        subject, ticketId: null, stage: null, syncState: "error" })] });
+      const props = { project, languages: tasks, locale, refresh: noop, accountEmail: project.project_owner_email, summary: view };
+      const cell = P.hubspotTaskTickets(props)!;
+      await render(React.createElement(React.Fragment, null, React.createElement(P.HubSpotProjectLinks, props), cell(tasks[0])));
+      for (const selector of [".hs-task-ticket", ".hs-link-list"]) {
+        const area = document.querySelector(selector)!;
+        assert.ok(area.textContent!.includes(P.hubspotSanitizeText(subject, locale)));
+        assert.ok(area.textContent!.includes(locale === "zh" ? "工单创建中" : "Ticket being created"));
+        assert.doesNotMatch(area.textContent!, /video_generation|#/);
+        assert.equal(area.querySelector("a"), null);
+      }
+    }
+  });
   it("hides the entry without bind permission and lists existing links", async () => {
     await render(React.createElement(P.HubSpotProjectLinks, { summary: summary({ actions: ["sync"] }), project, languages: tasks, locale: "zh", refresh: noop, accountEmail: "pm@example.test" }));
     assert.equal(text(), "");
     await render(React.createElement(P.HubSpotProjectLinks, { summary: summary({ actions: ["sync"], links: [link({ projectId: "p1", languageProjectId: "lp-1", syncState: "history_only", stage: "Completed" })] }), project, languages: tasks, locale: "zh", refresh: noop, accountEmail: "pm@example.test" }));
-    // 2026-12-11: a project whose tickets are in order shows one summary line; the tickets open on demand.
-    assert.match(text(), /HubSpot 工单关联.*1 张工单/);
+    // 2026-12-18 (layout B): a project whose tickets are in order shows one summary line; each language version shows its own
+    // Ticket in the language table.
+    assert.match(text(), /HubSpot.*1 张工单/);
     assert.doesNotMatch(text(), /HubSpot #970000102|需要处理/);
-    const toggle = button("展开工单")!;
-    assert.equal(toggle.getAttribute("aria-expanded"), "false");
-    assert.equal(toggle.hasAttribute("aria-controls"), false, "nothing to point at while the tickets are not rendered");
-    await click("展开工单");
-    assert.match(text(), /HubSpot #970000102.*Winter catalogue · English/);
-    assert.equal(button("收起")!.getAttribute("aria-expanded"), "true");
-    assert.equal(document.getElementById(button("收起")!.getAttribute("aria-controls")!)?.className, "hs-project-body");
-    assert.equal(button("补绑历史 HubSpot 工单"), undefined);
+    assert.equal(attention(), null, "nothing needs a person");
+    const cell = P.hubspotTaskTickets({ summary: summary({ actions: ["sync"], links: [link({ projectId: "p1", languageProjectId: "lp-1", syncState: "history_only", stage: "Completed" })] }), project, languages: tasks, locale: "zh", refresh: noop, accountEmail: "pm@example.test" });
+    assert.ok(cell);
+    await render(React.createElement(React.Fragment, null, tasks.map(task => cell(task))));
+    assert.match(text(), /#970000102/);
+    assert.equal(button("关联工单"), undefined, "no link entry without the permission");
   });
   it("opens by itself when something needs a person, and drops the intake language notes of an accepted project", async () => {
     type PL = import("../lib/hubspot-contract.ts").HubSpotProjectLinkSummary;
@@ -644,12 +706,9 @@ describe("touchpoint D · historical binding", () => {
     // Both the Project and its Ticket still carry the language notes of intake.
     const noted = [link({ projectId: "p1", languageProjectId: "lp-1", flags: ["default_region_assumed", "missing_language"] })];
     await show([source()], noted);
-    assert.match(text(), /项目 #9007.*执行中.*1 张工单/);
-    assert.equal(button("展开工单")!.getAttribute("aria-expanded"), "false");
-    assert.ok(button("补绑历史 HubSpot 工单"), "linking stays one click away while collapsed");
-    await click("展开工单");
-    assert.match(text(), /HubSpot #970000102/);
-    assert.equal(document.querySelectorAll(".hs-project .hs-pill.warn").length, 0, "no intake language notes on an accepted project, on the Project or on its Tickets");
+    assert.match(text(), /HubSpot 项目.*#9007.*执行中/);
+    assert.equal(attention(), null, "the intake language notes of an accepted project need nobody");
+    assert.equal(document.querySelectorAll(".hs-summary .hs-pill.warn, .hs-attention .hs-pill.warn").length, 0, "no intake language notes on an accepted project, on the Project or on its Tickets");
     assert.doesNotMatch(text(), /默认地区|缺少语种|语种待/);
     assert.equal(document.querySelector(".hs-project-source p"), null, "no empty chip line");
     // The same notes are shown where they still matter: the flag labels exist.
@@ -662,61 +721,61 @@ describe("touchpoint D · historical binding", () => {
       ["paused ticket", [source()], [link({ projectId: "p1", languageProjectId: "lp-1", syncState: "paused_scope_mismatch" })]],
     ] as const) {
       await show([...projectLinks], links ? [...links] : undefined);
-      assert.equal(button("收起")?.getAttribute("aria-expanded"), "true", label);
+      assert.equal(attentionOpen(), "true", label);
       assert.match(text(), /需要处理/, label);
     }
     await show([source({ pendingTicketIds: ["970000999"], ticketCount: 2 })]);
     assert.match(text(), /尚未关联：#970000999/);
-    await click("收起");
+    await toggleAttention();
     assert.doesNotMatch(text(), /尚未关联：#970000999/, "a person may still collapse it");
     // The same problem, refreshed: it stays closed. A new problem opens it again.
     await React.act(async () => root.render(element([source({ pendingTicketIds: ["970000999"], ticketCount: 2, revision: 3 })])));
     await flush();
-    assert.equal(button("展开工单")?.getAttribute("aria-expanded"), "false", "the same situation stays as the person left it");
+    assert.equal(attentionOpen(), "false", "the same situation stays as the person left it");
     await React.act(async () => root.render(element([source({ pendingTicketIds: ["970000999", "970001000"], ticketCount: 3, revision: 4 })])));
     await flush();
-    assert.equal(button("收起")?.getAttribute("aria-expanded"), "true", "a new unlinked ticket opens it again");
+    assert.equal(attentionOpen(), "true", "a new unlinked ticket opens it again");
     assert.match(text(), /尚未关联：#970000999、#970001000/);
     // The problem goes away and later comes back exactly as it was: the earlier collapse is not remembered.
-    await click("收起");
+    await toggleAttention();
     await React.act(async () => root.render(element([source({ revision: 5 })])));
     await flush();
-    assert.equal(button("展开工单")?.getAttribute("aria-expanded"), "false", "nothing to look at: closed");
+    assert.equal(attention(), null, "nothing to look at: no toggle");
     await React.act(async () => root.render(element([source({ pendingTicketIds: ["970000999", "970001000"], ticketCount: 3, revision: 6 })])));
     await flush();
-    assert.equal(button("收起")?.getAttribute("aria-expanded"), "true", "the same problem coming back opens it again");
+    assert.equal(attentionOpen(), "true", "the same problem coming back opens it again");
     // A review whose changed fields grow (name, then also the due date) counts as new as well.
     await show([source({ syncState: "pending_review", flags: ["remote_changed_after_acceptance"], reviewChanges: [{ field: "hs_name", before: "A", after: "B" }] })]);
-    await click("收起");
+    await toggleAttention();
     await React.act(async () => root.render(element([source({ syncState: "pending_review", flags: ["remote_changed_after_acceptance"], revision: 7,
       reviewChanges: [{ field: "hs_name", before: "A", after: "B" }, { field: "hs_target_due_date", before: "2026-12-20", after: "2026-12-28" }] })])));
     await flush();
-    assert.equal(button("收起")?.getAttribute("aria-expanded"), "true", "a further changed field opens it again");
+    assert.equal(attentionOpen(), "true", "a further changed field opens it again");
     // Without the link permission the whole section goes away with its last ticket; the same problem coming back opens it.
     const reader = (links: ReturnType<typeof link>[]) => React.createElement(P.HubSpotProjectLinks, { summary: summary({ actions: ["sync"], links }), project, languages: tasks, locale: "zh", refresh: noop, accountEmail: "pm@example.test" });
     const paused = [link({ projectId: "p1", languageProjectId: "lp-1", syncState: "paused_scope_mismatch" })];
     await render(reader(paused));
-    await click("收起");
+    await toggleAttention();
     await React.act(async () => root.render(reader([])));
     await flush();
-    assert.equal(document.querySelector(".hs-project"), null);
+    assert.equal(document.querySelector(".hs-summary"), null);
     await React.act(async () => root.render(reader(paused)));
     await flush();
-    assert.equal(button("收起")?.getAttribute("aria-expanded"), "true", "reopened after the section had gone");
+    assert.equal(attentionOpen(), "true", "reopened after the section had gone");
     // A further reason on the same Project counts as new as well: a content change, collapsed, then the company changes too.
     await show([source({ syncState: "pending_review", flags: ["remote_changed_after_acceptance"] })]);
-    await click("收起");
+    await toggleAttention();
     await React.act(async () => root.render(element([source({ syncState: "pending_review", flags: ["remote_changed_after_acceptance", "ownership_changed"], revision: 5 })])));
     await flush();
-    assert.equal(button("收起")?.getAttribute("aria-expanded"), "true", "a new review reason on the same Project opens it again");
+    assert.equal(attentionOpen(), "true", "a new review reason on the same Project opens it again");
     // And a Ticket whose task was delivered while the section was closed.
     const open = [link({ projectId: "p1", languageProjectId: "lp-1", syncState: "pending_review", actions: ["diff"] })];
     await show([source()], open);
-    await click("收起");
+    await toggleAttention();
     await React.act(async () => root.render(React.createElement(P.HubSpotProjectLinks, { summary: { ...summary({ actions: ["sync", "bind"], links: open }), projectLinks: [source()] }, project,
       languages: tasks.map(task => task.id === "lp-1" ? { ...task, status: "已交付" } : task), locale: "zh", refresh: noop, accountEmail: "pm@example.test" })));
     await flush();
-    assert.equal(button("收起")?.getAttribute("aria-expanded"), "true", "a delivered task with its ticket still open");
+    assert.equal(attentionOpen(), "true", "a delivered task with its ticket still open");
   });
   it("N02: waiting Tickets of other AIGC projects are counted and never named, and still ask for a person", async () => {
     type PL = import("../lib/hubspot-contract.ts").HubSpotProjectLinkSummary;
@@ -727,51 +786,50 @@ describe("touchpoint D · historical binding", () => {
     const show = (projectLinks: PL[]) => render(element(projectLinks));
     // One Ticket can be named; two more wait and belong to projects other people manage.
     await show([source({ pendingTicketIds: ["970000999"], pendingElsewhere: 2 })]);
-    assert.equal(button("收起")?.getAttribute("aria-expanded"), "true");
+    assert.equal(attentionOpen(), "true");
     assert.match(text(), /有 4 张存量工单，其中 3 张尚未关联。/, "what waits is what is named and what is only counted");
-    assert.match(text(), /尚未关联：#970000999。另有 2 张属于其他 AIGC 项目，不在此显示号码。请先用/);
+    assert.match(text(), /尚未关联：#970000999。另有 2 张属于其他 AIGC 项目，暂不显示工单编号。请在对应语言版本行选择「关联工单」/);
     // Collapsed, the same situation stays collapsed; one more Ticket waiting opens it again, also when it cannot be named.
-    await click("收起");
+    await toggleAttention();
     await React.act(async () => root.render(element([source({ pendingTicketIds: ["970000999"], pendingElsewhere: 2, revision: 3 })])));
     await flush();
-    assert.equal(button("展开工单")?.getAttribute("aria-expanded"), "false", "the same situation stays as the person left it");
+    assert.equal(attentionOpen(), "false", "the same situation stays as the person left it");
     await React.act(async () => root.render(element([source({ pendingTicketIds: ["970000999"], pendingElsewhere: 3, ticketCount: 5, revision: 4 })])));
     await flush();
-    assert.equal(button("收起")?.getAttribute("aria-expanded"), "true", "one more waiting Ticket of another project opens it again");
+    assert.equal(attentionOpen(), "true", "one more waiting Ticket of another project opens it again");
     // None of them can be named: the project is still blocked, and the page still says so by itself.
     await show([source({ pendingElsewhere: 2, ticketCount: 3 })]);
-    assert.equal(button("收起")?.getAttribute("aria-expanded"), "true", "it opens although no Ticket is named");
-    assert.match(text(), /有 3 张存量工单，其中 2 张尚未关联。这 2 张属于其他 AIGC 项目，不在此显示号码。请先用/);
+    assert.equal(attentionOpen(), "true", "it opens although no Ticket is named");
+    assert.match(text(), /有 3 张存量工单，其中 2 张尚未关联。2 张属于其他 AIGC 项目，暂不显示工单编号。请在对应语言版本行选择「关联工单」/);
     assert.doesNotMatch(text(), /尚未关联：/);
     // Without the count the notice is the one of before.
     await show([source({ pendingTicketIds: ["970000999"], ticketCount: 2 })]);
-    assert.match(text(), /其中 1 张尚未关联。尚未关联：#970000999。请先用/);
+    assert.match(text(), /其中 1 张尚未关联。尚未关联：#970000999。请在对应语言版本行选择「关联工单」/);
     assert.doesNotMatch(text(), /其他 AIGC 项目/);
     // Codex review 4: a Ticket whose owner is not settled yet (a create of a project linked many-to-one was sent and knows
     // nothing of its Ticket) is counted too, said as such, and still asks for a person.
     await show([source({ pendingTicketIds: ["970000999"], pendingElsewhere: 1, pendingUnsettled: 2, ticketCount: 5 })]);
-    assert.equal(button("收起")?.getAttribute("aria-expanded"), "true");
-    assert.match(text(), /其中 4 张尚未关联。尚未关联：#970000999。另有 1 张属于其他 AIGC 项目，2 张的归属正在确认（有工单正在创建），不在此显示号码。请先用/);
+    assert.equal(attentionOpen(), "true");
+    assert.match(text(), /其中 4 张尚未关联。尚未关联：#970000999。另有 1 张属于其他 AIGC 项目，2 张工单归属待确认（有工单正在创建），暂不显示工单编号。请在对应语言版本行选择「关联工单」/);
     await show([source({ pendingUnsettled: 2, ticketCount: 3 })]);
-    assert.equal(button("收起")?.getAttribute("aria-expanded"), "true", "it opens although no Ticket is named");
-    assert.match(text(), /其中 2 张尚未关联。这 2 张的归属正在确认（有工单正在创建），暂不显示号码。请先用/);
+    assert.equal(attentionOpen(), "true", "it opens although no Ticket is named");
+    assert.match(text(), /其中 2 张尚未关联。2 张工单归属待确认（有工单正在创建），暂不显示工单编号。请在对应语言版本行选择「关联工单」/);
     await show([source({ pendingElsewhere: 1, pendingUnsettled: 2, ticketCount: 3 })]);
-    assert.match(text(), /其中 3 张尚未关联。其中 1 张属于其他 AIGC 项目，2 张的归属正在确认（有工单正在创建），都不在此显示号码。请先用/);
-    await click("收起");
+    assert.match(text(), /其中 3 张尚未关联。1 张属于其他 AIGC 项目，2 张工单归属待确认（有工单正在创建），暂不显示工单编号。请在对应语言版本行选择「关联工单」/);
+    await toggleAttention();
     await React.act(async () => root.render(element([source({ pendingElsewhere: 1, pendingUnsettled: 3, ticketCount: 4, revision: 5 })])));
     await flush();
-    assert.equal(button("收起")?.getAttribute("aria-expanded"), "true", "one more Ticket whose owner is not settled opens it again");
+    assert.equal(attentionOpen(), "true", "one more Ticket whose owner is not settled opens it again");
   });
   it("looks up before confirming, resets on change and sends the confirmation ticket", async () => {
     routes["POST /api/integrations/hubspot/bind/lookup"] = () => ({ status: 200, body: lookupBody });
     routes["POST /api/integrations/hubspot/bind/confirm"] = () => ({ status: 200, body: { receiptId: "r", linkId: "l", linkRevision: 2, syncState: "history_only" } });
     let refreshed = 0;
     await render(React.createElement(P.HubSpotProjectLinks, { summary: summary({ actions: ["sync", "bind"] }), project, languages: tasks, locale: "en", refresh: () => { refreshed += 1; }, accountEmail: "pm@example.test" }));
-    await click("Link historical HubSpot ticket");
+    await click("Link a whole-project ticket");
     assert.equal(button("Confirm link", dialog()!)!.disabled, true);
     assert.equal(button("Look up", dialog()!)!.disabled, true);
-    assert.equal(dialog()!.querySelectorAll("input[type=radio]").length, 2, "terminated tasks are not offered");
-    await React.act(async () => (dialog()!.querySelector("input[type=radio]") as HTMLInputElement).click());
+    assert.equal(dialog()!.querySelectorAll("input[type=radio]").length, 0, "the entry fixes the scope to the whole project");
     await setValue(dialog()!.querySelector("input[inputmode=numeric]")!, "970009901");
     await click("Look up", dialog()!);
     assert.deepEqual(calls.at(-1)!.body, { projectId: "p1", languageProjectId: null, ticketId: "970009901" });
@@ -805,9 +863,42 @@ describe("touchpoint D · historical binding", () => {
     assert.match(dialog()!.textContent!, /请在 \d{2}:\d{2}（当前时区）前完成确认/);
     assert.doesNotMatch(dialog()!.textContent!, /墓碑|占位|UTC/);
     assertHygiene("bind zh");
-    await render(React.createElement(P.HubSpotBindDialog, { summary: summary({ actions: ["bind"], links: [link({ projectId: "p1", languageProjectId: "lp-1" })] }), project, languages: tasks, locale: "zh", onClose: noop, onDone: noop }));
-    const radios = [...dialog()!.querySelectorAll<HTMLInputElement>("input[type=radio]")];
-    assert.deepEqual(radios.map(radio => radio.disabled), [true, true]);
+    await render(React.createElement(P.HubSpotBindDialog, { summary: summary({ actions: ["bind"], links: [link({ projectId: "p1", languageProjectId: "lp-1" })] }), project, fixedTask: "lp-1", languages: [...tasks, { ...tasks[0], id: "lp-free" }], locale: "zh", onClose: noop, onDone: noop }));
+    // The fixed language is occupied, even if another language is free.
+    assert.equal(dialog()!.querySelectorAll("input[type=radio]").length, 0);
+    assert.match(dialog()!.textContent!, /该项目暂无可关联的范围。/);
+    assert.equal(button("查询核对", dialog()!), undefined);
+    assert.equal(button("确认关联", dialog()!), undefined);
+  });
+  // Louie 2026-12-18: HubSpot Completed while AIGC has not delivered: no link, and the dialog says how to settle each cause.
+  it("explains a completed ticket whose language version is not delivered, with a way out for each cause", async () => {
+    let stage = "mismatch";
+    routes["POST /api/integrations/hubspot/bind/lookup"] = () => stage === "mismatch"
+      ? { status: 409, body: { error: "Completed in HubSpot.", code: "TICKET_STAGE_MISMATCH" } }
+      : { status: 200, body: { ...lookupBody, ticket: { ...lookupBody.ticket, stage: "In Progress" } } };
+    await render(React.createElement(P.HubSpotBindDialog, { summary: { ...summary({ actions: ["bind"], links: [] }), portalId: "4711" }, project, languages: tasks, locale: "zh", fixedTask: "lp-1", onClose: noop, onDone: noop }));
+    await setValue(dialog()!.querySelector("input[inputmode=numeric]")!, "970009901");
+    await click("查询核对", dialog()!);
+    const box = dialog()!.querySelector(".hs-mismatch")!;
+    assert.ok(box, "the mismatch is explained in the dialog");
+    assert.match(box.textContent!, /Winter catalogue · English.*尚未交付.*HubSpot 工单#970009901/);
+    assert.match(box.textContent!, /两边状态不一致，暂不能关联/);
+    assert.match(box.textContent!, /工单误标为已完成.*工单不属于该语言版本.*工作已在平台外交付/);
+    assert.match(box.querySelector<HTMLAnchorElement>("a")!.href, /app\.hubspot\.com\/contacts\/4711\/record\/0-5\/970009901$/);
+    assert.equal(button("确认关联", dialog()!)!.disabled, true, "nothing to confirm");
+    assert.equal(dialog()!.querySelector(".hs-notice.bad"), null, "said once, as guidance, not as an error");
+    assertHygiene("bind mismatch zh");
+    // The PM moved the ticket back to an open stage in HubSpot: looking it up again continues as usual.
+    stage = "fixed";
+    await click("重新查询", box);
+    assert.equal(dialog()!.querySelector(".hs-mismatch"), null);
+    assert.match(dialog()!.textContent!, /Bookbinding/);
+    // Another ticket: the field is cleared and the guidance goes.
+    stage = "mismatch";
+    await click("查询核对", dialog()!);
+    await click("更换工单", dialog()!.querySelector(".hs-mismatch")!);
+    assert.equal(dialog()!.querySelector<HTMLInputElement>("input[inputmode=numeric]")!.value, "");
+    assert.equal(dialog()!.querySelector(".hs-mismatch"), null);
   });
   it("UAT S2-B3/B4: warns at lookup that the task is delivered, and explains a moved ticket on its row", async () => {
     // An open Ticket: a Completed one is linked as history only and needs no closing reminder.
@@ -817,9 +908,9 @@ describe("touchpoint D · historical binding", () => {
     await React.act(async () => (dialog()!.querySelectorAll("input[type=radio]")[1] as HTMLInputElement).click());
     await setValue(dialog()!.querySelector("input[inputmode=numeric]")!, "970009901");
     await click("查询核对", dialog()!);
-    assert.match(dialog()!.textContent!, /该语言任务已交付。绑定后，请在 HubSpot 把这张工单改为已完成。/);
+    assert.match(dialog()!.textContent!, /该语言版本已交付。关联后，请在 HubSpot 中将此工单改为已完成。/);
     await render(React.createElement(P.HubSpotProjectLinks, { summary: summary({ actions: ["sync", "bind"], links: [link({ projectId: "p1", languageProjectId: "lp-1", flags: ["ownership_changed"], subject: null, actions: [] })] }), project, languages: tasks, locale: "zh", refresh: noop, accountEmail: "pm@example.test" }));
-    assert.match(text(), /该工单在 HubSpot 已移到其他项目或公司，内容已隐藏/);
+    assert.match(text(), /该工单在 HubSpot 中已移至其他项目或公司，内容已隐藏/);
     assert.equal(button("核对差异"), undefined, "no diff entry for a moved ticket");
   });
 });
@@ -903,7 +994,7 @@ describe("Gate 4 UI review fixes", () => {
     await click("查询核对", dialog()!);
     await React.act(async () => (dialog()!.querySelector("input[type=checkbox]") as HTMLInputElement).click());
     await new Promise(resolve => setTimeout(resolve, 60));
-    await click("确认绑定", dialog()!);
+    await click("确认关联", dialog()!);
     assert.equal(calls.some(call => call.url.endsWith("/bind/confirm")), false, "an expired check never confirms");
     assert.match(dialog()!.textContent!, /确认时间已过，请重新查询/);
   });
@@ -1043,9 +1134,9 @@ describe("Gate 4 UI review fixes", () => {
 
   it("[#5] the bind entry is shown only to the project's own manager", async () => {
     await render(React.createElement(P.HubSpotProjectLinks, { summary: summary({ actions: ["sync", "bind"] }), project, languages: tasks, locale: "zh", refresh: noop, accountEmail: "other-pm@example.test" }));
-    assert.equal(button("补绑历史 HubSpot 工单"), undefined);
+    assert.equal(button("关联整项目工单"), undefined);
     await render(React.createElement(P.HubSpotProjectLinks, { summary: summary({ actions: ["sync", "bind"] }), project, languages: tasks, locale: "zh", refresh: noop, accountEmail: owner }));
-    assert.ok(button("补绑历史 HubSpot 工单"));
+    assert.ok(button("关联整项目工单"));
   });
 
   it("[#6] reconcile reports zero results and both actions lock double submits", async () => {
@@ -1116,7 +1207,7 @@ describe("Gate 4 UI review fixes", () => {
     // The project page keeps read-only links: no bind entry without a bind action.
     const project = { id: "p1", name: "Aurora", status: "制作中", project_owner_email: "courier@example.test" };
     await render(React.createElement(P.HubSpotProjectLinks, { summary: summary({ mode: "controlled_bidirectional", requestsAccess: false, actions: [], links: [link({ projectId: "p1", actions: [] })] }), project, languages: [], locale: "zh", refresh: noop, accountEmail: "courier@example.test" }));
-    assert.equal(button("补绑历史 HubSpot 工单"), undefined);
+    assert.equal(button("关联整项目工单"), undefined);
     assert.equal(document.querySelectorAll(".hs-link-actions button, .hs-link-actions .row-action").length, 0);
   });
 
@@ -1319,21 +1410,21 @@ describe("plan v3 · completing staged Projects, company review and company sett
     assert.equal(radio("c-fitmi"), null);
     await check(radio("c-harbor"));
     assert.match(text(), /已选：Harbor Dental/);
-    await check(choice(/以后 HubSpot 公司「Harbor Dental Group」的项目也归到这个客户/));
+    await check(choice(/HubSpot 公司「Harbor Dental Group」今后的项目均归属该客户/));
     await setValue(search, "fitmi");
     assert.match(text(), /已选：未选择/);
-    assert.equal(choice(/只用于这个项目/)!.checked, true, "the remember option is cleared with the hidden choice");
+    assert.equal(choice(/仅适用于本项目/)!.checked, true, "the remember option is cleared with the hidden choice");
     await check(radio("c-fitmi"));
-    assert.match(text(), /这个客户已有公司 FITMI Pte Ltd，AIGC 建单仍默认用 FITMI Pte Ltd/);
+    assert.match(text(), /该客户已有公司 FITMI Pte Ltd，AIGC 建单仍默认使用 FITMI Pte Ltd/);
     assert.match(text(), /客户要求交付日HubSpot 未提供/, "both dates are shown side by side");
     const date = dialog()!.querySelector<HTMLInputElement>("input[type=date]")!;
     assert.equal(date.min, "2026-12-09"); assert.equal(date.max, "2028-12-09");
     await setValue(date, "2026-12-28");
-    assert.match(text(), /即将提交：客户 FITMI · 负责销售 Sunny He · 计划交付日 2026-12-28 · 只用于这个项目/);
+    assert.match(text(), /即将提交：客户 FITMI · 负责销售 Sunny He · 计划交付日 2026-12-28 · 仅适用于本项目/);
     await click("提交到 PM 待受理");
     const posted = calls.find(call => call.method === "POST")!;
     assert.deepEqual(posted.body, { revision: 3, client: { mode: "existing", clientId: "c-fitmi" }, plannedDueDate: "2026-12-28" });
-    assert.match(text(), /这个客户的负责销售账号已停用或未指定，请客户管理员更换/);
+    assert.match(text(), /该客户的负责销售账号已停用或未指定，请客户管理员更换/);
     assert.ok(dialog(), "the dialog stays open after a refusal");
     assertHygiene("completion refusal");
   });
@@ -1354,7 +1445,7 @@ describe("plan v3 · completing staged Projects, company review and company sett
     await setValue(selects[1], "Singapore");
     await setValue(selects[2], "Healthcare");
     await setValue(dialog()!.querySelector<HTMLInputElement>("input[type=date]")!, "2026-12-28");
-    await check(choice(/以后 HubSpot 公司/));
+    await check(choice(/今后的项目均归属该客户/));
     assert.match(text(), /即将提交：客户 新建客户「Harbor Dental Group」 · 负责销售 Sunny He/);
     await click("提交到 PM 待受理");
     assert.deepEqual(calls.find(call => call.method === "POST")!.body, { revision: 3, scope: "remember", plannedDueDate: "2026-12-28",
@@ -1366,8 +1457,8 @@ describe("plan v3 · completing staged Projects, company review and company sett
     await render(panel([staged({ intake: { situation: "client", knownClientId: null, salesEmail: null, suggestedSalesEmail: null, needsDue: false, canComplete: true, canRemember: false, shared: true } })], { canCreateCustomer: false }));
     await click("确认客户归属");
     assert.equal(button("新建客户"), undefined, "only customer managers create customers");
-    assert.match(text(), /这家公司由多个个人客户共用，这次选择只用于这个项目/);
-    assert.equal(choice(/以后 HubSpot 公司/), undefined);
+    assert.match(text(), /该公司由多个个人客户共用，本次选择仅适用于本项目/);
+    assert.equal(choice(/今后的项目均归属该客户/), undefined);
   });
 
   it("only asks for the planned date when the customer is already known", async () => {
@@ -1391,13 +1482,13 @@ describe("plan v3 · completing staged Projects, company review and company sett
         intake: { situation: "deseret", knownClientId: "c-fitmi", salesEmail: "sunny@example.test", suggestedSalesEmail: null, needsDue, canComplete: true, canRemember: false, shared: false } })]));
       // The list carries the short tag only; the full check is in the confirmation dialog.
       assert.match(text(), /非系统推送 · 待确认/);
-      assert.doesNotMatch(text(), /请确认非系统已自动推送的书后再提交/);
+      assert.doesNotMatch(text(), /提交前请确认该图书未经系统自动推送/);
       assert.doesNotMatch(text(), /缺少客户映射|未关联 AIGC 客户/, "no contradicting customer labels");
       // The row names the action briefly; the dialog keeps the full title.
       await click("确认归入 Deseret");
       assert.match(dialog()!.textContent ?? "", /^确认归入 Deseret Book/);
       assert.equal(dialog()!.querySelector("input[type=search]"), null, "the customer is fixed, never chosen");
-      assert.match(dialog()!.textContent ?? "", /Deseret 手动建单，请确认非系统已自动推送的书后再提交/);
+      assert.match(dialog()!.textContent ?? "", /Deseret 手动建单：提交前请确认该图书未经系统自动推送/);
       assert.equal(Boolean(dialog()!.querySelector("input[type=date]")), needsDue);
       if (needsDue) await setValue(dialog()!.querySelector<HTMLInputElement>("input[type=date]")!, "2026-12-28");
       await click("提交到 PM 待受理");
@@ -1414,7 +1505,7 @@ describe("plan v3 · completing staged Projects, company review and company sett
       staged({ id: "d", name: "Hold", stage: "On Hold", flags: ["external_hold"], intake: other }),
       staged({ id: "e", name: "Sales", flags: ["missing_owner"], intake: { ...other, situation: "sales", knownClientId: "c-md" } }),
     ]));
-    for (const reason of [/这个客户正在删除，删除完成或撤销后再处理/, /这个项目的工单已按旧方式受理过，不会再生成需求/, /请在 HubSpot 为项目设置主公司/,
+    for (const reason of [/该客户正在删除，请在删除完成或撤销后处理/, /该项目的工单已按原流程受理，不再生成需求/, /请在 HubSpot 为项目设置主公司/,
       /HubSpot 阶段恢复为规划中或执行中后自动处理/, /待客户管理员指定负责销售/]) assert.match(text(), reason);
     // 2026-12-10: every staged row can be set aside; there is still nothing else to press.
     assert.equal(document.querySelectorAll(".hs-staging tbody button:not(.hs-quiet-button)").length, 0);
@@ -1586,7 +1677,7 @@ describe("plan v3 · completing staged Projects, company review and company sett
     await render(panel([ignored], { refresh: () => { refreshed += 1; } }));
     await click(/^已忽略/);
     await click("恢复到待补齐");
-    assert.match(document.querySelector("[role=alert]")!.textContent ?? "", /暂时读不到 HubSpot，没有恢复。请稍后再试。/);
+    assert.match(document.querySelector("[role=alert]")!.textContent ?? "", /暂时无法读取 HubSpot 数据，未能恢复项目。请稍后重试。/);
     assert.equal(refreshed, 0);
     routes["POST /api/integrations/hubspot/project-links/pl1/restore"] = () => ({ status: 200, body: { linkId: "pl1", revision: 5, syncState: "staging", listed: false } });
     await click("恢复到待补齐");
@@ -1625,7 +1716,7 @@ describe("plan v3 · completing staged Projects, company review and company sett
     await setValue(dialog()!.querySelector<HTMLTextAreaElement>("textarea")!, "重复");
     await click("确认忽略");
     assert.deepEqual(posted, { revision: 3, reason: "重复" });
-    assert.match(dialog()!.textContent ?? "", /HubSpot 或本地资料刚变过，请刷新后再试。/);
+    assert.match(dialog()!.textContent ?? "", /HubSpot 或本地资料已变更，请刷新后重试。/);
   });
 
   it("keeps synced shared Projects out of both Project queues", () => {
@@ -1650,11 +1741,11 @@ describe("plan v3 · completing staged Projects, company review and company sett
     await render(React.createElement(React.Fragment, null,
       React.createElement(P.HubSpotIntakePanel, { summary, locale: "zh", refresh: () => {}, queue: { waiting: P.hubspotQueueView(summary)!.waiting, onOpen: () => { opened += 1; } } }),
       React.createElement(P.HubSpotStagedQueue, { summary, clients, locale: "zh", refresh: () => {} })));
-    await click("230 项待补齐 · 去处理");
+    await click("230 项待补齐 · 查看");
     assert.equal(opened, 1);
     assert.equal(document.querySelectorAll(".hs-panel table").length, 0, "the status bar carries no table");
     assert.deepEqual([...document.querySelectorAll(".hs-queue-head .hs-segmented button")].map(item => item.textContent), ["待补齐 230", "已忽略 3"]);
-    assert.match(text(), /这里显示前 2 项，共 230 项。/);
+    assert.match(text(), /此处显示前 2 项，共 230 项。/);
     const rows = [...document.querySelectorAll(".hs-queue-table tbody tr")];
     assert.deepEqual(rows.map(row => row.querySelectorAll(".hs-row-actions > *").length), [2, 2], "main slot + set aside, in every row");
     assert.deepEqual(rows.map(row => row.querySelector(".hs-row-main")!.textContent), ["补齐项目资料", "待 HubSpot 恢复"]);
@@ -1674,7 +1765,7 @@ describe("plan v3 · completing staged Projects, company review and company sett
     assert.doesNotMatch(text(), /Has a customer/);
     // No reminder when nothing waits; sales never get one.
     await render(React.createElement(P.HubSpotIntakePanel, { summary, locale: "zh", refresh: () => {}, queue: { waiting: 0, onOpen: () => {} } }));
-    assert.equal(button(/去处理/), undefined);
+    assert.equal(button(/项待补齐 · 查看/), undefined);
   });
 
   it("keeps the dismiss dialog open and names the refusal when the Project changed meanwhile", async () => {
@@ -1685,7 +1776,7 @@ describe("plan v3 · completing staged Projects, company review and company sett
     await click("确认忽略");
     assert.ok(dialog(), "the dialog stays open");
     assert.match(dialog()!.textContent ?? "", /没有忽略/);
-    assert.match(dialog()!.textContent ?? "", /HubSpot 或本地资料刚变过，请刷新后再试。/);
+    assert.match(dialog()!.textContent ?? "", /HubSpot 或本地资料已变更，请刷新后重试。/);
   });
 
   const review = (patch: Partial<NonNullable<PL["companyReview"]>> = {}) => ({ fromCompanyId: "24019977001", toCompanyId: "24019977010", fromCompanyName: null, toCompanyName: null, toKind: "customer" as const,
@@ -1696,16 +1787,16 @@ describe("plan v3 · completing staged Projects, company review and company sett
       companyReview: review({ accepted: true, actions: ["restore_hubspot"] }) });
     await render(React.createElement(P.HubSpotProjectLinks, { summary: panelSummary([link]), project: { id: "p1", project_owner_email: "pm@example.test" }, languages: [], clients,
       locale: "zh", refresh: () => {}, accountEmail: "pm@example.test" }));
-    assert.match(text(), /属于另一个客户「MDLand」/);
+    assert.match(text(), /属于另一客户「MDLand」/);
     assert.match(text(), /项目已受理，暂不支持转到其他客户，请联系管理员/);
     assert.equal(button(/已核对/), undefined, "no generic acknowledge for a company change");
     assert.equal(button(/改归/), undefined);
-    await click("改回 HubSpot");
+    await click("恢复原公司");
     assert.equal(calls.length, 0, "nothing is written before the confirmation");
-    assert.match(text(), /将把 HubSpot 项目的主公司从「HubSpot 公司 #24019977010」改回「HubSpot 公司 #24019977001」/);
-    await click("确认改回 HubSpot");
+    assert.match(text(), /将把 HubSpot 项目的主公司从「HubSpot 公司 #24019977010」恢复为「HubSpot 公司 #24019977001」/);
+    await click("确认恢复原公司");
     assert.deepEqual(calls[0].body, { revision: 3, action: "restore_hubspot" });
-    assert.match(text(), /已改回 HubSpot，下一次同步确认后自动恢复/);
+    assert.match(text(), /已在 HubSpot 中恢复原公司，下次同步确认后将自动恢复同步/);
   });
 
   it("same-customer changes continue after review; a pending request moves to a chosen customer", async () => {
@@ -1716,7 +1807,7 @@ describe("plan v3 · completing staged Projects, company review and company sett
       state: P.hubspotAcceptance(panelSummary([target]), { id: "r1", creation_mode: "hubspot_intake", status: "submitted" }, [["en-US"]], [], "zh"),
       acknowledge: { refresh: () => {}, clients, salesOwners, canCreateCustomer: false } });
     await render(accept(link));
-    assert.match(text(), /两家公司都属于 FITMI/);
+    assert.match(text(), /两家公司均属于 FITMI/);
     // 2026-12-09 UI pass: under review the card shows the review only — no withheld "unknown" facts and no duplicate gate banner.
     assert.match(text(), /公司待核对/);
     assert.doesNotMatch(text(), /阶段未知|未填写，受理时核定|公司核对后才能受理/);
@@ -1726,7 +1817,7 @@ describe("plan v3 · completing staged Projects, company review and company sett
 
     calls = [];
     await render(accept({ ...link, companyReview: review({ toKind: "none", toClientId: null }) } as PL));
-    assert.match(text(), /这家公司没有固定的 AIGC 客户/);
+    assert.match(text(), /该公司未对应固定的 AIGC 客户/);
     await click("改归客户…");
     assert.equal(button("改归所选客户")!.disabled, true);
     await check(radio("c-md"));
@@ -1743,9 +1834,9 @@ describe("plan v3 · completing staged Projects, company review and company sett
   });
 
   it("maps refusals to business wording", () => {
-    assert.match(P.hubspotIntakeErrorText("zh", { status: 409, message: "x", code: "HUBSPOT_CONFLICT" }), /HubSpot 或本地资料刚变过，请刷新后再试/);
+    assert.match(P.hubspotIntakeErrorText("zh", { status: 409, message: "x", code: "HUBSPOT_CONFLICT" }), /HubSpot 或本地资料已变更，请刷新后重试/);
     assert.match(P.hubspotIntakeErrorText("zh", { status: 409, message: "x", code: "CUSTOMER_DUPLICATE" }), /已有同名客户/);
-    assert.match(P.hubspotIntakeErrorText("en", { status: 409, message: "The HubSpot Project cannot go to the PM pool yet: customer_locked, external_hold.", code: "HUBSPOT_INTAKE_BLOCKED" }), /being deleted.*on hold/);
+    assert.match(P.hubspotIntakeErrorText("en", { status: 409, message: "The HubSpot Project cannot go to the PM pool yet: customer_locked, external_hold.", code: "HUBSPOT_INTAKE_BLOCKED" }), /cannot receive projects while deletion is in progress.*on hold/);
     assert.doesNotMatch(P.hubspotIntakeErrorText("zh", { status: 409, message: "x", code: "HUBSPOT_CONFLICT" }), /工单/);
   });
 

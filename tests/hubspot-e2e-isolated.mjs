@@ -11,6 +11,9 @@ await withHubSpotHarness(async h=>{
  // A historical ticket has no intake; binding must cross both permission and scope gates.
  const history=syntheticTicket('910000002');history.properties.hs_pipeline_stage='4243065539';h.fake.tickets.set(history.id,history);
  await insertInto(h.db,'projects',{id:'hs-history-project',client_id:'hs-client',name:'Aurora archive',project_owner_email:email('pm'),sales_email:email('sales'),status:'制作中',revision:1});
+ // 2026-12-18: a ticket completed in HubSpot links only to work delivered in AIGC.
+ await insertInto(h.db,'project_videos',{id:'hs-history-video',project_id:'hs-history-project',video_code:'V1',name:'Archive film'});
+ await insertInto(h.db,'language_projects',{id:'hs-history-task',project_id:'hs-history-project',video_id:'hs-history-video',language:'English',language_code:'en-US',status:'已交付',editor_email:email('editor'),reviewer_email:email('qc'),revision:1});
  h.step('historical binding scope confirmation');
  const bind={projectId:'hs-history-project',languageProjectId:null,ticketId:history.id};
  for(const role of ['sales','outsider','editor','qc','admin'])assert.equal((await actors[role].send('/api/integrations/hubspot/bind/lookup',bind)).status,403);

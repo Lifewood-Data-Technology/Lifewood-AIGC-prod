@@ -89,8 +89,8 @@
 .app-shell .data-list .editor-task-filters :is(.editor-filter-field, .editor-status-filter) > span { flex: none; font-size: 13px; white-space: nowrap; }
 .app-shell .data-list .editor-task-filters .editor-select-trigger { min-width: 0; }
 .app-shell .data-list .production-task-table { min-width: 1100px; }
-.app-shell .data-list .pm-project-table { min-width: 1120px; }
-.app-shell .data-list .pm-project-table td:nth-child(8) { white-space: nowrap; }
+.app-shell .data-list .pm-project-table { min-width: 1000px; }
+.app-shell .data-list .pm-project-table td:nth-child(6) { white-space: nowrap; }
 .app-shell .data-list-scroll .pm-task-table { min-width: 1020px; }
 .app-shell .data-list .team-work-note { padding: 0 18px 12px; margin: 0; }
 .app-shell .data-list .team-table-wrap caption { padding: 10px 14px; text-align: left; font-size: 13px; }

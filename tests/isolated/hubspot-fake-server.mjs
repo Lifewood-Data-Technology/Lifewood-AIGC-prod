@@ -68,12 +68,12 @@ export async function startFakeServices() {
   let attempt=null;
   try {
    const url=new URL(req.url,'http://localhost');let bytes=Buffer.alloc(0);
-   // A write whose body never arrives whole was still sent. Reading the body is the only point where requests interleave:
-   // from here to the answer a request runs alone, so the count taken after it tells exactly whether its route recorded it.
+   // A write whose body never arrives whole was still sent. The CRM may hold a write after reading the body.
+   // Track this request's write independently of other requests released while it waits.
    const sent=url.pathname.startsWith('/hubspot/')&&isWrite(req.method,url.pathname.slice('/hubspot'.length))?{method:req.method,path:url.pathname.slice('/hubspot'.length)}:null;
    try{for await(const chunk of req){bytes=Buffer.concat([bytes,chunk]);if(bytes.length>32*1024*1024)throw Error('Fixture body too large');}}
    catch(error){if(sent)writes.push({...sent,outcome:'refused'});throw error;}
-   if(sent)attempt={...sent,recorded:writes.length};
+   if(sent)attempt={...sent,recorded:false};
    const json=()=>JSON.parse(bytes.toString()||'{}');
    const reply=(value,status=200)=>{res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(value));};
    if(url.pathname==='/storage/command') {const {command,input}=json();calls.push({kind:'storage',command});return reply(storage(command,input));}
@@ -90,7 +90,7 @@ export async function startFakeServices() {
    const path=url.pathname.slice('/hubspot'.length), method=req.method;
    const call={kind:'hubspot',method,path,search:url.search};
    calls.push(call);
-   if(await crm.handle({method,path,url,json,req,res}))return;
+   if(await crm.handle({method,path,url,json,req,res,onRecord:()=>{if(attempt)attempt.recorded=true;}}))return;
    if(method==='GET'&&path==='/account-info/v3/details')return reply({portalId:700});
    if(method==='POST'&&path==='/crm/v3/objects/tickets/search') {
     // The pipeline, the change window, the order and the page size the transport asks for are all honoured.
@@ -122,12 +122,14 @@ export async function startFakeServices() {
    if(!['GET','HEAD'].includes(method)){writes.push({method,path});return reply({category:'UNEXPECTED_WRITE'},500);}
    return reply({category:'NOT_FOUND'},404);
   } catch(error) {
-   if(attempt&&writes.length===attempt.recorded)writes.push({method:attempt.method,path:attempt.path,outcome:'refused'});
+   if(attempt&&!attempt.recorded)writes.push({method:attempt.method,path:attempt.path,outcome:'refused'});
    if(res.headersSent)return res.end();
    res.writeHead(error.status||500,{'content-type':'application/json'});res.end(JSON.stringify({error:'Fixture contract rejected'}));
   }
  });
  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
  return {origin:`http://127.0.0.1:${server.address().port}`,tickets,writes,calls,objects,crm,setFault(value){fault=value;if(value===null)unreadable=null;},
+  // Pause each write before applying it. Await either arrival independently, including races where only one may send.
+  holdCloseRace(){return {create:crm.holdNext('ticket.create','before'),patch:crm.holdNext('project.patch','before')};},
   async close(){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}};
 }

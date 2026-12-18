@@ -4,11 +4,11 @@ import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { hubspotSql as sql } from "../db/hubspot-sql.ts";
 import { readHubSpotDeliveryProof } from "../db/hubspot-delivery.ts";
 import type { HubSpotProject } from "../db/hubspot-project.ts";
-import { canCloseHubSpotStage, hashHubSpotProperties, hubspotLanguageForCode, hubspotProjectStageName, hubspotPropertyNames, hubspotStageName } from "../lib/hubspot-contract.ts";
+import { hubspotStageIds, canCloseHubSpotStage, hashHubSpotProperties, hubspotLanguageForCode, hubspotProjectStageName, hubspotPropertyNames, hubspotStageName } from "../lib/hubspot-contract.ts";
 import { hubspotProjectSql as psql } from "../db/hubspot-project-sql.ts";
 import { hubspotProjectScope, scopeUnavailable } from "../db/hubspot-project-scope.ts";
 import { pendingProjectTickets } from "../db/hubspot-project.ts";
-import { compareHubSpotStartDate,enqueueHubSpotStartDate,enqueueHubSpotCompletion,enqueueHubSpotNote,validTicketUpdate } from "../db/hubspot-integration.ts";
+import { localReworkEcho,workflowEcho,sameTicketProperties,enqueueTicketRework,ticketRework,matchesRework,projectStopsTicketCreation,compareHubSpotStartDate,enqueueHubSpotStartDate,enqueueHubSpotCompletion,enqueueHubSpotNote,validTicketUpdate } from "../db/hubspot-integration.ts";
 import { advanceHubSpotHead,companyForClient,companyForLink,featureEnabled,sharedProjectOnHold,isTaskOrigin,outboundCompanyFor,writeScopeAllows,calendarDay,changedInputs,completionProperties,dateInstant,hsAudit,hsConnection,hsNow,hsRows,hsWrite,lockTicketAliases,one,operationAllowed,ownedConnection,persistTicketAliases,requestSnapshot,resumeQueuedJobsAfterReview,safeTicket,ticketIds,updateHubSpotLink,validHubSpotId,type HubSpotCompletion,type HubSpotConfig,type HubSpotDatabase,type HubSpotTicket } from "../db/hubspot-integration.ts";
 
 export interface HubSpotTransport {
@@ -23,7 +23,7 @@ export interface HubSpotTransport {
   findNoteReceipt?(ticketId:string,receiptId:string,signal:AbortSignal):Promise<string[]>;
   /** D-SYNC-1 §9.3: Project search window and single-Project read with Primary company and Ticket associations. */
   projectPage?(input:{windowStart:number;upper:number;after:string|null},signal:AbortSignal):Promise<{ids:string[];after:string|null}>;
-  readProject?(id:string,signal:AbortSignal):Promise<HubSpotProject>;
+  readProject?(id:string,signal:AbortSignal,purpose?:"close"):Promise<HubSpotProject>;
   /** D-SYNC-1 §9.11 Project writes: unique-key lookup, Deseret creation and completion. */
   findProjectByAigcId?(aigcProjectId:string,signal:AbortSignal):Promise<HubSpotProject[]>;
   prepareProjectCreate?(signal:AbortSignal):Promise<void>;
@@ -50,13 +50,19 @@ export function sameTicketScope(a:HubSpotTicket,b:HubSpotTicket) {
   return a.id===b.id && a.portalId===b.portalId && a.archived===b.archived && a.primaryCompanyId===b.primaryCompanyId &&
     JSON.stringify(ticketIds(a).sort())===JSON.stringify(ticketIds(b).sort());
 }
-const dateFields=new Set(["actual_completion_date","acceptance_date","aigc_start_date"]);
+const dateFields=new Set(["actual_completion_date","acceptance_date","aigc_start_date","rework_completion_date"]);
 function sameValue(key:string,actual:string|null|undefined,expected:string) {
+  if(key==="rework_reason" && actual) return actual.split(";").sort().join(";")===expected.split(";").sort().join(";");
   return dateFields.has(key) ? Number.isFinite(dateInstant(actual)) && dateInstant(actual)===dateInstant(expected) : actual===expected;
+}
+function closingFields(before:HubSpotTicket,proof:HubSpotCompletion):Record<string,string> {
+  const fields:Record<string,string>=completionProperties(proof);
+  if(before.properties.acceptance_status==="Accepted") delete fields.acceptance_status;
+  return fields;
 }
 export function provesCompletion(before:HubSpotTicket,after:HubSpotTicket,proof:HubSpotCompletion,config:HubSpotConfig,dispatched:number) {
   if(!sameTicketScope(before,after) || after.archived || !config.integrationSourceId) return false;
-  return provesWrite(before,after,completionProperties(proof),config,dispatched);
+  return provesWrite(before,after,closingFields(before,proof),config,dispatched);
 }
 function sameUpdateScope(before:HubSpotTicket,after:HubSpotTicket) {
   return before.properties.aigc_origin_key===after.properties.aigc_origin_key &&
@@ -66,11 +72,25 @@ export function provesWrite(before:HubSpotTicket,after:HubSpotTicket,expected:Re
   if(!sameTicketScope(before,after) || after.archived || !config.integrationSourceId) return false;
   const history=after.propertiesWithHistory;
   if(!Object.keys(expected).length || Object.keys(expected).some(key=>!hubspotPropertyNames.some(name=>name===key))) return false;
+  if("rework_count" in expected && !sameUpdateScope(before,after)) return false;
   if(Object.hasOwn(expected,"aigc_start_date") && (!sameUpdateScope(before,after) || before.properties.aigc_start_date)) return false;
   const baseTime=dateInstant(before.properties.hs_lastmodifieddate),end=dateInstant(after.properties.hs_lastmodifieddate);
   if(!history || !Number.isFinite(baseTime) || !Number.isFinite(end) || end<dispatched || end<=baseTime) return false;
   for(const key of [...hubspotPropertyNames,"hs_merged_object_ids"]) {
     const old=before.properties[key],now=after.properties[key],written=Object.hasOwn(expected,key);
+    // A pre-upgrade dispatch had no baseline for these fields. A later edit still
+    // invalidates the receipt, just as it does for every other unwritten property.
+    if(!written && (key==="rework_count" || key==="rework_completion_date") &&
+      !Object.hasOwn(before.properties,"rework_count") && !Object.hasOwn(before.properties,"rework_completion_date")) {
+      if(history[key]?.some(e=>!(dateInstant(e.timestamp)<=baseTime))) return false;
+      continue;
+    }
+    // HubSpot sets this flag once on entry. All fields we sent, especially the
+    // stage and integration source, still require the normal history proof.
+    if(key==="aigc_rework_required" && old!=="true" && now==="true" &&
+      ((expected.hs_pipeline_stage===hubspotStageIds.Rework && "rework_count" in expected) ||
+        (before.properties.hs_pipeline_stage===hubspotStageIds.Rework &&
+          (expected.hs_pipeline_stage===hubspotStageIds["Client Review"] || expected.hs_pipeline_stage===hubspotStageIds.Completed)))) continue;
     if(written ? !sameValue(key,now,expected[key]) : Object.hasOwn(before.properties,key)!==Object.hasOwn(after.properties,key) || old!==now) return false;
     const records=history[key];
     // Require history for all fields we wrote and all keys defining the object's business scope.
@@ -123,6 +143,9 @@ export async function taskTicket(c:PoolConnection,config:HubSpotConfig,link:RowD
   if(sharedProjectLinkId && (!scope || scope.bindingModel!=="shared" || scope.projectLink.id!==sharedProjectLinkId))
     return {blocked:"CREATE_TASK_UNAVAILABLE"};
   if(scope===false) return {blocked:"CREATE_PROJECT_UNLINKED"};
+  // Under the same Project lock as /close, in the transaction that records P42.
+  if(scope && (projectStopsTicketCreation(scope.projectLink) || hubspotProjectStageName(live?.properties.hs_pipeline_stage)==="Completed"))
+    return {blocked:"CREATE_TASK_UNAVAILABLE"};
   if(scope?.bindingModel==="shared") {
     const ledger=scope.projectLink,companyId=ledger.confirmed_company_id;
     const stage=hubspotProjectStageName(live?.properties.hs_pipeline_stage);
@@ -225,11 +248,11 @@ async function occupiedElsewhere(c:PoolConnection,link:RowDataPacket,ticket:HubS
   }
   return false;
 }
-async function recordEcho(c:PoolConnection,link:RowDataPacket,ticket:HubSpotTicket) {
+async function recordEcho(c:PoolConnection,link:RowDataPacket,ticket:HubSpotTicket,rework=false) {
   const hash=Buffer.from(await hashHubSpotProperties(ticket.properties),"hex"),ids=ticketIds(ticket);
   await persistTicketAliases(c,link.connection_id,link.id,ids,await hsRows(c,sql.A03,link.id));
   await updateHubSpotLink(c,link,{external_object_id:ticket.id,hs_merged_object_ids:JSON.stringify(ids.slice(1)),
-    inbound_sync_hash:hash,last_outbound_hash:hash,remote_modified_ms:dateInstant(ticket.properties.hs_lastmodifieddate),raw_snapshot_json:JSON.stringify(safeTicket(ticket))});
+    inbound_sync_hash:hash,last_outbound_hash:hash,remote_modified_ms:dateInstant(ticket.properties.hs_lastmodifieddate),raw_snapshot_json:JSON.stringify({...safeTicket(ticket),...(rework && ticket.properties.hs_pipeline_stage===hubspotStageIds.Rework?{localRework:true}:{})})});
 }
 async function pendingWriteReview(c:PoolConnection,link:RowDataPacket,code:string,remote?:HubSpotTicket) {
   const previous=link.conflict_snapshot_json?JSON.parse(link.conflict_snapshot_json):{};
@@ -319,6 +342,23 @@ export async function enqueueHubSpotStartDates({db,config}:HubSpotWorkerOptions,
   }
 }
 
+const reworkCursor=new WeakMap<HubSpotDatabase,string>();
+export async function enqueueHubSpotReworks({db,config}:HubSpotWorkerOptions,owner:string) {
+  if(!config.ticketUpdateEnabled || !config.reworkWriteEnabled) return;
+  const next=await db.transaction(async c=>{
+    const {conn}=await ownedConnection(c,config,owner);
+    if(conn.mode!=="controlled_bidirectional") return;
+    const links=await hsRows(c,`SELECT o.id FROM hubspot_object_links o
+      WHERE o.connection_id=? AND o.id>? AND o.sync_state='synced' AND o.external_object_id IS NOT NULL
+        AND o.head_sequence_no IS NULL AND EXISTS (SELECT 1 FROM language_projects lp
+          JOIN feedback f ON f.language_project_id=lp.id WHERE lp.project_id=o.project_id
+          AND (o.language_project_id IS NULL OR lp.id=o.language_project_id) AND f.rework_number IS NOT NULL)
+      ORDER BY o.id LIMIT 20`,conn.id,reworkCursor.get(db)??"");
+    for(const {id} of links) await enqueueTicketRework(c,conn,config,id);
+    return links.length===20?links[19].id:"";
+  });
+  reworkCursor.set(db,next??"");
+}
 export async function dispatchHubSpotHead(options:HubSpotWorkerOptions,owner:string) {
   const {db,config,transport}=options,token=randomUUID();
   const claimed=await db.transaction(async c=>{
@@ -330,7 +370,7 @@ export async function dispatchHubSpotHead(options:HubSpotWorkerOptions,owner:str
     if(!sharedCreate && !writeScopeAllows(config,link?.project_id) && candidate.dispatched_ms==null) {await hsWrite(c,psql.P45,now+900000,candidate.sequence_no,now);return {done:true as const}}
     // Many-to-one Spec §12: with its switch off, a write not yet sent waits where it is (no review is opened, nothing is
     // sent) and goes on by itself when the switch is back. A write already sent is still reconciled below.
-    if((!featureEnabled(config,String(candidate.operation)) || (sharedCreate && !config.sharedTicketEnabled)) && candidate.dispatched_ms==null) {await hsWrite(c,psql.P78,now+900000,"FEATURE_DISABLED",candidate.sequence_no,now);return {done:true as const}}
+    if((!featureEnabled(config,String(candidate.operation)) || (candidate.operation==="update" && JSON.parse(candidate.payload_json)?.rework && !config.reworkWriteEnabled) || (sharedCreate && !config.sharedTicketEnabled)) && candidate.dispatched_ms==null) {await hsWrite(c,psql.P78,now+900000,"FEATURE_DISABLED",candidate.sequence_no,now);return {done:true as const}}
     // Many-to-one Spec §5: while a shared HubSpot Project waits for a person or is paused, unsent writes to the Tickets of its
     // linked projects wait too, the same recoverable way. Checked again under lock before anything is sent.
     if(candidate.dispatched_ms==null && await sharedProjectOnHold(c,link)) {await hsWrite(c,psql.P78,now+900000,"PROJECT_ON_HOLD",candidate.sequence_no,now);return {done:true as const}}
@@ -344,7 +384,8 @@ export async function dispatchHubSpotHead(options:HubSpotWorkerOptions,owner:str
   const {job,link}=claimed,payload=JSON.parse(job.payload_json),op=job.operation as string;
   const sharedId=op==="create" && isTaskOrigin(link) ? payload.sharedProjectLinkId as string|undefined : undefined;
   // A malformed update must not cause even a preflight request. Withdraw it under the claim's lease below.
-  const invalidUpdate=op==="update" && (!transport.update || !validTicketUpdate(payload?.properties) || !payload.before?.properties);
+  const rework=op==="update" && payload?.rework===true;
+  const invalidUpdate=op==="update" && (rework!==Object.hasOwn(payload?.properties??{},"rework_count") || !transport.update || !validTicketUpdate(payload?.properties) || !payload.before?.properties);
   let before:HubSpotTicket|undefined,created:HubSpotTicket|undefined,lookupMatch=false,liveProject:HubSpotProject|undefined;
   let readError=false,projectOverflow=false;
   try {
@@ -387,7 +428,7 @@ export async function dispatchHubSpotHead(options:HubSpotWorkerOptions,owner:str
       if(state==="superseded") await advanceHubSpotHead(c,l);
       if(state==="superseded" && op==="update") {
         one(await hsWrite(c,sql.J15,j.sequence_no,l.id));
-        deferStart(db,l.id,now);
+        if(!rework) deferStart(db,l.id,now);
       }
       if(state==="blocked") {
         const enterReview=!["paused_scope_mismatch","paused_recycled","history_only","staging"].includes(l.sync_state);
@@ -415,12 +456,14 @@ export async function dispatchHubSpotHead(options:HubSpotWorkerOptions,owner:str
     if(sharedId && (!writeScopeAllows(config,l.project_id) || !(await liveScope(c,l)) ||
       (readError && !(await hsRows(c,psql.P104,conn.id,l.project_id,l.language_project_id,sharedId,l.id)).length)))
       return withdraw("CREATE_TASK_UNAVAILABLE");
-    if(!operationAllowed(config,conn,l,op) || Number(j.expected_revision)!==Number(l.revision) || (!sharedId && !(await liveScope(c,l)))) return stop("blocked","LOCAL_SCOPE_CHANGED");
+    if(!operationAllowed(config,conn,l,op,rework) || Number(j.expected_revision)!==Number(l.revision) || (!sharedId && !(await liveScope(c,l)))) return stop("blocked","LOCAL_SCOPE_CHANGED");
     if(op==="update") {
       if(invalidUpdate || j.payload_json!==job.payload_json || j.operation!==op || l.project_id!==payload.projectId ||
         l.language_project_id!==payload.languageProjectId || l.external_object_id!==link.external_object_id) return stop("superseded","UPDATE_WITHDRAWN");
-      const [task]=await hsRows(c,psql.P29,l.language_project_id,l.project_id);
-      if(task?.production_start_date!==payload.properties.aigc_start_date.slice(0,10)) return stop("superseded","UPDATE_WITHDRAWN");
+      if(!rework) {
+        const [task]=await hsRows(c,psql.P29,l.language_project_id,l.project_id);
+        if(task?.production_start_date!==payload.properties.aigc_start_date.slice(0,10)) return stop("superseded","UPDATE_WITHDRAWN");
+      }
     }
     if(readError) return stop(Number(j.attempts)>=8?"blocked":"retry","PREFLIGHT_READ_FAILED");
     let properties:Record<string,string>={};
@@ -468,8 +511,16 @@ export async function dispatchHubSpotHead(options:HubSpotWorkerOptions,owner:str
     } else {
       if(!before || !(await assertRemoteIdentity(c,conn,l,before,config))) return stop("blocked","REMOTE_SCOPE_CHANGED");
       const prior=payload.before as HubSpotTicket;
-      const unchanged=sameTicketScope(prior,before) && prior.properties.hs_lastmodifieddate===before.properties.hs_lastmodifieddate && await hashHubSpotProperties(prior.properties)===await hashHubSpotProperties(before.properties);
-      if(op==="update") {
+      const local=JSON.parse(l.raw_snapshot_json) as HubSpotTicket;
+      const unchanged=sameTicketScope(prior,before) && ((prior.properties.hs_lastmodifieddate===before.properties.hs_lastmodifieddate &&
+        await sameTicketProperties(prior,before)) || (local.localRework && await workflowEcho(local,before)));
+      if(rework) {
+        if(!unchanged || !sameUpdateScope(prior,before) || (before.properties.hs_pipeline_stage===hubspotStageIds.Rework && !localReworkEcho(local,before)))
+          return stop("superseded","REMOTE_STAGE_CHANGED");
+        const desired=await ticketRework(c,config,l);
+        if(!desired || !validTicketUpdate(desired) || await matchesRework(before,desired)) return stop("superseded","UPDATE_WITHDRAWN");
+        properties=desired;
+      } else if(op==="update") {
         const existing=compareHubSpotStartDate(before.properties.aigc_start_date,payload.properties.aigc_start_date.slice(0,10));
         if(existing!=="empty") return stop("superseded",existing==="same"?"START_DATE_ALREADY_SET":"START_DATE_DIFFERS");
         if(!unchanged || !sameUpdateScope(prior,before)) return stop("superseded","REMOTE_STAGE_CHANGED");
@@ -482,9 +533,19 @@ export async function dispatchHubSpotHead(options:HubSpotWorkerOptions,owner:str
           if(!completedMatches(before,proof) || !sameTicketScope(prior,before)) return stop("blocked","COMPLETED_CONFLICT");
           return stop("superseded","ALREADY_COMPLETED");
         }
-        if(!unchanged || !canCloseHubSpotStage(before.properties.hs_pipeline_stage??"")) return stop("blocked","REMOTE_STAGE_CHANGED");
-        properties=completionProperties(proof);
+        const ownReturn=localReworkEcho(local,before) && (await ticketRework(c,config,l))?.rework_status==="Rework Completed";
+        if(!unchanged || (!canCloseHubSpotStage(before.properties.hs_pipeline_stage) && !ownReturn)) return stop("blocked","REMOTE_STAGE_CHANGED");
+        properties=closingFields(before,proof);
       } else if(op!=="note" || !unchanged || !transport.note || !/^[a-f\d-]{36}$/i.test(payload.receiptId)) return stop("blocked","NOTE_UNAVAILABLE");
+      // Reconciliation must prove the actual dispatch, including a workflow change
+      // discovered at preflight or several rounds completed while writes were frozen.
+      const upgraded=(op==="patch" || op==="update") && ["rework_count","rework_completion_date"].some(key=>
+        !Object.hasOwn(prior.properties,key) && Object.hasOwn(before.properties,key));
+      if(rework || upgraded || (op==="patch" && local.localRework)) {
+        job.payload_json=JSON.stringify({...payload,before:safeTicket(before),...(rework?{properties}:{})});
+        if(job.payload_json!==j.payload_json) one(await hsWrite(c,`UPDATE hubspot_sync_jobs SET payload_json=?
+          WHERE sequence_no=? AND lease_owner=? AND dispatched_ms IS NULL AND state='running'`,job.payload_json,j.sequence_no,token));
+      }
     }
     // A task Ticket dispatch records its exact target with the marker, so reconciliation checks where it was sent.
     if(op==="create" && isTaskOrigin(l)) one(await hsWrite(c,psql.P42,now,l.external_object_id,JSON.stringify({companyId:primaryCompanyId,externalProjectId:projectExternalId}),j.sequence_no,token,now));
@@ -511,10 +572,16 @@ export async function dispatchHubSpotHead(options:HubSpotWorkerOptions,owner:str
     const conn=await hsConnection(c,config),now=await hsNow(c),[l]=await hsRows(c,sql.L02,link.id),[j]=await hsRows(c,sql.J02,link.id,job.idempotency_key);
     if(!l || !j || j.lease_owner!==token || j.state!=="running" || Number(j.lease_until_ms)<=now || Number(j.dispatched_ms)!==decision.at) return;
     if(rejected && confirmedRejection(rejected)) {
-      const state=rejected.status===429?"retry":"blocked",code="HTTP_"+rejected.status;
+      // Delivery may have queued behind a dispatched preview. A confirmed rate
+      // limit clears the marker, so the preview is now safe to supersede.
+      const delivered=rework && rejected.status===429 && (await hsRows(c,`SELECT sequence_no FROM hubspot_sync_jobs
+        WHERE link_id=? AND sequence_no>? AND operation='patch' AND idempotency_key LIKE 'deliver:%'
+        AND state IN ('pending','retry') AND dispatched_ms IS NULL LIMIT 1 FOR UPDATE`,l.id,j.sequence_no)).length>0;
+      const state=delivered?"superseded":rejected.status===429?"retry":"blocked",code="HTTP_"+rejected.status;
       const out=await hsWrite(c,sql.J13,state,code,retryAt(now,j.attempts,rejected.retryAfter),j.sequence_no,token,now,decision.at);
       if(out.affectedRows) {
         await hsAudit(c,"hubspot.write_rejected",String(j.sequence_no),JSON.stringify({dispatchedMs:decision.at,status:rejected.status,code:rejected.code,correlationId:rejected.correlationId}),new Date(now).toISOString());
+        if(delivered) return advanceHubSpotHead(c,l);
         if(state==="blocked") {
           if(op==="update") return advanceHubSpotHead(c,l);
           await pendingWriteReview(c,l,code,before);
@@ -531,7 +598,7 @@ export async function dispatchHubSpotHead(options:HubSpotWorkerOptions,owner:str
     if(applied && observed && op==="create" && (await occupiedElsewhere(c,l,observed,j.sequence_no) || !(await liveScope(c,l)))) applied=false;
     const code=applied?"APPLIED_VERIFIED":op==="patch"?"PATCH_READBACK":"REMOTE_OUTCOME_UNKNOWN";
     one(await hsWrite(c,sql.J05,applied?"applied":"uncertain",code,validHubSpotId(resultId)?resultId:null,now,j.sequence_no,token,now));
-    if(applied && observed) await recordEcho(c,l,observed);
+    if(applied && observed) await recordEcho(c,l,observed,rework);
     const held=applied && observed && op==="create" ? await holdCompletedClaim(c,l,observed) : false;
     if(applied) {
       await advanceHubSpotHead(c,l,held || undefined);
@@ -635,7 +702,7 @@ export async function reconcileLink(options:HubSpotWorkerOptions,linkId:string,a
       ? (await hsRows(c,sql.J10,l.id)).find(row=>String(row.sequence_no)===String(job!.sequence_no)) : undefined;
     const changed=await hsWrite(c,sql.J11,"applied",remoteId,"APPLIED_RECONCILED",job!.sequence_no,l.id,job!.dispatched_ms,job!.result_code);
     if(!changed.affectedRows) return {reconciled:0};
-    if(observed) await recordEcho(c,l,observed);
+    if(observed) await recordEcho(c,l,observed,job!.operation==="update" && payload.rework===true);
     const held=observed && job!.operation==="create" ? await holdCompletedClaim(c,l,observed) : false;
     const [fresh]=await hsRows(c,sql.L02,l.id);
     const flags:string[]=JSON.parse(fresh.intake_flags_json);

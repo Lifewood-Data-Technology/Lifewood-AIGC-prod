@@ -116,6 +116,14 @@ const suite=mode=>withHubSpotHarness(async h=>{
  const projectsNamed=name=>h.rows('SELECT id FROM projects WHERE name=? AND deleted_at IS NULL',[name]);
  const bindingOf=async projectId=>(await h.rows('SELECT b.auto_ticket,l.external_project_id FROM hubspot_project_bindings b JOIN hubspot_project_links l ON l.id=b.project_link_id WHERE b.project_id=?',[projectId]))[0]??null;
  const listRow=(page,name)=>page.locator('.pm-project-table tbody tr',{hasText:name});
+ const editProject=async(page,name)=>{
+  await listRow(page,name).getByRole('button',{name:'更多',exact:true}).click();
+  await page.getByRole('menuitem',{name:'编辑项目',exact:true}).click();
+ };
+ const showMoreFilters=async page=>{
+  const toggle=page.getByRole('button',{name:/^更多筛选/});
+  if(await toggle.getAttribute('aria-expanded')!=='true')await toggle.click();
+ };
  /** Run an action and wait until the page confirms it with exactly this sentence: a confirmation shown before does not count. */
  const saying=async(page,text,action)=>{const before=(await page.evaluate(()=>window.__said)).length;await action();
   try{await eventually(async()=>(await page.evaluate(()=>window.__said)).slice(before).includes(text),'confirmation',45000);}
@@ -133,10 +141,11 @@ const suite=mode=>withHubSpotHarness(async h=>{
    await saying(pm,'项目已创建。',()=>fill(pm,'Aurora before the switch'));
    await listRow(pm,'Aurora before the switch').waitFor();
    assert.equal(await listRow(pm,'Aurora before the switch').locator('.pm-hubspot-line').innerText(),'未关联 HubSpot','The list still says whether a project is linked');
+   await showMoreFilters(pm);
    assert.equal(await pm.locator('select[aria-label="所属 HubSpot 项目筛选"]').count(),1,'The HubSpot filter stays');
-   assert.match(await pm.locator('input[aria-label="搜索项目"]').getAttribute('placeholder'),/HubSpot 项目/);
+   assert.match(await pm.locator('input[aria-label="搜索项目"]').getAttribute('title'),/HubSpot 项目/);
    assert.equal(await pm.locator('.pm-list-sections').getByRole('button',{name:/HubSpot 项目/}).count(),1,'The HubSpot Projects section stays, to read');
-   await listRow(pm,'Aurora before the switch').getByRole('button',{name:'编辑',exact:true}).click();
+   await editProject(pm,'Aurora before the switch');
    await pm.locator('dialog.pm-modal[open]').waitFor();
    assert.equal(await pm.locator('dialog.pm-modal[open] .hs-pl-field').count(),0,'No HubSpot field in the edit form');
    await pm.locator('dialog.pm-modal[open]').getByRole('button',{name:'取消'}).click();
@@ -334,7 +343,7 @@ const suite=mode=>withHubSpotHarness(async h=>{
   const [two]=await projectsNamed('Aurora linked two');
   assert.ok(two,'The project was kept');
   assert.equal(await bindingOf(two.id),null);
-  assert.match(await alert.innerText(),/暂时读取不到 HubSpot，项目尚未关联。请稍后重新关联。/);
+  assert.match(await alert.innerText(),/暂时无法读取 HubSpot 数据，项目尚未关联。请稍后重新关联。/);
   assert.doesNotMatch(await alert.innerText(),/unavailable/i);
   await shot(pm,'7a-07-link-failed');
   refuse=false;
@@ -361,14 +370,14 @@ const suite=mode=>withHubSpotHarness(async h=>{
   await form(pm).waitFor({state:'detached',timeout:90000});
   freeFailed();
   await told.waitFor({timeout:30000});
-  assert.equal(await told.innerText(),'项目已创建，但尚未关联到 HubSpot 项目。暂时读取不到 HubSpot，项目尚未关联。请稍后重新关联。可在项目列表点「编辑」重新关联。');
+  assert.equal(await told.innerText(),'项目已创建，但尚未关联到 HubSpot 项目。暂时无法读取 HubSpot 数据，项目尚未关联。请稍后重新关联。可在项目列表中选择「更多 → 编辑项目」重新关联。');
   const [toldProject]=await projectsNamed('Aurora told by the page');
   assert.ok(toldProject,'The project was kept');
   assert.equal(await bindingOf(toldProject.id),null);
   await shot(pm,'7a-07a-link-failed-told-by-page');
   await pm.unroute('**/api/platform*');await pm.unroute('**'+api+'/*/bindings');
   await pm.locator('.operation-dialog[open]').getByRole('button').first().click();
-  await listRow(pm,'Aurora told by the page').getByRole('button',{name:'编辑',exact:true}).click();
+  await editProject(pm,'Aurora told by the page');
   const retry=pm.locator('dialog.pm-modal[open]');
   await picker(retry).click();await options(retry).filter({hasText:'Aurora package B'}).click();
   assert.equal(await retry.locator('.hs-pl-check input').last().isChecked(),true,'A project without language versions starts with automatic Tickets on');
@@ -431,6 +440,7 @@ const suite=mode=>withHubSpotHarness(async h=>{
   await eventually(async()=>await rows().count()===4,'search by HubSpot Project name');
   await shot(pm,'7a-08-list-search-by-hubspot-name');
   await pm.locator('input[aria-label="搜索项目"]').fill('');
+  await showMoreFilters(pm);
   const filter=pm.locator('select[aria-label="所属 HubSpot 项目筛选"]');
   await filter.selectOption('hubspot:unlinked',{force:true});
   await eventually(async()=>await rows().count()===1,'filter: not linked');
@@ -444,7 +454,7 @@ const suite=mode=>withHubSpotHarness(async h=>{
 
   h.step('link from the edit form');
   const [third]=await projectsNamed('Aurora not linked');
-  await listRow(pm,'Aurora not linked').getByRole('button',{name:'编辑',exact:true}).click();
+  await editProject(pm,'Aurora not linked');
   const edit=pm.locator('dialog.pm-modal[open]');
   await edit.waitFor();
   await picker(edit).click();
@@ -466,7 +476,7 @@ const suite=mode=>withHubSpotHarness(async h=>{
   await edit.waitFor({state:'detached'});
   assert.equal(dialogs.length,quiet,'Dropping a first link after ticking its boxes asks nothing about unsaved changes');
   assert.equal(await bindingOf(third.id),null,'Nothing was linked');
-  await listRow(pm,'Aurora not linked').getByRole('button',{name:'编辑',exact:true}).click();
+  await editProject(pm,'Aurora not linked');
   await edit.waitFor();
   await picker(edit).click();
   await options(edit).filter({hasText:'Borealis launch'}).click();
@@ -510,19 +520,19 @@ const suite=mode=>withHubSpotHarness(async h=>{
   await shot(pm,'7a-12-link-not-known');
   assert.equal(await attemptOf(unknownProject.id),'open','The server keeps the attempt nobody could answer for');
   // Said once through the page, naming the AIGC project only (D05).
-  await saying(pm,'项目「Aurora link not known」已创建，关联结果未确认。请在项目列表点该项目的「编辑」，再点「重新核对」。',
+  await saying(pm,'项目「Aurora link not known」已创建，关联结果未确认。请在项目列表中选择「更多 → 编辑项目 → 重新核对」。',
    ()=>form(pm).getByRole('button',{name:'关闭项目表单'}).click());
   letSync();await pm.unroute('**/api/sync*');
   await nav(pm,'/?view=projects');
   cut=false;
-  await listRow(pm,'Aurora link not known').getByRole('button',{name:'编辑',exact:true}).click();
+  await editProject(pm,'Aurora link not known');
   const settleForm=pm.locator('dialog.pm-modal[open]');
   await settleForm.getByText('上次关联到 HubSpot 项目「Aurora package B」的结果尚未确认。请先点击「重新核对」。').waitFor({timeout:30000});
   assert.equal(await picker(settleForm).count(),0,'Nothing else can be chosen before it is settled');
   await shot(pm,'7a-13-settle-after-reload');
   const revisionBefore=await revisionOf();
   await settleForm.getByRole('button',{name:'重新核对'}).click();
-  await settleForm.getByText('已核对：尚未关联到 HubSpot 项目「Aurora package B」，未应答的那次请求已作废。').waitFor({timeout:30000});
+  await settleForm.getByText('已核对：尚未关联到 HubSpot 项目「Aurora package B」，此前未收到响应的关联请求已作废。').waitFor({timeout:30000});
   await picker(settleForm).waitFor();
   assert.equal(await bindingOf(unknownProject.id),null);
   assert.equal(await attemptOf(unknownProject.id),'voided','The attempt is voided: its link can no longer be written');
@@ -534,16 +544,16 @@ const suite=mode=>withHubSpotHarness(async h=>{
   await settleForm.locator('[role="alert"]').getByText(/暂时无法确认是否已关联到 HubSpot 项目「Aurora package B」。请点击「重新核对」。/).waitFor({timeout:30000});
   assert.equal(await attemptOf(unknownProject.id),'open');
   // Closed while it is not known: said once, naming the AIGC project only (D05).
-  await saying(pm,'项目「Aurora link not known」的关联结果未确认。请在项目列表点该项目的「编辑」，再点「重新核对」。',()=>settleForm.getByRole('button',{name:'取消'}).click());
+  await saying(pm,'项目「Aurora link not known」的关联结果尚未确认。请在项目列表中选择「更多 → 编辑项目 → 重新核对」。',()=>settleForm.getByRole('button',{name:'取消'}).click());
   await settleForm.waitFor({state:'detached'});
   await nav(pm,'/?view=projects');
   cut=false;
-  await listRow(pm,'Aurora link not known').getByRole('button',{name:'编辑',exact:true}).click();
+  await editProject(pm,'Aurora link not known');
   await settleForm.getByText('上次关联到 HubSpot 项目「Aurora package B」的结果尚未确认。请先点击「重新核对」。').waitFor({timeout:30000});
   assert.equal(await picker(settleForm).count(),0,'From the edit form too, nothing else is chosen before it is settled');
   const revisionAgain=await revisionOf();
   await settleForm.getByRole('button',{name:'重新核对'}).click();
-  await settleForm.getByText('已核对：尚未关联到 HubSpot 项目「Aurora package B」，未应答的那次请求已作废。').waitFor({timeout:30000});
+  await settleForm.getByText('已核对：尚未关联到 HubSpot 项目「Aurora package B」，此前未收到响应的关联请求已作废。').waitFor({timeout:30000});
   assert.equal(await bindingOf(unknownProject.id),null);
   assert.equal(await attemptOf(unknownProject.id),'voided');
   assert.equal(await revisionOf(),revisionAgain);
@@ -560,7 +570,7 @@ const suite=mode=>withHubSpotHarness(async h=>{
   const reads=url=>url.pathname===api+'/operations';
   await pm.route(reads,route=>failRead && route.request().method()==='GET'
    ? route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:'Busy.',code:'HUBSPOT_BUSY'})}) : route.continue());
-  await listRow(pm,'Aurora link not known').getByRole('button',{name:'编辑',exact:true}).click();
+  await editProject(pm,'Aurora link not known');
   await settleForm.getByText('未能读取本项目的 HubSpot 关联情况，暂时不能关联。').waitFor({timeout:30000});
   assert.equal(await picker(settleForm).count(),0,'Nothing to choose before the server is read');
   await shot(pm,'7a-19-edit-read-failed');
@@ -577,8 +587,8 @@ const suite=mode=>withHubSpotHarness(async h=>{
   const openedMs=Math.max(Number(latest)+1,Date.now());
   await h.db.execute("INSERT INTO hubspot_link_operations(operation_id,project_id,project_link_id,connection_id,actor_email,project_count,projects_digest,state,opened_ms,expires_ms) VALUES (?,?,?,?,?,1,?,'open',?,?)",
    ['uat-other-'+randomUUID(),unknownProject.id,heldRow.id,conn.id,email('pm2'),'0'.repeat(64),openedMs,openedMs+600000]);
-  await listRow(pm,'Aurora link not known').getByRole('button',{name:'编辑',exact:true}).click();
-  await settleForm.getByText(/本项目有一次关联还没有结果，请在 \d{2}:\d{2} 之后再试。/).waitFor({timeout:30000});
+  await editProject(pm,'Aurora link not known');
+  await settleForm.getByText(/本项目有一次关联尚未返回结果，请于 \d{2}:\d{2} 之后重试。/).waitFor({timeout:30000});
   assert.equal(await picker(settleForm).count(),0,'Nothing to choose while another account\'s attempt holds the project');
   assert.doesNotMatch(await settleForm.locator('.hs-pl-field').innerText(),/Aurora package B|930000001/,'Another account\'s HubSpot Project is not named');
   await shot(pm,'7a-20-edit-other-account-attempt');
@@ -702,7 +712,7 @@ const suite=mode=>withHubSpotHarness(async h=>{
   const panel7b=detail.getByRole('tabpanel');
   // R6.5: the other PM's project is named once, under "other managers", read only and without a link; its Tickets stay hidden.
   const scope7b=panel7b.locator('.hs-scope-seg');
-  assert.match(await scope7b.innerText(),/我负责\s*\d+[\s\S]*其他负责人\s*1/,'Mine and the other managers\' projects apart');
+  assert.match(await scope7b.innerText(),/我负责\s*4[\s\S]*其他负责人\s*1/,'Mine and the other managers\' projects apart');
   assert.doesNotMatch(await detail.innerText(),/另有 1 个项目由其他项目经理负责|Aurora second PM/,'Not shown until asked for');
   await scope7b.getByRole('button',{name:/其他负责人/}).click();
   const otherRow7b=panel7b.locator('tr',{hasText:'Aurora second PM'});
@@ -711,9 +721,14 @@ const suite=mode=>withHubSpotHarness(async h=>{
   assert.equal(await otherRow7b.locator('button, input, a').count(),0,'No actions or link on it');
   await scope7b.getByRole('button',{name:/我负责/}).click();
   assert.equal(await panel7b.locator('.hs-expand-btn').count(),0,'No third layer: the project\'s own page has its Tickets');
-  await tabs7b.getByRole('tab',{name:/^待处理工单/}).click();
+  await tabs7b.getByRole('tab',{name:/^工单/}).click();
   await panel7b.getByRole('button',{name:/^关联前已有/}).click();
-  assert.match(await panel7b.innerText(),/本期不处理/,'The Tickets made before the first link are left alone');
+  const baselineRows=panel7b.locator('tbody tr');
+  assert.equal(await baselineRows.count(),handMade.length);
+  for(const row of await baselineRows.all()){
+   // Louie 2026-12-18: a completed one is offered too; the dialog checks it against the language version.
+   assert.equal(await row.getByRole('button',{name:'关联',exact:true}).count(),1);
+  }
   await tabs7b.getByRole('tab',{name:/^关联项目/}).click();
   assert.equal(await detail.getByRole('button',{name:/结项/}).count(),0,'No close-out here: that is round 8');
   await shot(pm,'7b-02-detail');

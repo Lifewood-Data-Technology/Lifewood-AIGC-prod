@@ -91,9 +91,19 @@ async function bindState(c:PoolConnection,actor:Actor,scope:BindScope,ticket:Hub
   const released=new Set((JSON.parse(String(projectLink?.released_ticket_ids || "[]")) as unknown[]).map(String));
   if(projectLink?.binding_model==="shared") {
     const flags:string[]=JSON.parse(String(projectLink.intake_flags_json || "[]"));
-    const baseline:string[]=JSON.parse(String(projectLink.baseline_ticket_ids || "[]"));
     if(projectLink.sync_state!=="synced" || flags.includes(hubspotTicketOverflowFlag) || flags.includes("ownership_changed") ||
-      ids.some(id=>baseline.includes(id)) || (await c.execute<RowDataPacket[]>(psql.P102,[connection.id]))[0].length) throw conflict();
+      (await c.execute<RowDataPacket[]>(psql.P102,[connection.id]))[0].length) throw conflict();
+    // 2026-12-18 (Louie): a Ticket the Project had before its first link is bound by hand like an added one.
+  }
+  // 2026-12-18 (Louie): a Ticket Completed in HubSpot is linked (as history) only when AIGC has finished the same work:
+  // the language version, or every language version of a whole-project link, is delivered or archived. Otherwise HubSpot
+  // would say done while the work goes on, and a later rework could not be written to a history link.
+  if(remote.stage==="Completed") {
+    const [rows]=scope.languageProjectId
+      ? await c.execute<RowDataPacket[]>("SELECT status FROM language_projects WHERE id=? AND project_id=?",[scope.languageProjectId,project.id])
+      : await c.execute<RowDataPacket[]>("SELECT status FROM language_projects WHERE project_id=? AND status<>'已终止'",[project.id]);
+    if(!rows.length || rows.some(row=>!["已交付","已归档"].includes(String(row.status))))
+      throw new PublicError("This Ticket is completed in HubSpot, but the work is not delivered in AIGC.",409,"TICKET_STAGE_MISMATCH");
   }
   const creating=await openCreateTickets(c,String(connection.id));
   for(const id of ids) if(released.has(id) || creating.has(id) || (await c.execute<RowDataPacket[]>(psql.P43,[id]))[0].length) throw conflict();

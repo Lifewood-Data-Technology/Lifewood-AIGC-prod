@@ -11,6 +11,8 @@ export interface HubSpotProject {
   id:string;portalId:string;archived:boolean;properties:Record<string,string|null>;primaryCompanyId:string|null;ticketIds:string[];
   /** Display name of an unmapped Primary company (plan v2 §6); never hashed and never used to authorize. */
   primaryCompanyName?:string|null;
+  /** Live batch results for close previews only, never part of the Project snapshot or hash. */
+  ticketStages?:Record<string,string>;
   /** Deals associated with type 1238; undefined when not read. */
   dealIds?:string[];
   propertiesWithHistory?:Record<string,HubSpotHistoryEntry[]>;

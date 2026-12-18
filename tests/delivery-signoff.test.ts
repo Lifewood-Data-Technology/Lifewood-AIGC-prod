@@ -4,6 +4,7 @@ import {initialDirectory} from "../db/admin-directory-store";
 import {runWorkflowAction} from "../db/backend";
 import {PublicError} from "../lib/security-controls";
 import {env} from "../runtime/node-environment";
+import type {DatabaseStatement} from "../db/database";
 import {contractDatabase} from "./support/contract-database";
 
 const operations = [
@@ -130,3 +131,52 @@ for (const operation of operations) {
     assert.equal(db.count("language_projects", "revision=3"), 1);
   });
 }
+
+test("PM counts a feedback once, preserves deliveries, validates reasons and serializes assignments",async t=>{
+  const {db,submit}=fixture(t,operations[1]);
+  db.sqlite.exec("UPDATE language_projects SET editor_email='editor'");
+  db.insert("deliveries",{id:"original",project_id:"P",language_project_id:"T",notes:"old"});
+  await submit("sales");
+  const resolve=(reworkReasons:string,outcome="assign_revision")=>runWorkflowAction("pm","project.customer_feedback.resolve",{
+    feedbackId:String(db.sqlite.prepare("SELECT id FROM feedback WHERE status='Pending PM review'").get()?.id),outcome,reworkReasons});
+  for(const value of ["","Unknown","Other;Bad","Other;"]) await assert.rejects(resolve(value),{status:422});
+  await resolve("","request_details");
+  assert.equal(db.count("feedback","rework_number IS NOT NULL"),0);
+  await submit("sales","5");
+  // Match the MySQL adapter's per-batch lock on this single SQLite connection.
+  const batch=db.batch.bind(db);
+  let tail=Promise.resolve();
+  db.batch=<T>(statements:DatabaseStatement[])=>{
+    const pending=tail.then(()=>batch<T>(statements));
+    tail=pending.then(()=>{},()=>{});
+    return pending;
+  };
+  const attempts=await Promise.allSettled([resolve("Other;Quality Issue"),resolve("Other;Quality Issue")]);
+  assert.equal(attempts.filter(x=>x.status==="fulfilled").length,1);
+  assert.equal(attempts.find(x=>x.status==="rejected")?.reason.status,409);
+  assert.match(attempts.find(x=>x.status==="rejected")?.reason.message,/feedback/i);
+  assert.equal(db.count("feedback","rework_number=1 AND rework_reasons='Quality Issue;Other' AND rework_confirmed_email='pm' AND rework_confirmed_at IS NOT NULL AND rework_completed_at IS NULL AND summary='Customer notes'"),1);
+  assert.equal(db.count("notifications","type='customer_revision'"),1);
+  const {completePreviewRework,qualityReviewTransition}=await import("../db/deseret-quality-review");
+  const rejected=await qualityReviewTransition(db,"P","T","v2",false);
+  await db.batch(completePreviewRework(db,"T",rejected.nextStatus,"2026-12-18T00:00:00Z"));
+  assert.equal(db.count("feedback","rework_number IS NOT NULL"),1);
+  assert.equal(db.count("feedback","rework_completed_at IS NOT NULL"),0);
+  for(const status of ["质检驳回","制作中","待客户预览"]) {
+    await db.batch(completePreviewRework(db,"T",status,"2026-12-18T00:00:00Z"));
+    assert.equal(db.count("feedback","rework_completed_at IS NOT NULL"),Number(status==="待客户预览"));
+  }
+  db.sqlite.exec("UPDATE language_projects SET status='待客户预览'; UPDATE project_files SET status='qc_approved'; UPDATE aigc_files SET status='qc_approved'");
+  await submit("sales","7");
+  await resolve("Other");
+  assert.equal(db.count("feedback","rework_number=2 AND rework_completed_at IS NULL"),1);
+  assert.equal(db.count("deliveries","id='original' AND notes='old'"),1);
+});
+
+test("PM resolution rejects stale displayed revision even if feedback is still pending",async t=>{
+  const {db,submit}=fixture(t,operations[1]);
+  await submit("sales");
+  const feedbackId=String(db.sqlite.prepare("SELECT id FROM feedback").get()!.id);
+  await assert.rejects(runWorkflowAction("pm","project.customer_feedback.resolve",{feedbackId,expectedRevision:"3",outcome:"request_details"}),{status:409,code:"STALE_RECORD"});
+  assert.equal(db.count("feedback","status='Pending PM review'"),1);
+});

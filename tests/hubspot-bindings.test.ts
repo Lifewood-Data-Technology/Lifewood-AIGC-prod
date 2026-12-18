@@ -1954,3 +1954,18 @@ test("N02 (review 6): a Ticket another project owns is not taken for a create's 
     ...merged(),tickets:[ticket("41","p8",{language_project_id:null,external_object_id:"9041"}),merged().tickets![1]]});
   assert.deepEqual(await releaseExistingTickets(pm,"O",{revision:3},f.db),{linkId:"O",revision:4,released:["9041","9006"]});
 });
+
+test("only linked PMs see manual close, the last binding stays while its PATCH is in flight",async()=>{
+  const link=shared(),f=fakeDb({links:[link],bindings:[binding("p1")],projects:[local("p1")]});
+  const d=deps(f,project(),{manualCloseEnabled:true});
+  assert.equal((await hubspotProjectDetail(pm,"L",deps(f))).manualClose,undefined);
+  assert.equal((await hubspotProjectDetail(stranger,"L",d)).manualClose,undefined);
+  assert.deepEqual((await hubspotProjectDetail(pm,"L",d)).manualClose,{state:"ready"});
+  Object.assign(link,{op:"project_complete",op_state:"running",op_dispatched_ms:9,complete_requested_by:"pm@example.test",complete_request_json:"{}"});
+  assert.equal((await hubspotProjectDetail(pm,"L",d)).manualClose?.state,"processing");
+  await assert.rejects(unbindProject(pm,"L","p1",{revision:3},d),{code:"HUBSPOT_UNBIND_OPEN_WRITES"});
+  Object.assign(link,{op_state:"blocked",op_dispatched_ms:null,op_result_code:"REMOTE_STAGE_CHANGED"});
+  assert.deepEqual((await hubspotProjectDetail(pm,"L",d)).manualClose,{state:"blocked",reason:"REMOTE_STAGE_CHANGED"});
+  Object.assign(link,{origin:"aigc_origin",binding_model:"exclusive",project_id:"p1"});
+  assert.equal((await hubspotProjectDetail(pm,"L",d)).manualClose,undefined);
+});

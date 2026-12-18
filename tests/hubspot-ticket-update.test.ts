@@ -52,6 +52,11 @@ function harness(start:string|null=null) {
     if(s===psql.P06 || s===psql.P72) return rows(ledger);
     if(s.startsWith("SELECT email FROM accounts")) return rows({email:"sales"});
     if(s.startsWith("SELECT lp.id,lp.status")) return rows({id:"task",status:"已交付",signed_at:"2026-12-15T08:00:00Z",locked:0});
+    if(s.startsWith("UPDATE hubspot_sync_jobs SET state='superseded',result_code='DELIVERED'")) {
+      assert.match(s,/idempotency_key LIKE 'rework:%'/);
+      assert.ok(!String(head().idempotency_key).startsWith("rework:"));
+      return ok(0);
+    }
     if(s===sql.J01) {
       jobs.push({sequence_no:++seq,link_id:a[0],idempotency_key:a[1],operation:a[2],payload_json:String(a[3]),expected_revision:a[4],next_ms:Number(a[5]),state:"pending",attempts:0,dispatched_ms:null});
       return [{insertId:seq,affectedRows:1}];

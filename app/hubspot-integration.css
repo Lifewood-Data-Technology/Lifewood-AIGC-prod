@@ -111,6 +111,8 @@ td .hs-link-actions .row-action, .hs-link-actions .row-action { min-height: 30px
 /* dialogs */
 .app-shell .modal-card.hs-dialog:has(> .dialog-scroll-body), .modal-card.hs-dialog:has(> .dialog-scroll-body) { --dialog-width: 680px; --dialog-height: 640px; }
 .app-shell .modal-card.hs-dialog.mid:has(> .dialog-scroll-body), .modal-card.hs-dialog.mid:has(> .dialog-scroll-body) { --dialog-width: 760px; --dialog-height: 720px; }
+/* 2026-12-18: a dialog that only says there is nothing to do keeps to the size of what it says. */
+.app-shell .modal-card.hs-dialog.compact:has(> .dialog-scroll-body), .modal-card.hs-dialog.compact:has(> .dialog-scroll-body) { --dialog-width: 560px; --dialog-height: 300px; }
 .app-shell .modal-card.hs-dialog.wide:has(> .dialog-scroll-body), .modal-card.hs-dialog.wide:has(> .dialog-scroll-body) { --dialog-width: 900px; --dialog-height: 760px; }
 .hs-dialog > header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
 .hs-dialog > header h2 { margin: 0; font-size: 20px; }
@@ -605,6 +607,8 @@ fieldset.hs-step { gap: 10px; }
 .hs-ledger-meta-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
 .hs-meta-sep { width: 1px; height: 14px; background: var(--line); flex: none; }
 .hs-sync-stamp { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.hs-sync-now { font-size: 12px; white-space: nowrap; min-height: 32px; }
+.hs-sync-now:disabled { color: var(--muted); cursor: progress; }
 
 /* Modern pill toggle switch (keeps native input[role=switch] focus & a11y) */
 .hs-switch-control { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-size: 13px; color: var(--muted);
@@ -863,3 +867,77 @@ fieldset.hs-step { gap: 10px; }
 .hs-link-head > span { color: var(--muted); font-size: 13px; }
 .hs-ledger-option .hs-check > span { display: grid; gap: 2px; }
 .hs-option-meta { color: var(--muted); font-size: 12px; }
+
+/* Manual project close stays secondary to linking, including in the wrapping header. */
+.hs-detail-top > .hs-inline { min-width: 0; max-width: 100%; flex-flow: row wrap; align-items: center; }
+.hs-detail-top > .hs-inline > .hs-close-action { width: auto; flex: none; }
+.hs-detail-hero .secondary-button.hs-close-action { color: var(--warn); border-color: color-mix(in srgb,var(--warn) 50%,var(--line)); }
+.hs-detail-hero .secondary-button.hs-close-action:hover { background: var(--warn-soft); }
+.hs-close-reason, .hs-close-progress { max-width: 32ch; font-size: 13px; color: var(--warn); overflow-wrap: anywhere; }
+.hs-close-progress .pm-link { margin-inline-start: 8px; }
+.hs-manual-close .hs-dialog-body { font-size: 14px; line-height: 1.55; }
+.hs-manual-close :is(ul,p), .hs-close-facts, .hs-close-facts dd { margin: 0; }
+.hs-manual-close ul { padding-inline-start: 18px; }
+.hs-manual-close li + li { margin-top: 4px; }
+.hs-close-facts > div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; padding-block: 7px; border-bottom: 1px solid var(--line); }
+.hs-close-facts dt { color: var(--muted); }
+.hs-close-facts dd { font-weight: 600; font-variant-numeric: tabular-nums; }
+.hs-manual-close .hs-field { display: grid; gap: 5px; min-width: 0; }
+.hs-manual-close .hs-field :is(textarea,input) { min-width: 0; max-width: 100%; }
+.hs-manual-close .hs-field [role=alert] { color: var(--bad); }
+.hs-manual-close .primary-button.hs-close-confirm { background: #93460c; color: white; }
+
+/* 2026-12-18 (Louie, layout B): the HubSpot line in the project summary, the Ticket of each language version,
+   the bind dialog's side-by-side check; layout A: the stage select on the HubSpot list; the close dialog table. */
+.hs-summary { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.hs-summary-label { color: var(--muted); font-size: 13px; }
+.hs-summary .hs-project-name { color: var(--text); font-weight: 700; }
+:is(.hs-summary, .hs-task-ticket, .hs-summary-whole) .hs-ext-num { color: var(--accent); font-weight: 600; text-decoration: none; }
+:is(.hs-summary, .hs-task-ticket, .hs-summary-whole) .hs-ext-num:hover { text-decoration: underline; text-underline-offset: 2px; }
+.hs-summary-whole { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; }
+.hs-summary-attention { display: inline-flex; align-items: center; min-height: 26px; padding: 0 10px; border: 0; border-radius: 999px; background: var(--warn-soft); color: var(--warn); font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; }
+.hs-summary-attention:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.hs-summary .hs-summary-open { min-height: 0; padding: 0; font-size: 13px; }
+.hs-attention { order: 99; flex-basis: 100%; display: grid; gap: 10px; padding-top: 12px; border-top: 1px dashed var(--line); }
+.hs-task-ticket { display: grid; justify-items: start; gap: 4px; }
+.hs-task-ticket small { font-size: 12.5px; }
+.hs-task-none { color: var(--faint); font-size: 13px; }
+.hs-task-bind { min-height: 30px; padding: 0 12px; font-size: 13px; }
+.hs-compare { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; }
+.hs-compare-side { display: grid; align-content: start; gap: 4px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.hs-compare-side.is-remote { border-color: var(--accent); }
+.hs-compare-side small { color: var(--muted); }
+.hs-compare-side span { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; color: var(--muted); font-size: 13px; }
+.hs-foot-note { order: -1; }
+.hs-stage-select { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; white-space: nowrap; }
+.hs-stage-select select { min-height: 36px; padding: 0 30px 0 10px; border: 1px solid var(--line); border-radius: 8px; background-color: var(--surface); color: var(--text); font: inherit; font-size: 14px; }
+.hs-ready-toggle { font-size: 13px; white-space: nowrap; }
+.hs-count-pill.warn { background: var(--warn-soft); color: var(--warn); border-color: transparent; margin-left: 4px; }
+.hs-dialog-sub { display: block; margin-top: 2px; color: var(--muted); font-size: 13px; font-weight: 400; }
+.hs-close-table { width: 100%; border-collapse: collapse; border: 1px solid var(--line-soft); font-size: 14px; }
+.hs-close-table th { padding: 8px 12px; background: var(--surface-2); color: var(--muted); font-size: 12.5px; font-weight: 600; text-align: left; }
+.hs-close-table td { padding: 10px 12px; border-top: 1px solid var(--line-soft); }
+.hs-close-table td small { color: var(--muted); font-size: 12.5px; }
+.hs-close-table .hs-col-num { text-align: right; }
+.hs-close-line { margin: 0; color: var(--muted); font-size: 13px; }
+.hs-close-effect { margin: 0; padding: 10px 12px; border-radius: 8px; background: var(--accent-soft); color: var(--accent); font-size: 13px; }
+.hs-close-form { display: grid; grid-template-columns: minmax(0, 200px) minmax(0, 1fr); gap: 12px; align-items: start; }
+@media (max-width: 640px) { .hs-compare, .hs-close-form { grid-template-columns: minmax(0, 1fr); } }
+/* 2026-12-18 (Louie): a Completed Ticket whose work AIGC has not delivered: the comparison and the three ways to settle it. */
+.hs-mismatch { display: grid; gap: 12px; }
+.hs-mismatch-paths { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.hs-mismatch-paths li { display: grid; gap: 4px; padding: 10px 12px; border: 1px solid var(--line-soft); border-radius: 8px; background: var(--surface); }
+.hs-mismatch-paths li > span { color: var(--muted); font-size: 13px; }
+.hs-mismatch-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.hs-mismatch-actions :is(a, button) { display: inline-flex; align-items: center; justify-content: center; min-height: 32px; padding: 0 12px; font-size: 13px; line-height: 1; text-decoration: none; }
+.hs-task-subject { display: block; max-width: 15rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.hs-mismatch .hs-compare-side .hs-mismatch-state { color: var(--warn); font-weight: 600; }
+.hs-mismatch .hs-compare-side.is-remote { border-color: var(--line); }
+/* 2026-12-18 (Louie): the ticket tables say which ticket a row is and where it goes. */
+.hs-ticket-table .hs-ticket-cell { min-width: 14rem; max-width: 22rem; }
+.hs-ticket-table .hs-ticket-id { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+.hs-ticket-table .hs-ticket-sub { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-weight: 400; }
+.hs-ticket-table td { vertical-align: middle; }
+.hs-ticket-table td.hs-num { white-space: nowrap; }
+.hs-suggest { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 6px; }
+.hs-suggest small { padding: 1px 6px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-size: 12px; font-weight: 600; }

@@ -21,7 +21,7 @@ function fixture(mode="readonly_poll") {
   const scope={shared:null as Row|null,locks:0,conflictAt:0};
   const project={id:"p",project_owner_email:actor.email,client_id:"client",revision:1,sales_email:"sales@example.test",status:"制作中"};
   const client={id:"client",owner_email:"sales@example.test",revision:1};
-  const state={links:[] as Row[],aliases:[] as Row[],logs:[] as Row[],receipts:[] as Row[],readCount:0,granted:true,locked:false,disabled:false,taskStatus:"待分配",subject:"Title",tombstones:new Map<string,string>(),history:[] as string[],pending:false,failT03:"",merged:"99",stage:"4243065539",language:"",due:"",owner:"",projectLink:null as Row|null,held:[] as string[]};
+  const state={links:[] as Row[],aliases:[] as Row[],logs:[] as Row[],receipts:[] as Row[],readCount:0,granted:true,locked:false,disabled:false,taskStatus:"已交付",subject:"Title",tombstones:new Map<string,string>(),history:[] as string[],pending:false,failT03:"",merged:"99",stage:"4243065539",language:"",due:"",owner:"",projectLink:null as Row|null,held:[] as string[]};
   const access=async (query:string,args:unknown[]=[])=>{
     if(query.startsWith("SELECT 1 AS ok WHERE")) return [state.granted?[{ok:1}]:[]];
     if(query===sql.C01) return [[{id:"conn",portal_id:"1",pipeline_id:"22",revision:1,mode,lease_owner:null}]];
@@ -73,7 +73,7 @@ function fixture(mode="readonly_poll") {
     if(query===psql.P102) return [scope.shared?.unsettled?[{sequence_no:1}]:[]];
     // Round 7A review 3 (N02): no create of a project linked many-to-one is being confirmed here.
     if(query===psql.P113) return [[]];
-    if(query.startsWith("SELECT status FROM language_projects")) return [[{status:"制作中"}]];
+    if(query.startsWith("SELECT status FROM language_projects")) return [[{status:state.taskStatus}]];
     if(query.startsWith("SELECT language_code FROM language_projects")) return [["en","zh"].includes(String(args[0])) && args[1]==="p"?[{language_code:args[0]==="en"?"en-US":"zh-CN"}]:[]];
     throw Error("Unexpected SQL in binding scope test");
   };
@@ -102,12 +102,43 @@ function scopedFixture(shape:"exclusive"|"shared"|"both") {
 const scope409=(e:unknown)=>e instanceof PublicError && e.status===409 && e.code==="HUBSPOT_SCOPE_CONFLICT";
 
 for(const change of [{external_project_id:"5002"},{sync_state:"pending_review"},{intake_flags_json:'["remote_ticket_overflow"]'},
-  {baseline_ticket_ids:'["99"]'},{unsettled:1}])test("manual confirmation cannot follow a changed shared scope "+JSON.stringify(change),async()=>{
+  {unsettled:1}])test("manual confirmation cannot follow a changed shared scope "+JSON.stringify(change),async()=>{
   const {scope,lookup,confirm,state}=scopedFixture("shared");
   const body=req("77","en"),proof=await lookup(body);
   Object.assign(scope.shared!,change);
   await assert.rejects(confirm(body,proof),{status:409});
   assert.equal(state.links.length,0);
+});
+
+test("a Ticket of the baseline is bound by hand like an added one",async()=>{
+  const open=scopedFixture("shared");
+  open.scope.shared!.baseline_ticket_ids='["77"]';
+  open.state.stage="4243065534";
+  const body=req("77","en");
+  await open.confirm(body,await open.lookup(body));
+  assert.deepEqual(open.state.links.map(l=>[l.external_object_id,l.language_project_id]),[["77","en"]]);
+});
+
+// Louie 2026-12-18: a Ticket Completed in HubSpot is linked, as history, only when AIGC has delivered the same work.
+for(const baseline of [true,false])test("a Completed Ticket needs its delivered language version "+(baseline?"(baseline)":"(added)"),async()=>{
+  const busy=scopedFixture("shared");
+  if(baseline)busy.scope.shared!.baseline_ticket_ids='["77"]';
+  busy.state.stage="4243065539";busy.state.taskStatus="制作中";
+  await assert.rejects(busy.lookup(req("77","en")),{status:409,code:"TICKET_STAGE_MISMATCH"});
+  assert.equal(busy.state.links.length,0);
+  const done=scopedFixture("shared");
+  if(baseline)done.scope.shared!.baseline_ticket_ids='["77"]';
+  done.state.stage="4243065539";done.state.taskStatus="已交付";
+  const body=req("77","en");
+  await done.confirm(body,await done.lookup(body));
+  assert.deepEqual(done.state.links.map(l=>[l.external_object_id,l.sync_state]),[["77","history_only"]]);
+  // The work went back into production between the lookup and the confirmation: the confirmation is refused too.
+  const late=scopedFixture("shared");
+  if(baseline)late.scope.shared!.baseline_ticket_ids='["77"]';
+  late.state.stage="4243065539";late.state.taskStatus="已交付";
+  const proof=await late.lookup(body);late.state.taskStatus="制作中";
+  await assert.rejects(late.confirm(body,proof),{status:409});
+  assert.equal(late.state.links.length,0);
 });
 
 test("binding checks confirmed company, members and released aliases for either scope and rejects conflicts",async()=>{
@@ -444,6 +475,10 @@ test("delivery-only Sales summary lists only its sign-off links read-only, witho
   for(const clause of ["JOIN projects p ON p.id=l.project_id","p.sales_email=?","l.sync_state<>'paused_recycled'","p.status NOT IN ('已归档','已终止')",
     "cl.status<>'Disabled'","business_deletion_locks","lp.status<>'已终止'"]) assert.ok(sql.L12.includes(clause),clause);
   assert.doesNotMatch(sql.L12,/FOR UPDATE/);
+  signOff.raw_snapshot_json=JSON.stringify({localRework:true,properties:{hs_pipeline_stage:"4247902939",rework_status:"In Rework"}});
+  const own=await hubSpotPlatformSummary(db,sales,[],false,null,{intake:false,delivery:true});
+  assert.equal(own.links[0].localRework,true);
+  assert.deepEqual(own.links[0].actions,[]);
   // Default callers keep the intake view unchanged.
   assert.equal((await hubSpotPlatformSummary(db,{...sales,guards:[]},[],false)).requestsAccess,true);
 });

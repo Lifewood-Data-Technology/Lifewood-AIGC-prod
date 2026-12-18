@@ -1,6 +1,6 @@
 import type { PoolConnection } from "mysql2/promise";
 import { hubspotSql as sql } from "./hubspot-sql";
-import { writeScopeAllows, carryHubSpotDocuments,hsRows,hsWrite,one,updateHubSpotLink,enqueueHubSpotCompletion,enqueueHubSpotNote,type HubSpotConfig,type HubSpotDatabase } from "./hubspot-integration";
+import { ticketRework, writeScopeAllows, carryHubSpotDocuments,hsRows,hsWrite,one,updateHubSpotLink,enqueueHubSpotCompletion,enqueueHubSpotNote,type HubSpotConfig,type HubSpotDatabase } from "./hubspot-integration";
 import { recheck, type Actor } from "./hubspot-api-access";
 import { validCalendarDate } from "../lib/employee-workflow";
 import { hubspotStageName,canCloseHubSpotStage,mapHubSpotLanguage,sameHubSpotLanguage,hubspotProjectStageName } from "../lib/hubspot-contract";
@@ -110,7 +110,9 @@ export async function recordHubSpotDelivery(c:PoolConnection,config:HubSpotConfi
     // polling verifies its receipt), and a held/reworked/draft ticket goes to PM review.
     const snapshot=JSON.parse(link.raw_snapshot_json),stageId=snapshot.properties?.hs_pipeline_stage;
     if(hubspotStageName(stageId)==="Completed")continue;
-    if(!canCloseHubSpotStage(stageId)){
+    const ownReturn=hubspotStageName(stageId)==="Rework" && snapshot.localRework===true &&
+      (await ticketRework(c,config,link))?.rework_status==="Rework Completed";
+    if(!canCloseHubSpotStage(stageId) && !ownReturn){
       const base=link.conflict_snapshot_json || JSON.stringify({base:snapshot,local:{receiptId,...proof},remote:snapshot});
       await updateHubSpotLink(c,link,{sync_state:"pending_review",conflict_snapshot_json:base});
       continue;

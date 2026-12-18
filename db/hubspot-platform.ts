@@ -1,6 +1,6 @@
 import type { NativeReader } from "./database";
 import type { RowDataPacket } from "mysql2/promise";
-import { calendarDay, type HubSpotConfig, type HubSpotDatabase } from "./hubspot-integration";
+import { calendarDay, intakeScoped, type HubSpotConfig, type HubSpotDatabase } from "./hubspot-integration";
 import type { HubSpotAction, HubSpotIntakeState, HubSpotLinkSummary, HubSpotPlatformSummary, HubSpotProjectLinkSummary } from "../lib/hubspot-contract";
 import { describeHubSpotTicket, hubspotProjectStageName, hubspotStageName } from "../lib/hubspot-contract";
 import { hubspotSql as sql } from "./hubspot-sql";
@@ -114,10 +114,12 @@ export async function dismissedProjectPage(db:HubSpotDatabase,actor:Actor,config
 /** Read-only projection for the sign-off (delivery) scope: only what the delivery close card and
  * its blocking reasons need. No request link, ticket content or intake fields; never any action. */
 function deliveryLinkSummary(row:RowDataPacket):HubSpotLinkSummary {
-  const props=(JSON.parse(row.intake_flags_json) as string[]).includes("ownership_changed") ? {} : JSON.parse(row.raw_snapshot_json).properties ?? {};
+  const snapshot=JSON.parse(row.raw_snapshot_json);
+  const props=(JSON.parse(row.intake_flags_json) as string[]).includes("ownership_changed") ? {} : snapshot.properties ?? {};
   return {id:row.id,ticketId:row.external_object_id,requestId:null,projectId:row.project_id,languageProjectId:row.language_project_id,
     bindingMode:row.binding_mode,clientId:row.client_id,subject:null,serviceType:null,sourceLanguage:null,duration:null,style:null,
     plannedQuantity:null,startDate:null,externalDueDate:null,holdReason:textValue(props.hold_reason),reworkReason:textValue(props.rework_reason),
+    ...(hubspotStageName(props.hs_pipeline_stage)==="Rework" && snapshot.localRework===true ? {localRework:true}:{}),
     reworkStatus:textValue(props.rework_status),reworkNotes:textValue(props.rework_notes),acceptanceStatus:null,acceptanceDate:null,
     actualCompletionDate:null,remoteModifiedMs:null,syncState:row.sync_state,revision:Number(row.revision),flags:JSON.parse(row.intake_flags_json),
     stage:hubspotStageName(props.hs_pipeline_stage),description:describeHubSpotTicket({}),actions:[]};
@@ -183,7 +185,8 @@ export async function hubSpotPlatformSummary(db:HubSpotDatabase|NativeReader,act
         }
         const flags:string[]=JSON.parse(row.intake_flags_json);
         // Round-3 #1: a Ticket moved to another company shows no remote content to the old customer's people.
-        const props=flags.includes("ownership_changed") ? {} : JSON.parse(row.raw_snapshot_json).properties ?? {};
+        const snapshot=JSON.parse(row.raw_snapshot_json);
+        const props=flags.includes("ownership_changed") ? {} : snapshot.properties ?? {};
         const actions:HubSpotAction[]=[];
         // UAT S2-B4: after an ownership change the diff is always refused (it would disclose moved content), so it is not offered.
         if(row.sync_state==="pending_review" && row.conflict_snapshot_json && !flags.includes("ownership_changed")) {
@@ -203,6 +206,7 @@ export async function hubSpotPlatformSummary(db:HubSpotDatabase|NativeReader,act
           duration:textValue(props.aigc_video_duration),style:textValue(props.aigc_video_style),
           plannedQuantity:nonnegativeInteger(props.planned_video_quantity),startDate:textValue(props.aigc_start_date),
           externalDueDate:flags.includes("ownership_changed") ? null : textValue(row.external_due_date) ?? textValue(props.target_completion_date),
+          ...(hubspotStageName(props.hs_pipeline_stage)==="Rework" && snapshot.localRework===true ? {localRework:true}:{}),
           holdReason:textValue(props.hold_reason),reworkReason:textValue(props.rework_reason),reworkStatus:textValue(props.rework_status),
           reworkNotes:textValue(props.rework_notes),acceptanceStatus:textValue(props.acceptance_status),
           acceptanceDate:textValue(props.acceptance_date),actualCompletionDate:textValue(props.actual_completion_date),
@@ -299,9 +303,13 @@ export async function hubSpotPlatformSummary(db:HubSpotDatabase|NativeReader,act
       for(const row of (await c.execute<RowDataPacket[]>(sql.L12,[conn.id,actor.email]))[0])
         if(!known.has(row.id)){known.add(row.id);links.push(deliveryLinkSummary(row));}
     }
+    const sharedTicketsUnsettled=intake && canBind && actor.role==="project" &&
+      projectLinks.some(link=>link.boundProjects?.length) && (await c.execute<RowDataPacket[]>(psql.P102,[conn.id]))[0].length>0;
     return {mode:conn.mode,completedWriteback:conn.mode==="controlled_bidirectional" && (Number(conn.outbound_milestones)&1)===1,
       createEnabled:intake && conn.mode==="controlled_bidirectional" && config?.createEnabled===true && config.uniqueRequestPropertyVerified===true &&
         !(config && "writeProjectAllowlist" in config && config.writeProjectAllowlist?.length),
+      ...(projectMode && intakeScoped(config as HubSpotConfig) ? {requiresProjectLink:true as const} : {}),
+      ...(sharedTicketsUnsettled ? {sharedTicketsUnsettled:true as const} : {}),
       serverBusinessDate,links,...(projectMode?{projectLinks}:{}),
       // The page links a HubSpot Project number to its record in HubSpot.
       ...(projectMode && /^\d+$/.test(String(conn.portal_id ?? "")) ? {portalId:String(conn.portal_id)} : {}),...(projectQueue?{stagedCounts:projectQueue}:{}),

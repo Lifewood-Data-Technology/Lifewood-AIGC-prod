@@ -44,6 +44,8 @@ function scenario(established=false, stagedClaim?:string) {
     if(q===sql.B05) return [[{id:"document"}]];
     if(q===sql.B09) {state.documentWrites++;return [{affectedRows:1}];}
     if(q===sql.L06) {
+      link.raw_snapshot_json=String(args[8]);
+      Object.assign(link,{inbound_sync_hash:args[11],last_outbound_hash:args[12]});
       link.sync_state=String(args[6]);link.conflict_snapshot_json=args[9] as string;link.revision++;return [{affectedRows:1}];
     }
     if(q===sql.R02) return [logs.has(String(args[2]))?[{details_json:logs.get(String(args[2]))}]:[]];
@@ -62,8 +64,43 @@ function scenario(established=false, stagedClaim?:string) {
     async read(){state.readCount++;return state.changed?{...latest,properties:{...latest.properties,content:"Raced"}}:latest;}};
   const diff=()=>diffTicket(actor,"link",service);
   const resolve=(body:Record<string,unknown>)=>resolveTicket(actor,"link",body,service);
-  return {diff,resolve,link,request,state,calls,jobs:()=>uncertainJobs(actor,"link",service)};
+  return {diff,resolve,link,request,state,calls,latest,jobs:()=>uncertainJobs(actor,"link",service)};
 }
+test("review: resolving a content change preserves verified Rework ownership only from local storage",async()=>{
+  for(const local of [true,false]){
+    const h=scenario(true);
+    h.latest.properties.hs_pipeline_stage=hubspotStageIds.Rework;
+    h.link.raw_snapshot_json=JSON.stringify({...h.latest,localRework:local});
+    h.latest.localRework=true;
+    h.link.conflict_snapshot_json=JSON.stringify({base:h.latest,remote:h.latest});
+    if(!local) h.link.intake_flags_json='["external_rework"]';
+    await h.resolve({...await h.diff(),decision:"keep_local",receiptId:randomUUID()});
+    assert.equal(JSON.parse(h.link.raw_snapshot_json).localRework,local?true:undefined);
+  }
+});
+test("upgrade: resolving an old Completed snapshot keeps a matching outbound receipt current",async()=>{
+  const h=scenario(true);
+  h.latest.properties.hs_pipeline_stage=hubspotStageIds.Completed;
+  const {hashHubSpotProperties}=await import("../lib/hubspot-contract");
+  const hash=Buffer.from(await hashHubSpotProperties(h.latest.properties,1),"hex");
+  Object.assign(h.link,{inbound_sync_hash:hash,last_outbound_hash:hash,raw_snapshot_json:JSON.stringify(h.latest),
+    conflict_snapshot_json:JSON.stringify({base:h.latest,remote:h.latest})});
+  h.latest.properties.rework_count=null;
+  await h.resolve({...await h.diff(),decision:"keep_local",receiptId:randomUUID()});
+  assert.deepEqual(Reflect.get(h.link,"last_outbound_hash"),Buffer.from(await hashHubSpotProperties(h.latest.properties),"hex"));
+});
+test("upgrade: an existing conflict can be resolved before the next poll without ignoring known fields",async()=>{
+  const h=scenario();
+  Object.assign(h.latest.properties,{rework_count:"4",rework_completion_date:null});
+  const view=await h.diff();
+  assert.equal((await h.resolve({...view,decision:"keep_local",receiptId:randomUUID()})).syncState,"synced");
+  const v2=scenario();
+  v2.latest.properties.rework_count="4";
+  v2.link.conflict_snapshot_json=JSON.stringify({base:v2.latest,remote:v2.latest});
+  const current=await v2.diff();
+  v2.latest.properties.rework_count="5";
+  await assert.rejects(v2.resolve({...current,decision:"keep_local",receiptId:randomUUID()}),{status:409});
+});
 test("N02: a cached staging link cannot reveal a Ticket claimed by another project's open create, including via an alias",async()=>{
   for(const id of ["77","88"]) {
     const {diff,jobs}=scenario(false,id);

@@ -3,7 +3,7 @@ import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { env } from "../runtime/node-environment";
 import { getHubSpotConfig, readHubSpotTicket } from "../runtime/hubspot-sync";
 import { hashHubSpotProperties, hubspotPropertyNames } from "../lib/hubspot-contract";
-import { companyForLink, ticketInLinkScope, dateInstant, hsConnection, hsRows, requestSnapshot, resumeQueuedJobsAfterReview, reviseFromHubSpot, safeTicket, ticketIds, updateHubSpotLink, validHubSpotId, type HubSpotConfig, type HubSpotDatabase, type HubSpotTicket } from "./hubspot-integration";
+import { companyForLink, ticketInLinkScope, dateInstant, hsConnection, hsRows, localReworkEcho, matchesLegacyInbound, requestSnapshot, resumeQueuedJobsAfterReview, reviseFromHubSpot, safeTicket, sameTicketProperties, ticketIds, updateHubSpotLink, validHubSpotId, type HubSpotConfig, type HubSpotDatabase, type HubSpotTicket } from "./hubspot-integration";
 import { hubspotSql as sql } from "./hubspot-sql";
 import { hubspotProjectSql as psql } from "./hubspot-project-sql";
 import type { HubSpotHeldElsewhere } from "../lib/hubspot-contract";
@@ -100,7 +100,7 @@ export async function resolveTicket(actor:Actor,id:string,input:Record<string,un
     // Plan v3 §3.3 (review blocker): the same company rule as every other Ticket check, including a project confirmed in AIGC.
     const scopeLink=link.project_id ? (await hubspotProjectScope(c,link.project_id,{lock:true}).catch(publicScopeConflict))?.projectLink : undefined;
     if(fresh.archived || fresh.id!==link.external_object_id || fresh.portalId!==config.portalId || fresh.properties.hs_pipeline!==config.pipelineId ||
-       fresh.properties.service_type!=="video_generation" || freshHash!==view.remoteHash || dateInstant(fresh.properties.hs_lastmodifieddate)!==Number(link.remote_modified_ms) ||
+       fresh.properties.service_type!=="video_generation" || !remote.properties || !await sameTicketProperties(remote,fresh) || dateInstant(fresh.properties.hs_lastmodifieddate)!==Number(link.remote_modified_ms) ||
        JSON.stringify(ticketIds(fresh).slice(1).sort())!==JSON.stringify((JSON.parse(link.hs_merged_object_ids) as string[]).sort()) || fresh.primaryCompanyId!==remote.primaryCompanyId ||
        !fresh.primaryCompanyId || !companyForLink(config,scopeLink,fresh.primaryCompanyId,link.client_id)) throw conflict();
     let revision=view.expectedRevision,planVersion=view.expectedPlanVersion;
@@ -115,7 +115,14 @@ export async function resolveTicket(actor:Actor,id:string,input:Record<string,un
     const needsReview=Boolean(changeRequest || hasUncertain || data?.writeResult || data?.writeOnly ||
       flags.some(f=>f===f.toUpperCase() || ["external_rework","external_hold","missing_company","missing_owner","missing_due_date","unmapped_language","missing_quantity","invalid_quantity","remote_ticket_missing","verify_completion_receipt"].includes(f)));
     const state=needsReview?"pending_review":"synced";
-    await updateHubSpotLink(c,link,{sync_state:state,raw_snapshot_json:JSON.stringify(safeTicket(fresh)),conflict_snapshot_json:needsReview ? JSON.stringify({...data,...(changeRequest?{changeRequest}:{}),decisionReceipt:receiptId}):null,
+    const stored=JSON.parse(link.raw_snapshot_json) as HubSpotTicket;
+    const snapshot:HubSpotTicket=safeTicket(fresh);
+    if(localReworkEcho(stored,fresh)) snapshot.localRework=true;
+    const hash=Buffer.from(freshHash,"hex");
+    const upgrade=link.last_outbound_hash && stored.properties && await matchesLegacyInbound(link,stored,fresh) &&
+      Buffer.from(link.last_outbound_hash).equals(link.inbound_sync_hash);
+    await updateHubSpotLink(c,link,{sync_state:state,inbound_sync_hash:hash,...(upgrade?{last_outbound_hash:hash}:{}),
+      raw_snapshot_json:JSON.stringify(snapshot),conflict_snapshot_json:needsReview ? JSON.stringify({...data,...(changeRequest?{changeRequest}:{}),decisionReceipt:receiptId}):null,
       base_request_revision:request?revision:null,base_plan_version:request?planVersion:null});
     if(!needsReview && link.head_sequence_no!=null) await resumeQueuedJobsAfterReview(c,link.id,view.linkRevision+1,fresh);
     const result={receiptId,decision,revision,planVersion,linkRevision:view.linkRevision+1,syncState:state,...(changeRequest?{changeRequestId:receiptId}:{})};

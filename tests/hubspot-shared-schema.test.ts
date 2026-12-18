@@ -13,11 +13,24 @@ const linkChecks = ["ck_hs_project_baseline", "ck_hs_project_close_req", "ck_hs_
 const oldOperation = { name: "hubspot_sync_jobs_chk_6", value: "operation IN ('create','patch','note')" };
 
 // Round 7A (2026-12-16, design §3.6): 0022 records link attempts and follows 0020 and 0021. Round 10 (Codex R08): 0023
-// indexes the language versions by project and is current now.
-test("0023 is current and follows 0020 shared projects, 0021 Ticket updates and 0022 link attempts", () => {
-  assert.equal(currentSchemaVersion, "0023");
-  assert.deepEqual(migrationNames.slice(-4), ["0020-hubspot-shared-projects.sql", "0021-hubspot-ticket-update.sql", "0022-hubspot-link-operations.sql",
-    "0023-language-project-index.sql"]);
+// indexes language versions by project. 0024 adds nullable feedback fields.
+test("0024 is current and follows 0020 shared projects, 0021 Ticket updates and 0022 link attempts", () => {
+  assert.equal(currentSchemaVersion, "0024");
+  assert.deepEqual(migrationNames.slice(-5), ["0020-hubspot-shared-projects.sql", "0021-hubspot-ticket-update.sql", "0022-hubspot-link-operations.sql",
+    "0023-language-project-index.sql","0024-feedback-rework.sql"]);
+  const next=schemaForVersion("0024") as Schema;
+  for(const key of ["number","reasons","confirmed_email","confirmed_at","completed_at"]) {
+    const name="rework_"+key;
+    assert.equal((next.tables.feedback.columns[name] as {notNull:boolean}).notNull,false);
+    delete next.tables.feedback.columns[name];
+  }
+  assert.deepEqual(next,schemaForVersion("0023"));
+});
+
+test("0024 only extends feedback with nullable columns",async()=>{
+  const sql=(await readMigrations()).at(-1)!.statements;
+  assert.equal(sql.length,1);
+  assert.match(sql[0],/^ALTER TABLE feedback(?:\s*ADD COLUMN rework_\w+ (?:LONGTEXT|BIGINT|VARCHAR\(25[45]\)) NULL,?){5};$/);
 });
 
 test("0023 adds only an index of language versions by project, built online", async () => {
@@ -43,8 +56,9 @@ test("0019 retains the complete pre-sharing contract", () => {
   assert.deepEqual(jobs[oldOperation.name], oldOperation);
   assert.equal(jobs.ck_hs_job_operation, undefined);
 
-  // Compare every table with the raw contract minus only the later migrations' changes (0023: one index).
+  // Compare every table with the raw contract minus only the later migrations' changes (0023 index, 0024 feedback fields).
   const expected: Schema = structuredClone(contract);
+  for (const key of ["number","reasons","confirmed_email","confirmed_at","completed_at"]) delete expected.tables.feedback.columns["rework_"+key];
   delete (expected.tables.language_projects as unknown as { indexes: Record<string, unknown> }).indexes.idx_language_projects_project;
   delete expected.tables.hubspot_project_bindings;
   delete expected.tables.hubspot_link_operations;

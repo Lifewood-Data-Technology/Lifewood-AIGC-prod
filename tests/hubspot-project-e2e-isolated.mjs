@@ -169,7 +169,7 @@ const suite=mode=>withHubSpotHarness(async h=>{
   h.step('list and candidates');
   const page=await json(await pm.send(api+'?view=unlinked'));
   assert.deepEqual([page.status,page.body.bindingEnabled,page.body.counts,page.body.rows.map(r=>[r.externalProjectId,r.binding,r.ticketCount]).sort()],
-   [200,true,{linked:0,unlinked:2,dismissed:0},[[mapped.id,'unlinked',1],[unmapped.id,'unlinked',0]]]);
+   [200,true,{linked:0,unlinked:2,dismissed:0,views:{all:2,linked:0,unlinked:2,dismissed:0},stages:{all:2,active:2,completed:0},ready:2},[[mapped.id,'unlinked',1],[unmapped.id,'unlinked',0]]]);
   assert.deepEqual((await json(await pm.send(api+'?q='+encodeURIComponent('aurora PACKAGE')+'&view=unlinked'))).body.rows.map(r=>r.externalProjectId),[mapped.id]);
   const offered=await json(await pm.send(api+'/candidates?clientId=hs-client'));
   // The Project of a company nobody mapped is offered too, and marked: the PM would have to confirm its company.

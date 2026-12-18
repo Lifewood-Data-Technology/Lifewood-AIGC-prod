@@ -81,12 +81,12 @@ html:has(.pm-workspace) { scrollbar-gutter:stable; }
 .pm-workspace table tr { background:transparent; box-shadow:none; }
 .pm-workspace table :where(td,th) { padding:.85rem .75rem; border:0; border-bottom:1px solid var(--line-soft); text-align:left; vertical-align:middle; background:transparent; }
 .pm-workspace table th { font-weight:500; font-size:.8125rem; color:var(--muted); background:var(--surface-2); white-space:nowrap; }
-.pm-workspace .pm-project-table { min-width:76rem; }
+.pm-workspace .pm-project-table { min-width:62.5rem; }
 .pm-workspace .pm-project-table td:first-child { width:2.5rem; text-align:center; }
 .pm-workspace .pm-project-table td:nth-child(2) { max-width:18rem; min-width:12rem; }
 .pm-workspace .pm-project-table td:nth-child(2) small { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .pm-workspace .pm-project-name { font-size:1rem; white-space:normal; }
-.pm-workspace .pm-project-table td:nth-child(5) { min-width:9rem; }
+.pm-workspace .pm-project-table td:nth-child(4) { min-width:9.5rem; }
 .pm-workspace .pm-project-table .pm-row-actions { flex-wrap:nowrap; gap:.6rem; }
 .pm-workspace .pm-project-table .pm-row-actions button { font-size:.875rem; }
 .pm-workspace table tbody tr:hover { background:var(--surface-2); }
@@ -215,3 +215,63 @@ dialog.pm-task-dialog [role=tabpanel] { flex:1; min-height:0; overflow:auto; pad
 .pm-workspace .pm-list-sections button { display:inline-flex; align-items:center; gap:.45rem; }
 .pm-workspace .pm-section-count { min-width:1.35rem; padding:0 .4rem; border-radius:999px; background:var(--accent-soft); color:var(--accent); font-size:.75rem; font-weight:700; line-height:1.35rem; text-align:center; font-variant-numeric:tabular-nums; }
 .pm-workspace .pm-intake-section { min-width:0; }
+/* Rework reasons (round 9): one bordered choice per reason, large enough to click, checked state visible. */
+.pm-rework-reasons { margin:.25rem 0 .9rem; padding:.85rem 1rem 1rem; border:1px solid var(--line); border-radius:10px; min-width:0; }
+.pm-rework-reasons > legend { padding:0 .35rem; font-weight:700; }
+.pm-rework-reasons > .pm-rework-round { margin:0 0 .7rem; color:var(--muted); font-size:13px; }
+.pm-rework-options { display:flex; flex-wrap:wrap; gap:.5rem; }
+.pm-rework-option { display:inline-flex; align-items:center; gap:.5rem; min-height:40px; padding:.45rem .8rem; border:1px solid var(--line); border-radius:8px; background:var(--surface); cursor:pointer; }
+.pm-rework-option:hover { border-color:var(--accent); }
+.pm-rework-option:has(input:checked) { border-color:var(--accent); background:var(--accent-soft); color:var(--accent); font-weight:600; }
+.pm-rework-option:has(input:focus-visible) { outline:2px solid var(--accent); outline-offset:2px; }
+.pm-rework-option input { margin:0; accent-color:var(--accent); }
+.pm-rework-reasons:disabled .pm-rework-option { cursor:not-allowed; opacity:.6; }
+/* Project list (Louie 2026-12-18): the name leads; HubSpot Project and sales read as quiet metadata under it, one line
+   each at an even rhythm; progress is one column; "Normal" priority and the plain deadline carry no repeated label. */
+.app-shell .pm-workspace .pm-project-table .pm-project-name { min-height:0; padding:0; font-size:.9375rem; line-height:1.4; }
+.app-shell .pm-workspace .pm-project-table td small,
+.app-shell .pm-workspace .pm-project-table td .pm-hubspot-line { display:block; margin-top:.25rem; font-size:.8125rem; line-height:1.4; color:var(--muted); }
+.app-shell .pm-workspace .pm-project-table .pm-hubspot-line > button { min-height:0; padding:0; font-size:inherit; font-weight:500; line-height:inherit; color:var(--muted); }
+.app-shell .pm-workspace .pm-project-table .pm-hubspot-line > button:hover { color:var(--accent); text-decoration:underline; text-underline-offset:2px; }
+.pm-workspace .pm-progress-line { display:flex; align-items:center; gap:.6rem; }
+.pm-workspace .pm-progress-line .pm-completion { flex:0 0 4.5rem; margin:0; }
+.pm-workspace .pm-progress-line b { font-weight:600; font-variant-numeric:tabular-nums; white-space:nowrap; }
+.pm-workspace .pm-progress-empty { color:var(--muted); font-size:.875rem; }
+.pm-workspace .pm-priority-normal { color:var(--muted); }
+.pm-workspace :is(.pm-priority-high,.pm-priority-urgent) { display:inline-flex; align-items:center; min-height:1.6rem; padding:.1rem .6rem; border-radius:999px; font-size:.8125rem; font-weight:650; white-space:nowrap; }
+.pm-workspace .pm-priority-high { background:var(--warn-soft); color:color-mix(in srgb,var(--warn) 78%,var(--text)); }
+.pm-workspace .pm-priority-urgent { background:var(--bad-soft); color:var(--bad); }
+.app-shell .pm-workspace .pm-project-table .pm-row-actions .row-menu-trigger { min-height:2rem; padding:0 .75rem; font-size:.875rem; }
+
+/* 2026-12-18 (Louie, layout B): project detail summary line, ticket column, row menus; project list one-line filters. */
+.app-shell .pm-workspace .pm-summary-band { display:flex; flex-wrap:wrap; align-items:center; gap:.625rem 1.25rem; margin:0 0 .25rem; padding:.75rem 0; border-top:1px solid var(--line); border-bottom:1px solid var(--line); font-size:.875rem; color:var(--text); }
+.app-shell .pm-workspace .pm-summary-band:empty { display:none; }
+.app-shell .pm-workspace .pm-summary-band > :is(.pm-summary-facts,.pm-summary-due) { padding-left:1.25rem; border-left:1px solid var(--line); color:var(--muted); }
+.app-shell .pm-workspace .pm-summary-band > :is(.pm-summary-facts,.pm-summary-due):first-child { padding-left:0; border-left:0; }
+.app-shell .pm-workspace .pm-summary-band b { color:var(--text); font-weight:600; }
+.app-shell .pm-workspace .pm-summary-band .pm-summary-warn { color:var(--warn); }
+.app-shell .pm-workspace .pm-summary-band .pm-danger { color:var(--bad); }
+.app-shell .pm-workspace .pm-summary-band .pm-summary-toggle { margin-left:auto; min-height:0; padding:0; font-size:.8125rem; }
+.app-shell .pm-workspace .pm-requirement { margin-top:.75rem; }
+.app-shell .pm-workspace .pm-task-table .pm-ticket-cell { min-width:9rem; }
+.app-shell .pm-workspace .pm-task-table .pm-team-cell small { display:block; margin-top:.2rem; color:var(--muted); font-size:.8125rem; }
+.app-shell .pm-workspace .pm-row-actions { align-items:center; }
+.app-shell .pm-workspace .pm-row-actions .pm-row-primary { min-height:2rem; padding:0 .75rem; font-size:.8125rem; white-space:nowrap; }
+.app-shell .pm-workspace .pm-video .pm-actions .row-menu-trigger { min-height:2.25rem; }
+.app-shell .pm-project-list .pm-list-filters.pm-list-filters-main { display:flex; flex:1 1 32rem; flex-wrap:nowrap; gap:.5rem; min-width:0; }
+.app-shell .pm-project-list .data-list-search { flex-wrap:nowrap; }
+.app-shell .pm-project-list .data-list .pm-search, .app-shell .data-list.pm-project-list .pm-search { flex:0 1 14rem; width:auto; min-width:10rem; }
+.app-shell .pm-project-list .pm-list-filters.pm-list-filters-main { flex:1 1 0; }
+.app-shell .pm-project-list .pm-list-filters.pm-list-filters-main > .data-list-field { flex:1 1 auto; width:auto; min-width:0; max-width:15rem; }
+.app-shell .pm-project-list .pm-more-filters { display:inline-flex; align-items:center; gap:.375rem; white-space:nowrap; }
+.app-shell .pm-project-list .pm-list-filters.pm-list-filters-more { grid-template-columns:repeat(5, minmax(0, 1fr)); }
+.app-shell .pm-project-list .pm-filter-tags { display:flex; flex-wrap:wrap; gap:.5rem; }
+.app-shell .pm-project-list .pm-filter-tag { display:inline-flex; align-items:center; min-height:1.75rem; padding:0 .625rem; border:1px solid var(--line); border-radius:999px; background:var(--surface-2); color:var(--text); font-size:.8125rem; font-weight:500; }
+.app-shell .pm-project-list .pm-filter-tag:hover { border-color:var(--accent); }
+.app-shell .pm-workspace .pm-project-table .pm-project-title { display:inline-flex; align-items:center; gap:.5rem; flex-wrap:wrap; }
+.app-shell .pm-workspace .pm-project-table .pm-project-title .pm-priority { min-height:1.35rem; font-size:.75rem; }
+@media (max-width: 1100px) {
+  .app-shell .pm-project-list .data-list-search { flex-wrap:wrap; }
+  .app-shell .pm-project-list .pm-list-filters.pm-list-filters-main { flex-wrap:wrap; flex-basis:100%; }
+  .app-shell .pm-project-list .pm-list-filters.pm-list-filters-more { grid-template-columns:repeat(2, minmax(0, 1fr)); }
+}

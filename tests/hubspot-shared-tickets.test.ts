@@ -3,12 +3,12 @@ import assert from "node:assert/strict";
 import type {PoolConnection} from "mysql2/promise";
 import {contractDatabase} from "./support/contract-database.ts";
 import {hubspotProjectPipelineId,hubspotProjectStageIds as stages,hubspotStageIds} from "../lib/hubspot-contract.ts";
-import {enqueueHubSpotTaskOrigin,type HubSpotConfig,type HubSpotTicket} from "../db/hubspot-integration.ts";
+import {ingestHubSpotTicket,enqueueHubSpotTaskOrigin,type HubSpotConfig,type HubSpotTicket} from "../db/hubspot-integration.ts";
 import {recordHubSpotDelivery} from "../db/hubspot-workflow.ts";
 import {hubspotSql as sql} from "../db/hubspot-sql.ts";
 import {hubspotProjectSql as psql,type HubSpotProject} from "../db/hubspot-project.ts";
 import {pollProjects} from "../runtime/hubspot-sync.ts";
-import {readHubSpotConfig} from "../runtime/hubspot-transport.ts";
+import {createHubSpotTransport,readHubSpotConfig} from "../runtime/hubspot-transport.ts";
 import {enqueueHubSpotProjectWork} from "../runtime/hubspot-project-jobs.ts";
 import * as worker from "../runtime/hubspot-jobs.ts";
 
@@ -32,6 +32,7 @@ function setup(t:TestContext,exclusive=false) {
     properties:{hs_pipeline:hubspotProjectPipelineId,hs_pipeline_stage:stages.Execution}};
   const rows=(query:string,...args:(string|number)[])=>sqlite.prepare(query.replaceAll(" COLLATE utf8mb4_0900_bin"," COLLATE BINARY")).all(...args);
   const run=(query:string,...args:(string|number)[])=>sqlite.prepare(query).run(...args);
+  sqlite.function("unhex",v=>Buffer.from(String(v),"hex"));
   sqlite.function("json_unquote",v=>v);
   sqlite.function("json_contains",(a,b)=>Number(JSON.parse(String(a)).includes(JSON.parse(String(b)))));
   const hooks={selected:()=>{},scan:()=>{},fail:"",vanished:0};
@@ -491,4 +492,554 @@ test("sent delivery and target metadata preserve the original create receipt",as
   assert.equal(h.jobs().length,1);
   h.run("UPDATE hubspot_sync_jobs SET payload_json=json_set(payload_json,'$.requestId','task:other')");
   await assert.rejects(h.db.transaction(c=>enqueueHubSpotTaskOrigin(c,h.config,"p","t","c")),/receipt changed/);
+});
+
+test("an in-flight write at the start of the live read requires a fresh preview even if it settles during the read",async t=>{
+  const h=closeSetup(t);h.task();await h.queue();
+  const preview=await h.preview();
+  h.run("UPDATE hubspot_sync_jobs SET state='uncertain',dispatched_ms=1,result_code='REMOTE_OUTCOME_UNKNOWN' WHERE operation='create'");
+  h.onRead(()=>h.run("UPDATE hubspot_sync_jobs SET state='applied' WHERE operation='create'"));
+  await assert.rejects(h.submit(preview.warnings),{code:"HUBSPOT_CLOSE_BLOCKED"});
+  assert.equal(h.row().op,null);
+});
+
+test("a manual close cannot be verified by a different Project or a different AIGC identity",async t=>{
+  const h=closeSetup(t);await h.submit((await h.preview()).warnings);
+  const patch=h.transport.patchProject!;
+  h.transport.patchProject=async(...args)=>{await patch(...args);h.live.id="5555"};
+  await h.send();assert.equal(h.row().op_state,"uncertain");
+  h.live.id="5001";h.live.properties.aigc_project_id="foreign";
+  await h.send();assert.equal(h.row().op_state,"uncertain");
+  assert.deepEqual(h.writes,["complete"]);
+});
+
+test("manual close observes the business day, gates and partial warning counts",async t=>{
+  const h=closeSetup(t);
+  h.clock.now+=17*3600000;
+  h.live.properties.aigc_service_type="video_generation;website_development";
+  h.live.ticketStages={};
+  const preview=await h.preview();
+  assert.equal(preview.today,"2026-12-15");
+  assert.deepEqual(preview.warnings,["due:2026-12-30","services","unknown:1"]);
+  h.config.projectCompleteEnabled=false;
+  assert.equal((await h.preview()).blocked,"CLOSE_WRITES_DISABLED");
+  h.config.projectCompleteEnabled=true;
+  h.project("second");h.config.writeProjectAllowlist=["p"];
+  assert.equal((await h.preview()).blocked,"WRITE_SCOPE_EXCLUDED");
+  h.config.writeProjectAllowlist=["p","second"];
+  h.run("UPDATE hubspot_project_links SET sync_state='pending_review'");
+  await assert.rejects(h.submit(preview.warnings),{code:"HUBSPOT_CLOSE_BLOCKED"});
+  assert.equal(h.row().op,null);
+});
+
+test("blocked requests require a new confirmation, an old retry returns its receipt",async t=>{
+  const h=closeSetup(t);
+  const p=await h.preview();
+  const first=await h.submit(p.warnings);
+  h.live.properties.hs_pipeline="elsewhere";await h.send();
+  assert.equal(h.row().op_result_code,"REMOTE_SCOPE_CHANGED");
+  assert.deepEqual(await h.submit(p.warnings),first);
+  assert.equal(h.row().op_state,"blocked");
+  h.live.properties.hs_pipeline=hubspotProjectPipelineId;
+  const next=await h.preview();
+  await h.submit(next.warnings,{requestId:"second",revision:next.revision});
+  await h.send();
+  assert.equal(h.count("hubspot_action_receipts"),2);assert.deepEqual(h.writes,["complete"]);
+  assert.equal(h.row().op_state,"applied");
+});
+
+test("recycling an exclusive link clears its close fields, retaining the receipt",async t=>{
+  const h=closeSetup(t,true);
+  h.run("UPDATE hubspot_project_links SET origin='hubspot'");
+  await h.submit((await h.preview()).warnings);
+  h.run(psql.P33,iso,"L",2);
+  assert.equal(h.row().complete_requested_by,null);
+  assert.equal(h.row().complete_request_json,null);
+  assert.equal(h.count("hubspot_action_receipts"),1);
+});
+
+test("manual close is independent and off by default",()=>{
+  for(const value of [undefined,"0","1"]) assert.equal(readHubSpotConfig({HUBSPOT_ENABLED:"1",HUBSPOT_PORTAL_ID:"700",HUBSPOT_PIPELINE_ID:"31",
+    HUBSPOT_MANUAL_CLOSE_ENABLED:value})!.manualCloseEnabled,value==="1");
+});
+
+test("shared completion requires a requester and P41/P23 remove stale evidence",t=>{
+  const h=setup(t);
+  assert.throws(()=>h.run("UPDATE hubspot_project_links SET op='project_complete',op_state='pending'"),/ck_hs_project_model/);
+  h.run("UPDATE hubspot_project_links SET op='project_complete',op_state='blocked',complete_requested_by='pm',complete_request_json='{}'");
+  h.run(psql.P41,"L",1);
+  assert.equal(h.count("hubspot_project_links","complete_requested_by IS NULL AND complete_request_json IS NULL AND op IS NULL"),1);
+  h.run("UPDATE hubspot_project_links SET binding_model='exclusive',origin='aigc_origin',project_id='p',complete_requested_by='old',complete_request_json='{}'");
+  h.run(psql.P23,"project_complete","{}",initial,"L",2);
+  assert.equal(h.count("hubspot_project_links","complete_requested_by IS NULL AND complete_request_json IS NULL AND op_state='pending'"),1);
+});
+
+function closeSetup(t:TestContext,exclusive=false){
+  const h=setup(t,exclusive);
+  Object.assign(h.config,{manualCloseEnabled:true,projectCompleteEnabled:true});
+  h.insert("accounts",{email:"pm",status:"active",access_group:"project",must_change_password:0});
+  h.insert("account_permissions",{account_email:"pm",permission_key:"integrations.hubspot.bind",allowed:1});
+  h.live.ticketStages={"991":hubspotStageIds["In Progress"]};
+  h.live.properties.hs_target_due_date="2026-12-30";
+  h.transport.patchProject=async(id,props)=>{
+    assert.equal(id,"5001");h.writes.push("complete");
+    Object.assign(h.live.properties,props,{hs_lastmodifieddate:iso});
+    h.live.propertiesWithHistory=Object.fromEntries(Object.entries(props).map(([key,value])=>[key,[{value,sourceType:"INTEGRATION",sourceId:"app",timestamp:iso}]]));
+  };
+  const row=()=>h.rows("SELECT * FROM hubspot_project_links")[0];
+  const actor={role:"project" as const,email:"pm",guards:[]};
+  let reads=0,hook=()=>{};
+  const deps={db:h.db,config:h.config,readProject:async()=>{reads++;hook();return structuredClone(h.live)}};
+  async function close(input:Record<string,unknown>){
+    const {closeHubSpotProject}=await import("../db/hubspot-api-close.ts");
+    return closeHubSpotProject(actor,"L",input,deps);
+  }
+  async function preview(){
+    const result=await close({mode:"preview"});
+    assert.ok("warnings" in result);return result;
+  }
+  const submit=(warnings:string[],extra:Record<string,unknown>={})=>close({mode:"submit",requestId:receipt,revision:1,actualCompletionDate:"2026-12-13",note:"ok",acknowledgedWarnings:warnings,...extra});
+  return {...h,row,preview,submit,onRead:(run:()=>void)=>{hook=run},reads:()=>reads,async send(){
+    const {dispatchHubSpotProjectOps}=await import("../runtime/hubspot-project-jobs.ts");
+    return dispatchHubSpotProjectOps(h,"o");
+  }};
+}
+
+test("manual preview is read-only, warnings can be accepted, receipt survives dispatch",async t=>{
+  const h=closeSetup(t);h.task();
+  const before=h.row(),preview=await h.preview();
+  assert.deepEqual(h.row(),before);assert.equal(h.count("hubspot_action_receipts"),0);assert.equal(h.count("audit_logs"),0);
+  assert.equal(preview.today,day);assert.equal(preview.blocked,null);
+  assert.deepEqual(preview.warnings.sort(),["due:2026-12-30","other:1","undelivered:1"]);
+  h.task("two");
+  await assert.rejects(h.submit(preview.warnings),{code:"HUBSPOT_CLOSE_PREVIEW_CHANGED",status:409});
+  assert.deepEqual(h.row(),before);
+  const {warnings}=await h.preview();
+  for(const actualCompletionDate of ["2026-12-15","2026-02-29","2026-1-1"]) await assert.rejects(h.submit(warnings,{actualCompletionDate}),{status:422});
+  const result=await h.submit(warnings);
+  assert.equal(h.row().complete_requested_by,"pm");
+  const saved=JSON.parse(String(h.row().complete_request_json));
+  assert.equal(saved.note,"ok");assert.deepEqual(saved.warnings,warnings);
+  assert.equal(h.count("hubspot_action_receipts"),1);assert.equal(h.count("audit_logs"),1);
+  assert.equal(await h.queue(),0);
+  await h.send();
+  assert.equal(h.row().op_state,"applied");assert.equal(h.live.properties.actual_completion_date,"2026-12-13");
+  const n=h.reads();assert.deepEqual(await h.submit(warnings),result);assert.equal(h.reads(),n);
+  h.task("later");assert.equal(await h.queue(),0);assert.deepEqual(h.writes,["complete"]);
+});
+
+test("manual rejection and rollback leave no queued request",async t=>{
+  const h=closeSetup(t,true);
+  await assert.rejects(h.preview(),{code:"HUBSPOT_CLOSE_NOT_ELIGIBLE"});
+  h.run("UPDATE hubspot_project_links SET origin='hubspot'");
+  h.config.manualCloseEnabled=false;
+  await assert.rejects(h.preview(),{code:"HUBSPOT_CLOSE_DISABLED",status:409});
+  assert.equal(h.reads(),0);h.config.manualCloseEnabled=true;
+  const p=await h.preview();h.hooks.fail=sql.R01;
+  await assert.rejects(h.submit(p.warnings),/injected/);
+  assert.equal(h.row().op,null);h.hooks.fail="";
+  await h.submit(p.warnings);await h.send();
+  assert.deepEqual(h.writes,["complete"]);
+});
+
+for(const [reason,change] of Object.entries({
+  REMOTE_STAGE_CHANGED:(h:ReturnType<typeof closeSetup>)=>{h.live.properties.hs_pipeline_stage=stages.Review},
+  REMOTE_IDENTITY_CHANGED:(h:ReturnType<typeof closeSetup>)=>{h.live.properties.aigc_project_id="foreign"},
+  REMOTE_SCOPE_CHANGED:(h:ReturnType<typeof closeSetup>)=>{h.live.primaryCompanyId="23"},
+  CLOSE_PERMISSION_CHANGED:(h:ReturnType<typeof closeSetup>)=>h.run("UPDATE account_permissions SET allowed=0"),
+  CLOSE_OWNER_CHANGED:(h:ReturnType<typeof closeSetup>)=>h.run("UPDATE projects SET project_owner_email='other'")
+})) test("manual close rechecks before sending: "+reason,async t=>{
+  const h=closeSetup(t);await h.submit((await h.preview()).warnings);change(h);
+  await h.send();assert.deepEqual(h.writes,[]);
+  assert.equal(h.row().op_state,"blocked");assert.equal(h.row().op_result_code,reason);
+  assert.equal(h.row().op,"project_complete");assert.equal(h.row().op_dispatched_ms,null);
+});
+
+test("manual switch parks unsent work but never suppresses read-only reconciliation",async t=>{
+  const h=closeSetup(t);await h.submit((await h.preview()).warnings);
+  const read=h.transport.readProject!,patch=h.transport.patchProject!;
+  let reads=0;
+  h.transport.readProject=async(...args)=>{reads++;return read(...args)};
+  h.transport.patchProject=async(...args)=>{await patch(...args);throw Error("lost")};
+  h.config.manualCloseEnabled=false;
+  await h.send();assert.equal(reads,0);assert.deepEqual(h.writes,[]);assert.equal(h.row().op_state,"pending");
+  h.clock.now+=900001;h.config.manualCloseEnabled=true;
+  await h.send();assert.equal(h.row().op_state,"uncertain");
+  for(const entries of Object.values(h.live.propertiesWithHistory!)) entries[0].timestamp=new Date(h.clock.now).toISOString();
+  h.config.manualCloseEnabled=false;await h.send();
+  assert.equal(h.row().op_state,"applied");assert.deepEqual(h.writes,["complete"]);
+});
+
+test("claimed unsent create loses to close, even with its preflight already in flight",async t=>{
+  const h=closeSetup(t);h.task();assert.equal(await h.queue(),1);
+  const read=h.transport.readProject!;
+  h.transport.readProject=async(...args)=>{
+    const live=await read(...args);
+    await h.submit((await h.preview()).warnings);
+    return live;
+  };
+  await h.dispatch();assert.deepEqual(h.writes,[]);assert.equal(h.count("hubspot_object_links"),0);
+  h.transport.readProject=read;await h.send();assert.deepEqual(h.writes,["complete"]);
+});
+
+test("a sent create holds close until it settles, delivery still closes the existing ticket",async t=>{
+  const h=closeSetup(t);h.task();await h.queue();
+  const create=h.transport.create!;
+  let blocked="";
+  h.transport.create=async(...args)=>{
+    blocked=(await h.preview()).blocked??"";
+    return create(...args);
+  };
+  await h.dispatch();assert.equal(blocked,"CLOSE_OPEN_WRITES");
+  h.live.ticketIds.push("800");h.live.ticketStages!["800"]=hubspotStageIds["In Progress"];
+  const preview=await h.preview();assert.ok(preview.warnings.includes("linked:1"));
+  await h.submit(preview.warnings);await h.send();
+  await h.deliver("Accepted");await h.dispatch();assert.deepEqual(h.writes,["create","complete","close"]);
+});
+
+test("a blocked manual close does not hold back new tickets; a resubmitted one does",async t=>{
+  // A close that was refused never happened. Holding Tickets back until someone retries would
+  // stop automatic Tickets for the package with no way to undo it.
+  const h=closeSetup(t);
+  await h.submit((await h.preview()).warnings);
+  h.task("during");assert.equal(await h.queue(),0);
+  h.live.properties.hs_pipeline="elsewhere";await h.send();
+  assert.equal(h.row().op_state,"blocked");
+  assert.equal(await h.queue(),1);
+  h.live.properties.hs_pipeline=hubspotProjectPipelineId;
+  const next=await h.preview();
+  await h.submit(next.warnings,{requestId:"second",revision:next.revision});
+  h.task("after");assert.equal(await h.queue(),0);
+});
+
+test("review: a resubmitted close and an already claimed create serialize after rejection",async t=>{
+  const h=closeSetup(t);
+  await h.submit((await h.preview()).warnings);
+  h.live.properties.hs_pipeline="elsewhere";await h.send();
+  h.live.properties.hs_pipeline=hubspotProjectPipelineId;
+  h.task();assert.equal(await h.queue(),1);
+  const read=h.transport.readProject!;
+  h.transport.readProject=async(...args)=>{
+    const live=await read(...args),p=await h.preview();
+    await h.submit(p.warnings,{requestId:"retry",revision:p.revision});
+    return live;
+  };
+  await h.dispatch();assert.equal(h.count("hubspot_object_links"),0);
+  h.transport.readProject=read;await h.send();assert.deepEqual(h.writes,["complete"]);
+});
+test("review: worker requires an explicit bind grant of one, and honors role and management denials",async t=>{
+  const {initialDirectory}=await import("../db/admin-directory-store");
+  for(const mode of ["invalid","denied","role","valid"]){
+    const h=closeSetup(t);
+    await h.submit((await h.preview()).warnings);
+    const d=initialDirectory();
+    d.memberships.push({email:"pm",roleId:mode==="role"?"client":"project",departmentId:null,positionId:null});
+    h.insert("settings",{key:"admin.directory.v1",value:JSON.stringify(d)});
+    if(mode==="invalid") h.run("UPDATE account_permissions SET allowed=2");
+    if(mode==="denied") h.insert("account_permissions",{id:"manage",account_email:"pm",permission_key:"projects.manage",allowed:0});
+    await h.send();assert.deepEqual(h.writes,mode==="valid"?["complete"]:[],mode);
+  }
+});
+test("review: malformed directory after submission cannot authorize a close",async t=>{
+  const h=closeSetup(t);
+  await h.submit((await h.preview()).warnings);
+  h.insert("settings",{key:"admin.directory.v1",value:JSON.stringify({memberships:[]})});
+  await h.send();assert.deepEqual(h.writes,[]);
+  assert.equal(h.row().op_result_code,"CLOSE_PERMISSION_CHANGED");
+});
+test("rework write requires explicit opt-in",()=>{
+  for(const v of [undefined,"0","1"]) assert.equal(readHubSpotConfig({HUBSPOT_ENABLED:"1",HUBSPOT_PORTAL_ID:"700",HUBSPOT_PIPELINE_ID:"31",HUBSPOT_REWORK_WRITE_ENABLED:v})!.reworkWriteEnabled,v==="1");
+});
+
+async function reworkFixture(t:TestContext) {
+  const h=setup(t);
+  h.task("t","制作中");
+  assert.equal(await h.queue(),1);
+  await h.dispatch();
+  const remote=h.tickets[0],writes:Record<string,string>[]=[];
+  const apply=h.transport.complete;
+  h.transport.complete=h.transport.update=async (id,props,signal)=>{
+    writes.push(props);
+    h.clock.now+=2000;
+    await apply(id,props,signal);
+    if(props.hs_pipeline_stage===hubspotStageIds.Rework && !remote.properties.aigc_rework_required) {
+      remote.properties.aigc_rework_required="true";
+      remote.propertiesWithHistory!.aigc_rework_required=[{value:"true",timestamp:remote.properties.hs_lastmodifieddate!,sourceType:"AUTOMATION_PLATFORM",sourceId:"workflow"}];
+    }
+  };
+  const add=(id="t",n=1)=>h.insert("feedback",{id:id+n,language_project_id:id,project_id:"p",decision:"revision",summary:"fix "+id+n,
+    status:"Assigned for revision",rework_number:n,rework_confirmed_at:new Date(h.clock.now+n).toISOString(),rework_reasons:"Quality Issue;Other"});
+  const finish=(id="t")=>h.run("UPDATE feedback SET rework_completed_at=? WHERE language_project_id=? AND rework_completed_at IS NULL","2026-12-14T18:00:00Z",id);
+  const scan=()=>worker.enqueueHubSpotReworks(h,"o");
+  const ingest=()=>ingestHubSpotTicket(h.db,h.config,"o",remote);
+  h.config.reworkWriteEnabled=true;
+  return {...h,remote,updates:writes,add,finish,scan,ingest};
+}
+
+test("verified Rework and workflow echo stay local, preview completes, second round sets count, Accepted is preserved",async t=>{
+  const h=await reworkFixture(t);
+  h.add();await h.scan();await h.dispatch();
+  assert.deepEqual(h.updates[0],{hs_pipeline_stage:hubspotStageIds.Rework,rework_count:"1",rework_status:"In Rework",rework_reason:"Quality Issue;Other",rework_notes:"fix t1"});
+  assert.equal(h.link().sync_state,"synced");
+  await h.ingest();
+  assert.equal(h.link().sync_state,"synced");
+  assert.doesNotMatch(String(h.link().intake_flags_json),/external_rework/);
+  await h.scan();assert.equal(await h.dispatch(),false);
+  h.finish();await h.scan();await h.dispatch();
+  assert.equal(h.updates[1].hs_pipeline_stage,hubspotStageIds["Client Review"]);
+  assert.equal(h.updates[1].rework_status,"Rework Completed");
+  assert.equal(h.updates[1].rework_completion_date,"2026-12-15T00:00:00.000Z");
+  h.add("t",2);await h.scan();await h.dispatch();
+  assert.equal(h.updates[2].rework_count,"2");
+  h.finish();await h.scan();await h.dispatch();
+  h.remote.properties.acceptance_status="Accepted";
+  await h.ingest();
+  await h.deliver("Accepted");await h.dispatch();
+  assert.equal(h.updates[4].hs_pipeline_stage,hubspotStageIds.Completed);
+  assert.equal(Object.hasOwn(h.updates[4],"acceptance_status"),false);
+  assert.equal(h.link().sync_state,"synced");
+});
+test("project Ticket waits for every language, including when a frozen update is stale",async t=>{
+  const h=await reworkFixture(t);
+  h.task("u","制作中");
+  h.run("UPDATE hubspot_object_links SET binding_mode='manual_bind',language_project_id=NULL");
+  h.add();await h.scan();
+  h.config.reworkWriteEnabled=false;await h.dispatch();
+  assert.equal(h.jobs().at(-1)?.result_code,"FEATURE_DISABLED");
+  h.finish();h.add("u");h.add("t",2);
+  await h.scan();assert.equal(h.updates.length,0);
+  h.clock.now+=900001;h.config.reworkWriteEnabled=true;await h.dispatch();
+  assert.equal(h.updates.length,1);assert.equal(h.updates[0].rework_count,"3");
+  assert.equal(h.updates[0].rework_notes,"fix t2");
+  h.finish("t");await h.scan();await h.dispatch();
+  assert.equal(h.remote.properties.hs_pipeline_stage,hubspotStageIds.Rework);
+  h.finish("u");await h.scan();await h.dispatch();
+  assert.equal(h.remote.properties.hs_pipeline_stage,hubspotStageIds["Client Review"]);
+  assert.equal(h.remote.properties.rework_count,"3");
+});
+test("own Rework can close even with a frozen unsent preview",async t=>{
+  const h=await reworkFixture(t);
+  h.add();await h.scan();await h.dispatch();h.finish();await h.scan();
+  h.config.reworkWriteEnabled=false;
+  await h.deliver("Accepted");await h.dispatch();
+  assert.equal(h.remote.properties.hs_pipeline_stage,hubspotStageIds.Completed);
+  assert.equal(h.link().sync_state,"synced");
+});
+test("external Rework with local feedback still blocks writes and closing",async t=>{
+  const h=await reworkFixture(t);h.add();h.finish();
+  h.remote.properties.hs_pipeline_stage=hubspotStageIds.Rework;
+  await h.ingest();
+  assert.match(String(h.link().intake_flags_json),/external_rework/);
+  assert.equal(h.link().sync_state,"pending_review");
+  await h.scan();await h.deliver("Accepted");await h.dispatch();assert.equal(h.updates.length,0);
+});
+test("Deseret, scope, update gate, disabled rework and review all prevent enqueue",async t=>{
+  const h=await reworkFixture(t);h.add();
+  h.config.reworkWriteEnabled=false;await h.scan();
+  h.config.reworkWriteEnabled=true;h.config.ticketUpdateEnabled=false;await h.scan();
+  h.config.ticketUpdateEnabled=true;h.config.writeProjectAllowlist=["other"];await h.scan();
+  h.config.writeProjectAllowlist=undefined;
+  h.run("UPDATE hubspot_object_links SET sync_state='pending_review'");await h.scan();
+  h.run("UPDATE hubspot_object_links SET sync_state='synced'");
+  h.insert("deseret_project_links",{id:"p"});await h.scan();
+  assert.equal(h.jobs().length,1);
+});
+async function legacyDelivery(t:TestContext) {
+  const h=await reworkFixture(t);
+  const {hashHubSpotProperties}=await import("../lib/hubspot-contract.ts");
+  const old=await hashHubSpotProperties(h.remote.properties,1);
+  h.run("UPDATE hubspot_object_links SET last_outbound_hash=unhex(?),inbound_sync_hash=unhex(?)",old,old);
+  await h.deliver("Accepted");
+  Object.assign(h.remote.properties,{rework_count:"3",rework_completion_date:null});
+  return h;
+}
+test("upgrade: a current pending or expired unsent delivery survives the first poll",async t=>{
+  for(const running of [false,true]) {
+    const h=await legacyDelivery(t);
+    if(running) h.run("UPDATE hubspot_sync_jobs SET state='running',lease_owner='old',lease_until_ms=? WHERE operation='patch'",initial-1);
+    await h.ingest();await h.dispatch();
+    assert.equal(h.jobs().at(-1)?.result_code,"APPLIED_VERIFIED");
+  }
+});
+test("upgrade: never revive a delivery already invalidated by a prior remote edit",async t=>{
+  const h=await legacyDelivery(t);
+  h.run("UPDATE hubspot_object_links SET revision=revision+1");
+  await h.ingest();await h.dispatch();
+  assert.equal(h.updates.length,0);
+  assert.equal(h.jobs().at(-1)?.result_code,"LOCAL_SCOPE_CHANGED");
+});
+test("upgrade: lost readback of an old delivery still permits read-only proof",async t=>{
+  const h=await legacyDelivery(t),read=h.transport.read;
+  let n=0;
+  h.transport.read=async(...args)=>{if(++n===2)throw Error("lost");return read(...args)};
+  await h.dispatch();assert.equal(h.jobs().at(-1)?.state,"uncertain");
+  assert.equal((await h.reconcile()).reconciled,1);
+  assert.equal(h.updates.length,1);
+});
+test("review: a worker lost after sending Rework can recover from the first inbound read",async t=>{
+  const h=await reworkFixture(t);h.add();await h.scan();
+  const update=h.transport.update!;
+  h.transport.update=async(...args)=>{await update(...args);h.clock.now+=65000};
+  await h.dispatch();assert.equal(h.jobs().at(-1)?.state,"running");
+  await h.ingest();
+  assert.equal(h.link().sync_state,"pending_review");
+  assert.doesNotMatch(String(h.link().intake_flags_json),/external_rework/);
+  assert.equal((await h.reconcile()).reconciled,1);
+  assert.equal(h.link().sync_state,"synced");
+  assert.equal(h.updates.length,1);
+});
+test("review: delivery during a rate-limited preview is not stranded by a frozen retry",async t=>{
+  const h=await reworkFixture(t);h.add();await h.scan();await h.dispatch();h.finish();await h.scan();
+  h.transport.update=async()=>{
+    await h.deliver("Accepted");
+    throw new worker.HubSpotRejectedWrite(429,"RATE_LIMIT","rate-limit");
+  };
+  await h.dispatch();h.config.reworkWriteEnabled=false;
+  await h.dispatch();
+  assert.equal(h.remote.properties.hs_pipeline_stage,hubspotStageIds.Completed);
+});
+test("review: external input cannot assert local ownership or conceal a later unverified stage",async t=>{
+  const h=await reworkFixture(t);h.remote.localRework=true;
+  h.remote.properties.hs_pipeline_stage=hubspotStageIds.Rework;
+  await h.ingest();
+  assert.equal(JSON.parse(String(h.link().raw_snapshot_json)).localRework,undefined);
+  assert.match(String(h.link().intake_flags_json),/external_rework/);
+  const own=await reworkFixture(t);own.add();await own.scan();await own.dispatch();
+  own.remote.properties.hs_lastmodifieddate=new Date(own.clock.now+5000).toISOString();
+  delete own.remote.propertiesWithHistory;
+  await own.ingest();
+  assert.match(String(own.link().intake_flags_json),/external_rework/);
+});
+test("upgrade: a later manual edit to a new field is not a historical completion echo",async t=>{
+  const h=await reworkFixture(t);await h.deliver("Accepted");await h.dispatch();
+  const {hashHubSpotProperties}=await import("../lib/hubspot-contract.ts");
+  const hash=await hashHubSpotProperties(h.remote.properties,1);
+  h.run("UPDATE hubspot_object_links SET last_outbound_hash=unhex(?),inbound_sync_hash=unhex(?)",hash,hash);
+  const timestamp=new Date(h.clock.now+4500).toISOString();
+  Object.assign(h.remote.properties,{rework_count:"1",hs_lastmodifieddate:timestamp});
+  h.remote.propertiesWithHistory!.rework_count=[{sourceType:"CRM_UI",sourceId:"person",value:"1",timestamp}];
+  await h.ingest();
+  assert.match(String(h.link().intake_flags_json),/verify_completion_receipt/);
+});
+test("legacy hash still verifies a completed Ticket when new fields first appear",async t=>{
+  const h=await reworkFixture(t);
+  await h.deliver("Accepted");await h.dispatch();
+  const props=h.remote.properties;
+  const {hashHubSpotProperties,hubspotPropertyNames}=await import("../lib/hubspot-contract.ts");
+  assert.ok(hubspotPropertyNames.includes("rework_count"));
+  assert.ok(hubspotPropertyNames.includes("rework_completion_date"));
+  const legacy=await hashHubSpotProperties(props,1);
+  h.run("UPDATE hubspot_object_links SET last_outbound_hash=unhex(?),inbound_sync_hash=unhex(?)",legacy,legacy);
+  props.rework_count="4";props.rework_completion_date=null;
+  assert.notEqual(await hashHubSpotProperties(props),legacy);
+  await h.ingest();assert.equal(h.link().sync_state,"synced");
+  props.rework_count="5";await h.ingest();assert.equal(h.link().sync_state,"pending_review");
+});
+
+test("lost readback reconciles Rework after polling without retaining an external flag",async t=>{
+  const h=await reworkFixture(t);
+  h.add();await h.scan();
+  const read=h.transport.read;let calls=0;
+  h.transport.read=async (...args)=>{
+    if(++calls===2) throw Error("lost");
+    return read(...args);
+  };
+  await h.dispatch();assert.equal(h.jobs().at(-1)?.state,"uncertain");
+  await h.ingest();
+  assert.doesNotMatch(String(h.link().intake_flags_json),/external_rework/);
+  assert.equal((await h.reconcile()).reconciled,1);
+  assert.equal(h.link().sync_state,"synced");
+  assert.doesNotMatch(String(h.link().intake_flags_json),/external_rework/);
+  await h.scan();assert.equal(await h.dispatch(),false);
+});
+test("late workflow flag does not invalidate pending preview",async t=>{
+  const h=await reworkFixture(t);
+  const update=h.transport.update!;
+  h.transport.update=async (...args)=>{
+    await update(...args);
+    delete h.remote.properties.aigc_rework_required;
+    delete h.remote.propertiesWithHistory!.aigc_rework_required;
+  };
+  h.add();await h.scan();await h.dispatch();
+  h.transport.update=update;h.finish();await h.scan();
+  h.remote.properties.aigc_rework_required="true";
+  h.remote.properties.hs_lastmodifieddate=new Date(h.clock.now+1500).toISOString();
+  await h.ingest();await h.dispatch();
+  assert.equal(h.remote.properties.hs_pipeline_stage,hubspotStageIds["Client Review"]);
+  assert.equal(h.link().sync_state,"synced");
+});
+test("multiple rounds entirely offline converge on the last preview in one update",async t=>{
+  const h=await reworkFixture(t);
+  h.config.reworkWriteEnabled=false;
+  h.add();h.finish();h.add("t",2);h.finish();await h.scan();
+  assert.equal(h.jobs().length,1);
+  h.config.reworkWriteEnabled=true;await h.scan();await h.dispatch();await h.scan();await h.dispatch();
+  assert.equal(h.updates.length,1);assert.equal(h.updates[0].rework_count,"2");
+  assert.equal(h.updates[0].hs_pipeline_stage,hubspotStageIds["Client Review"]);
+});
+test("verified local Rework followed by manual return to Rework loses its close exception",async t=>{
+  const h=await reworkFixture(t);h.add();await h.scan();await h.dispatch();
+  const timestamp=new Date(h.clock.now+3000).toISOString();
+  h.remote.propertiesWithHistory!.hs_pipeline_stage.push({timestamp,value:hubspotStageIds.Rework,sourceType:"CRM_UI",sourceId:"other"});
+  h.remote.properties.hs_lastmodifieddate=timestamp;
+  await h.ingest();
+  assert.match(String(h.link().intake_flags_json),/external_rework/);
+  h.finish();await h.deliver("Accepted");await h.dispatch();
+  assert.equal(h.updates.length,1);
+});
+
+test("write-time stage exclusions and blockers also apply after selecting a candidate",async t=>{
+  const h=await reworkFixture(t);
+  h.add();
+  for(const stage of ["Completed","Draft","On Hold","Rework"] as const) {
+    const old=h.link().raw_snapshot_json;
+    h.run("UPDATE hubspot_object_links SET raw_snapshot_json=json_set(raw_snapshot_json,'$.properties.hs_pipeline_stage',?)",hubspotStageIds[stage]);
+    await h.scan();assert.equal(h.jobs().length,1);
+    h.run("UPDATE hubspot_object_links SET raw_snapshot_json=?",String(old));
+  }
+  h.run("UPDATE hubspot_object_links SET intake_flags_json=?",JSON.stringify(["external_hold"]));
+  await h.scan();assert.equal(h.jobs().length,1);
+  h.run("UPDATE hubspot_object_links SET intake_flags_json='[]'");
+  await h.scan();assert.equal(h.jobs().length,2);
+  h.remote.properties.hs_pipeline_stage=hubspotStageIds["On Hold"];
+  await h.dispatch();assert.equal(h.updates.length,0);
+});
+
+test("the transport sends only allowed rework shapes with both switches enabled",async t=>{
+  const {config}=setup(t),signal=new AbortController().signal;
+  const bodies:unknown[]=[];
+  const transport=createHubSpotTransport(config,"fixture",async (_url,init)=>{
+    if(init?.body) bodies.push(JSON.parse(String(init.body)));
+    return Response.json({portalId:"700"});
+  });
+  const properties={hs_pipeline_stage:hubspotStageIds.Rework,rework_count:"1",rework_reason:"Other",rework_notes:"change",rework_status:"In Rework"};
+  const send=(props:Record<string,string>)=>transport.update!("800",props,signal);
+  await assert.rejects(send(properties));
+  config.reworkWriteEnabled=true;
+  const invalid:Record<string,string>[]=[{rework_reason:"unknown"},{rework_count:"+1"},{hs_pipeline_stage:hubspotStageIds.Completed},{acceptance_status:"Accepted"}];
+  for(const patch of invalid)
+    await assert.rejects(send({...properties,...patch}));
+  assert.equal(bodies.length,0);
+  await send(properties);
+  assert.deepEqual(bodies,[{properties}]);
+});
+
+test("workflow update between preview dispatch and readback does not start review",async t=>{
+  const h=await reworkFixture(t);
+  const update=h.transport.update!;
+  h.transport.update=async (...args)=>{
+    await update(...args);
+    delete h.remote.properties.aigc_rework_required;
+    delete h.remote.propertiesWithHistory!.aigc_rework_required;
+  };
+  h.add();await h.scan();await h.dispatch();
+  h.finish();await h.scan();
+  h.transport.update=async (...args)=>{
+    await update(...args);
+    h.remote.properties.aigc_rework_required="true";
+    h.remote.propertiesWithHistory!.aigc_rework_required=[{value:"true",timestamp:h.remote.properties.hs_lastmodifieddate!,sourceType:"AUTOMATION_PLATFORM",sourceId:"workflow"}];
+  };
+  await h.dispatch();
+  assert.equal(h.link().sync_state,"synced");
+  assert.equal(h.jobs().at(-1)?.state,"applied");
 });

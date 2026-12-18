@@ -52,6 +52,7 @@ function reader(rows: Row[], bindings: Row[], projects: Row[] = [], waiting: Row
             project_id: extra.linkOwners?.[String(row.link_id)] ?? (extra.tickets ?? []).find(link => link.id === row.link_id)?.project_id ?? null,
             request_id: (extra.tickets ?? []).find(link => link.id === row.link_id)?.request_id ?? null }))))];
       }
+      if (statement === psql.P102) return [(extra.creates ?? []).filter(row => row.dispatched_ms != null && row.remote_object_id == null)];
       if (statement === psql.P113) return [extra.creates ?? []];
       if (statement.startsWith("SELECT sales_email,pm_email,client_id FROM project_requests")) return [(extra.requests ?? []).filter(row => row.id === args[0])];
       if (statement === psql.P10) return [rows.filter(row => row.client_id === args[1])];
@@ -72,6 +73,21 @@ const actor = (email: string, role: "project" | "client") => ({ email, role, gua
 const config = { intakeUnit: "project" as const, projectIntakeMode: "ledger" as const, sharedBindingEnabled: true, companyClients: { "22": "client" }, ownerEmails: {} } as never;
 const summary = (db: ReturnType<typeof reader>, who: ReturnType<typeof actor>, canBind = true, settings: unknown = config) =>
   hubSpotPlatformSummary(db as never, who, ["client"], canBind, settings as never, { intake: true });
+
+test("manual ticket eligibility exposes scope and pending creation without the underlying settings or job", async () => {
+  const pm = actor("pm@x", "project");
+  const db = reader([ledger()], [bound("p1", "pm@x")], [], [], [], { creates: [{ dispatched_ms: 100, remote_object_id: null }] });
+  const plain = await summary(db, pm);
+  assert.equal(plain.requiresProjectLink, undefined);
+  assert.equal(plain.sharedTicketsUnsettled, true);
+  assert.equal((await summary(db, pm, false)).sharedTicketsUnsettled, undefined);
+  for (const scope of [{ projectIntakeSince: 0 }, { intakeProjectAllowlist: ["5001"] }]) {
+    const scoped = await summary(db, pm, true, { ...(config as Row), ...scope });
+    assert.equal(scoped.requiresProjectLink, true);
+    assert.doesNotMatch(JSON.stringify(scoped), /projectIntakeSince|intakeProjectAllowlist|dispatched_ms/);
+  }
+  assert.equal((await summary(db, pm, true, { intakeUnit: "ticket", projectIntakeSince: 0 })).requiresProjectLink, undefined);
+});
 
 test("a shared HubSpot Project names the account's own linked projects and gives no Ticket IDs", async () => {
   const db = reader([ledger()], [bound("p1", "pm@x"), bound("p2", "pm@x", { auto_ticket: 0 }), bound("p9", "other@x")]);

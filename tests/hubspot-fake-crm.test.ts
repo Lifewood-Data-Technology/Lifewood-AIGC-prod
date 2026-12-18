@@ -59,6 +59,28 @@ test("single-object reads select properties and history independently, with only
   });
 });
 
+for(const first of ["create","patch"] as const) test("release concurrent Ticket and Project writes in either order: "+first,async()=>{
+  await withFixture(async(fixture,transport,signal)=>{
+    const project=fixture.crm.seedProject({id:"930000005"});
+    await transport.prepareCreate!(signal);
+    const gates=fixture.holdCloseRace();
+    const requests={
+      create:transport.create!(ticketProperties("task:race"),signal,"22",project.id),
+      patch:transport.patchProject!(project.id,{hs_pipeline_stage:projectStages.Completed,actual_completion_date:"2026-12-14"},signal)
+    };
+    try {
+      await Promise.race([Promise.all([gates.create.arrived,gates.patch.arrived]),...Object.values(requests).map(r=>r.then(()=>assert.fail("early reply")))]);
+      assert.equal(fixture.writes.length,0);
+      gates[first].release();
+      await requests[first];
+      assert.deepEqual(fixture.writes.map(w=>w.kind),[first==="patch"?"project.patch":"ticket.create"]);
+    } finally {gates.create.release();gates.patch.release()}
+    await Promise.all(Object.values(requests));
+    assert.equal(fixture.writes.length,2);
+    assert.equal((await transport.readProject!(project.id,signal,"close")).ticketStages?.[(await requests.create).id],"4243065534");
+  });
+});
+
 test("transport requests Ticket origin, Start Date, merged IDs and Project identity",async()=>{
   await withFixture(async(fixture,transport,signal)=>{
     const fields={aigc_origin_key:"task:read",aigc_start_date:"2026-12-14",hs_merged_object_ids:"123;456"};

@@ -91,13 +91,13 @@ export default function UnifiedProjectCreateDialog({ locale, clients, ownerName,
     : made.link === "unknown" || made.link === "elsewhere" ? t(`项目已创建。${made.linkText}`, `Project created. ${made.linkText}`)
     : made.tried ? unlinked : t("项目已创建。", "Project created.");
   /** Where the PM goes on from, when the form is no longer there. */
-  const onward = (made: Receipt) => made.link === "refused" ? t("可在项目列表点「编辑」重新关联。", ' Use "Edit" in the project list to link it.')
+  const onward = (made: Receipt) => made.link === "refused" ? t("可在项目列表中选择「更多 → 编辑项目」重新关联。", ' In the project list, select “More → Edit project” to link it.')
     // Not known: the server keeps the attempt, and the project's edit form settles it (design §6.5). The list alone cannot
     // say it ended.
     : made.link === "unknown" ? !made.attempt ? t("请在项目列表查看。", " See the project list.")
-      : t("请在项目列表点该项目的「编辑」，再点「重新核对」。", ' In the project list, use "Edit" on the project, then "Check again".')
+      : t("请在项目列表中选择「更多 → 编辑项目 → 重新核对」。", ' In the project list, select “More → Edit project → Check again”.')
     : made.link === "elsewhere" ? t("请在项目列表查看。", " See the project list.")
-    : made.link === "none" && made.tried ? t("可在项目列表点「编辑」关联。", ' Use "Edit" in the project list to link it.') : "";
+    : made.link === "none" && made.tried ? t("可在项目列表中选择「更多 → 编辑项目」关联。", ' In the project list, select “More → Edit project” to link it.') : "";
   const settled = (made: Receipt) => (made.link === "linked" && !made.linkNote) || (made.link === "none" && !made.tried);
   /** The form is gone: everything that was done, and what is still to do, said once through the page. */
   const tell = async (made: Receipt) => {

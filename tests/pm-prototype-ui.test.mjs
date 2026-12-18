@@ -5,7 +5,7 @@ import React,{act} from "react";
 import {JSDOM} from "jsdom";
 import {uiModule} from "./ui-module.mjs";
 const dom=new JSDOM('<div id="root" class="app-shell"></div>',{url:"http://localhost:3102/"});
-for(const key of ["window","document","HTMLElement","HTMLInputElement","HTMLTextAreaElement","HTMLSelectElement","Event","CustomEvent","Node","FormData"])globalThis[key]=dom.window[key];
+for(const key of ["window","document","Element","HTMLElement","HTMLInputElement","HTMLTextAreaElement","HTMLSelectElement","Event","CustomEvent","Node","FormData"])globalThis[key]=dom.window[key];
 dom.window.HTMLDialogElement.prototype.showModal=function(){this.open=true;};dom.window.HTMLDialogElement.prototype.close=function(){this.open=false;};
 globalThis.IS_REACT_ACT_ENVIRONMENT=true;
 const {createRoot}=await import("react-dom/client"),root=createRoot(document.getElementById("root"));
@@ -18,25 +18,36 @@ let mutations=[],opened="";
 const base={platform:data,locale:"zh",refreshPlatform:async()=>data,onOpen:id=>{opened=id;},onBack(){},mutate:async(action,payload)=>{mutations.push({action,payload});return {ok:true};},toast(){},renderFile(){return React.createElement("button",{},"查看文件");}};
 async function render(extra={}){await act(async()=>root.render(null));mutations=[];await act(async()=>root.render(React.createElement(Workspace,{...base,...extra})));}
 const button=(text,scope=document)=>[...scope.querySelectorAll("button")].find(b=>b.textContent.trim()===text);
-async function click(text,scope=document){const target=button(text,scope);assert.ok(target,`Missing button: ${text}`);await act(async()=>target.click());}
+// 2026-12-18 (layout B): secondary row actions live in the 「更多」 menu; a button not on the row is looked for there.
+async function menuButton(text,scope=document){
+ for(const trigger of [...scope.querySelectorAll(".row-menu-trigger")]){
+  await act(async()=>trigger.click());
+  const found=button(text,document.querySelector(".floating-row-menu")??document);
+  if(found)return found;
+  await act(async()=>trigger.click());
+ }
+ return undefined;
+}
+async function click(text,scope=document){const target=button(text,scope)??await menuButton(text,scope);assert.ok(target,`Missing button: ${text}`);await act(async()=>target.click());}
 const dialog=()=>[...document.querySelectorAll("dialog[open]")].at(-1);
+async function moreFilters(){const toggle=document.querySelector(".pm-more-filters");assert.ok(toggle,"Missing more filters");if(toggle.getAttribute("aria-expanded")!=="true")await act(async()=>toggle.click());}
 const pendingFeedback={id:"feedback-1",project_id:project.id,language_project_id:task.id,file_id:"final-v3",status:"Pending PM review",summary:"Shorten the ending",owner_name:"Sales A",created_at:"2026-10-24T01:00:00Z"};
 async function changeDeadline(value) {
  const input=dialog().querySelector('input[type=date]');
  await act(async()=>{Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,value);input.dispatchEvent(new Event('input',{bubbles:true}));});
 }
 for(const locale of ['zh','en']) test(`project date changes default to project only and preview explicit sync (${locale})`,async()=>{
- await render({locale});await click(locale==='zh'?'编辑':'Edit');await changeDeadline('2099-10-20');
+ await render({locale});await click(locale==='zh'?'编辑项目':'Edit project');await changeDeadline('2099-10-20');
  const radios=dialog().querySelectorAll('input[type=radio]');assert.equal(radios.length,2);assert.equal(radios[0].checked,true);
  await click(locale==='zh'?'保存':'Save',dialog());assert.equal(mutations.at(-1).payload.dueDateSync,'project');assert.equal(mutations.at(-1).payload.dueDateReview,undefined);
- await render({locale});await click(locale==='zh'?'编辑':'Edit');await changeDeadline('2099-10-20');
+ await render({locale});await click(locale==='zh'?'编辑项目':'Edit project');await changeDeadline('2099-10-20');
  await act(async()=>dialog().querySelectorAll('input[type=radio]')[1].click());
  assert.match(dialog().textContent,locale==='zh'?/会覆盖.*独立设置的日期/:/individual deadlines will be overwritten/);
  assert.match(dialog().textContent,/2099-09-30/);assert.match(dialog().textContent,/2099-10-20/);
  await click(locale==='zh'?'保存':'Save',dialog());assert.equal(mutations.at(-1).payload.dueDateSync,'unfinished');assert.match(mutations.at(-1).payload.dueDateReview,/^[a-f0-9]{64}$/);
 });
 test('date sync keeps its reviewed inventory until the user explicitly reviews changed targets',async()=>{
- const props={...base};await render();await click('编辑');await changeDeadline('2099-10-20');
+ const props={...base};await render();await click('编辑项目');await changeDeadline('2099-10-20');
  await act(async()=>dialog().querySelectorAll('input[type=radio]')[1].click());
  const updated={...data,languages:[{...task,status:'已交付',revision:4}]};
  await act(async()=>root.render(React.createElement(Workspace,{...props,platform:updated})));
@@ -44,13 +55,22 @@ test('date sync keeps its reviewed inventory until the user explicitly reviews c
  await click('重新核对范围',dialog());assert.equal(button('保存',dialog()).disabled,false);assert.match(dialog().textContent,/0 个语言任务、0 个视频/);
  await click('保存',dialog());assert.equal(mutations.at(-1).payload.dueDateSync,'unfinished');
 });
-const feedbackData={...data,languages:[{...task,status:"待最终确认",editor_email:"editor@example.test"}],customerFeedback:[pendingFeedback]};
+const feedbackData={...data,languages:[{...task,status:"待最终确认",rework_count:1,editor_email:"editor@example.test"}],customerFeedback:[pendingFeedback]};
 for(const locale of ["zh","en"]) test(`pending customer revisions have a working project manager entry (${locale})`,async()=>{
  await render({locale,selectedProjectId:project.id,platform:feedbackData});
  await click(locale==="zh"?"审核客户修改":"Review customer revisions");
  assert.match(dialog().textContent,/Shorten the ending/);
  await click(locale==="zh"?"确认并下发修改":"Confirm and assign revision",dialog());
- assert.deepEqual(mutations,[{action:"project.customer_feedback.resolve",payload:{feedbackId:"feedback-1",outcome:"assign_revision"}}]);
+ assert.equal(mutations.length,0);
+ assert.match(dialog().textContent,locale==="zh"?/这是第 2 次返修/:/Rework round 2/);
+ assert.match(dialog().textContent,locale==="zh"?/返修 1 次/:/Rework rounds: 1/);
+ assert.match(dialog().textContent,locale==="zh"?/至少选择一个/:/Select at least one/);
+ const choices=dialog().querySelectorAll("fieldset input[type=checkbox]");
+ assert.equal(choices.length,7);
+ if(locale==="en") assert.doesNotMatch(choices[0].closest("fieldset").textContent,/[一-龥]|rework_reason/);
+ await act(async()=>{choices[1].click();choices[6].click();});
+ await click(locale==="zh"?"确认并下发修改":"Confirm and assign revision",dialog());
+ assert.deepEqual(mutations,[{action:"project.customer_feedback.resolve",payload:{feedbackId:"feedback-1",outcome:"assign_revision",reworkReasons:"Quality Issue;Other",expectedRevision:"3"}}]);
  assert.equal(button(locale==="zh"?"确认并下发修改":"Confirm and assign revision",dialog()),undefined);
 });
 test("customer revision review returns details without an editor and preserves API errors",async()=>{
@@ -72,6 +92,7 @@ for(const reason of ["owner","permission","role","status","resolved","missing"])
 test("customer revision decisions serialize requests and keep rejected feedback retryable",async()=>{
  let release;const waiting=new Promise(resolve=>{release=resolve;});let count=0;
  await render({selectedProjectId:project.id,selectedLanguageId:task.id,platform:feedbackData,mutate:async()=>{count++;await waiting;return null;}});
+ await act(async()=>dialog().querySelector("fieldset input").click());
  const assign=button("确认并下发修改",dialog()),details=button("退回销售补充",dialog());
  await act(async()=>{assign.click();details.click();assign.click();});assert.equal(count,1);assert.equal(details.disabled,true);
  await act(async()=>release());assert.equal(assign.disabled,false);assert.match(dialog().textContent,/Shorten the ending/);assert.ok(dialog().querySelector('[role=alert]'));
@@ -79,7 +100,7 @@ test("customer revision decisions serialize requests and keep rejected feedback 
 test("revocation removes an open review and a late response cannot affect another task",async()=>{
  let release;const waiting=new Promise(resolve=>{release=resolve;});let count=0;
  const props={...base,selectedProjectId:project.id,selectedLanguageId:task.id,platform:feedbackData,mutate:async()=>{count++;await waiting;return {ok:true};}};
- await render(props);const stale=button("确认并下发修改",dialog());await act(async()=>stale.click());
+ await render(props);await act(async()=>dialog().querySelector("fieldset input").click());const stale=button("确认并下发修改",dialog());await act(async()=>stale.click());
  await act(async()=>root.render(React.createElement(Workspace,{...props,platform:{...feedbackData,permissions:{}}})));
  assert.equal(button("确认并下发修改"),undefined);await act(async()=>stale.click());assert.equal(count,1);
  await act(async()=>root.render(React.createElement(Workspace,{...props,platform:{...feedbackData,languages:[{...feedbackData.languages[0],id:"task-2"}],customerFeedback:[{...pendingFeedback,id:"feedback-2",language_project_id:"task-2"}]},selectedLanguageId:"task-2"})));
@@ -87,7 +108,7 @@ test("revocation removes an open review and a late response cannot affect anothe
 });
 test.after(async()=>{await act(async()=>root.unmount());dom.window.close();});
 test("portfolio matches the prototype hierarchy and keeps sales, exports and statuses logically placed",async()=>{
- await render();assert.equal(document.querySelector(".pm-pulse"),null);assert.ok(document.querySelector(".data-list-toolbar"));assert.ok(document.querySelector('select[aria-label="项目范围"]'));assert.ok(document.querySelector(".pm-project-table"));assert.equal(document.querySelector(".project-summary"),null);assert.equal(document.querySelector(".project-prototype-drawer"),null);assert.equal(document.querySelector(".page-heading p"),null);assert.equal([...document.querySelectorAll("option")].some(option=>["待补充资料","待交付"].includes(option.value)),false);assert.match(document.querySelector(".pm-project-table tbody").textContent,/销售：Sales A/);assert.doesNotMatch(document.querySelector(".pm-project-table tbody").textContent,/PRJ-HIDDEN|PM/);assert.equal(button("导出所选").disabled,true);const rowCheck=document.querySelector('.pm-project-table tbody input[type="checkbox"]');await act(async()=>rowCheck.click());assert.equal(button("导出所选").disabled,false);assert.ok(button("导出所选").closest(".data-list-result-actions"));await click("Brand launch");assert.equal(opened,project.id);
+ await render();assert.equal(document.querySelector(".pm-pulse"),null);assert.ok(document.querySelector(".data-list-toolbar"));assert.ok(document.querySelector('select[aria-label="项目范围"]'));assert.ok(document.querySelector(".pm-project-table"));assert.equal(document.querySelector(".project-summary"),null);assert.equal(document.querySelector(".project-prototype-drawer"),null);assert.equal(document.querySelector(".page-heading p"),null);assert.equal([...document.querySelectorAll("option")].some(option=>["待补充资料","待交付"].includes(option.value)),false);assert.match(document.querySelector(".pm-project-table tbody").textContent,/Fixture customer\s*Sales A/);assert.doesNotMatch(document.querySelector(".pm-project-table tbody").textContent,/PRJ-HIDDEN|PM/);assert.equal(button("导出所选"),undefined);assert.equal(button("取消选择"),undefined);const rowCheck=document.querySelector('.pm-project-table tbody input[type="checkbox"]');await act(async()=>rowCheck.click());assert.equal(button("导出所选").disabled,false);assert.ok(button("导出所选").closest(".data-list-result-actions"));await click("Brand launch");assert.equal(opened,project.id);
 });
 test("project list actions live in the page header", async () => {
  await render();
@@ -97,11 +118,13 @@ test("project list actions live in the page header", async () => {
  const toolbar = document.querySelector(".data-list-toolbar");
  assert.equal(button("人员负载", toolbar), undefined);
  assert.equal(button("新增项目", toolbar), undefined);
- assert.equal(toolbar.querySelectorAll(".pm-list-filters > label").length, 8);
+ assert.equal(toolbar.querySelectorAll(".pm-list-filters-main > label").length, 4);
+ await moreFilters();
+ assert.equal(document.querySelectorAll(".pm-list-filters-more > label").length, 4, "Sales, priority and the two due dates; the HubSpot filter joins only when HubSpot is on");
 });
 test("project, video and language forms are distinct native dialogs",async()=>{
  await render();await click("新增项目");assert.equal(dialog().querySelector("h2").textContent,"新增项目");assert.deepEqual([...dialog().querySelectorAll(".project-form-steps li")].map(li=>li.textContent),["1基本信息","2需求与资料","3视频规划与确认"]);assert.equal(dialog().querySelectorAll("[data-form-step=\"0\"] select").length,2);await click("取消",dialog());assert.equal(dialog(),undefined);
- await render({selectedProjectId:project.id});assert.ok(document.querySelector(".pm-overview-strip"));assert.ok(document.querySelector(".pm-task-table"));assert.equal(document.querySelector(".project-stage-map"),null);await click("编辑视频");assert.equal(dialog().querySelector("h2").textContent,"编辑视频");assert.ok(dialog().querySelector('input[type=number]'));assert.equal(dialog().querySelector('input[type=date]'),null,"Editing a video must not overwrite task deadlines");await click("取消",dialog());await click("添加语言版本");assert.equal(dialog().querySelector("h2").textContent,"新建语言版本");assert.equal(dialog().querySelectorAll('input[type=checkbox]').length,19,"Integrated language catalog retains R15 and Deseret options; R15 adds Cantonese, Spanish, Portuguese and Arabic; legacy region-less Arabic is not selectable");const languageNames=[...dialog().querySelectorAll('.pm-checks label')].map(label=>label.textContent);assert.deepEqual(languageNames.slice(0,2),["英语（美国）","英语（英国）"],"US English first, UK English explicitly labelled second");assert.equal(languageNames.includes("英语"),false);assert.equal(languageNames.some(name=>/未指定地区/.test(name)),false);assert.deepEqual(languageNames.filter(name=>["粤语","西班牙语","葡萄牙语","阿拉伯语"].includes(name)),["粤语","西班牙语","葡萄牙语","阿拉伯语"]);const languageChecks=dialog().querySelectorAll('.pm-checks input[type=checkbox]');assert.equal(languageChecks[1].disabled,true,"Existing languages (fixture task is en-GB) cannot be duplicated");assert.equal(languageChecks[0].disabled,false);
+ await render({selectedProjectId:project.id});assert.ok(document.querySelector(".pm-summary-band"));assert.ok(document.querySelector(".pm-task-table"));assert.equal(document.querySelector(".project-stage-map"),null);await click("编辑视频");assert.equal(dialog().querySelector("h2").textContent,"编辑视频");assert.ok(dialog().querySelector('input[type=number]'));assert.equal(dialog().querySelector('input[type=date]'),null,"Editing a video must not overwrite task deadlines");await click("取消",dialog());await click("添加语言版本");assert.equal(dialog().querySelector("h2").textContent,"新建语言版本");assert.equal(dialog().querySelectorAll('input[type=checkbox]').length,19,"Integrated language catalog retains R15 and Deseret options; R15 adds Cantonese, Spanish, Portuguese and Arabic; legacy region-less Arabic is not selectable");const languageNames=[...dialog().querySelectorAll('.pm-checks label')].map(label=>label.textContent);assert.deepEqual(languageNames.slice(0,2),["英语（美国）","英语（英国）"],"US English first, UK English explicitly labelled second");assert.equal(languageNames.includes("英语"),false);assert.equal(languageNames.some(name=>/未指定地区/.test(name)),false);assert.deepEqual(languageNames.filter(name=>["粤语","西班牙语","葡萄牙语","阿拉伯语"].includes(name)),["粤语","西班牙语","葡萄牙语","阿拉伯语"]);const languageChecks=dialog().querySelectorAll('.pm-checks input[type=checkbox]');assert.equal(languageChecks[1].disabled,true,"Existing languages (fixture task is en-GB) cannot be duplicated");assert.equal(languageChecks[0].disabled,false);
 });
 async function editField(field, value) {
  const prototype = Object.getPrototypeOf(field);
@@ -233,7 +256,7 @@ test("document retries upload only failed files against the original request", a
 test("legacy material status is normalized in the visible list and sales filter uses the sales account",async()=>{
  await render({platform:{...data,projects:[{...project,workflow_status:"待补充资料",status:"待补充资料"}]}});
  assert.equal(document.querySelector('.pm-status').textContent,"待分配");
- const sales=document.querySelector('select[aria-label="销售负责人筛选"]');
+ await moreFilters();const sales=document.querySelector('select[aria-label="销售负责人筛选"]');
  assert.ok(sales);assert.equal(sales.closest("label").querySelector(":scope > span").textContent,"销售负责人");assert.equal(sales.options[0].text,"全部");
  assert.equal(sales.options[1].value,"sales@example.test");
  await act(async()=>{sales.value="sales@example.test";sales.dispatchEvent(new Event("change",{bubbles:true}));});
@@ -253,14 +276,14 @@ test("project forms retain their input and display the exact API error inline",a
 });
 test("sales display uses the project account name when sales is absent from the team directory",async()=>{
  await render({platform:{...data,team:[],projects:[{...project,sales_name:"Sofia Rahman"}]}});
- assert.equal(document.querySelector('select[aria-label="销售负责人筛选"]').options[1].text,"Sofia Rahman");
+ await moreFilters();assert.equal(document.querySelector('select[aria-label="销售负责人筛选"]').options[1].text,"Sofia Rahman");
  assert.match(document.querySelector('.pm-project-table').textContent,/Sofia Rahman/);
  assert.doesNotMatch(document.querySelector('.pm-project-table').textContent,/@example/);
 });
-test("language bulk controls exist before selection and stay in the same toolbar",async()=>{
+test("language bulk controls appear with a selection in the same toolbar",async()=>{
  await render({selectedProjectId:project.id});
  const toolbar=document.querySelector('.pm-video-toolbar');
- assert.ok(toolbar);assert.equal(button("批量分配 / 调度").disabled,true);
+ assert.ok(toolbar);assert.equal(button("批量分配 / 调度"),undefined);
  await act(async()=>document.querySelector('.pm-task-table input[type=checkbox]').click());
  assert.equal(document.querySelector('.pm-video-toolbar'),toolbar);
  assert.equal(button("批量分配 / 调度").disabled,false);
@@ -279,7 +302,7 @@ test("reassignment requires notes and shows immediate-effect confirmation",async
 });
 test("team workload drills down to tasks; closed tasks cannot be assigned",async()=>{
  await render({platform:{...data,languages:[{...task,editor_email:"editor@example.test"}]}});await click("人员负载");await click("查看任务",dialog());assert.match(dialog().textContent,/Launch film/);await click("查看语言版本",dialog());assert.deepEqual([...dialog().querySelectorAll('[role=tab]')].map(node=>node.textContent),["概览","客户审片与讨论","制作流程","工作日报","任务文件","人员与交接记录"]);
- await render({selectedProjectId:project.id,platform:{...data,languages:[{...task,status:"已交付"}]}});assert.equal(button("分配人员").disabled,true);
+ await render({selectedProjectId:project.id,platform:{...data,languages:[{...task,status:"已交付"}]}});assert.equal((await menuButton("分配人员")).disabled,true);
 });
 test("route changes dismiss the old task dialogs without discarding list filters",async()=>{
  await render({selectedProjectId:project.id});await click("跟踪进度");assert.ok(dialog());
@@ -352,14 +375,14 @@ for (const locale of ["zh", "en"]) test(`project scope replaces portfolio cards 
  await click(locale==='zh'?'重置筛选':'Reset filters');assert.equal(scope.value,'all');assert.equal(document.querySelectorAll('.pm-project-table tbody tr').length,8);
 });
 
-test('project selection preserves mounted controls and does not add a conditional toolbar',async()=>{
+test('project selection mounts only the bulk actions and preserves the toolbar',async()=>{
  await render();const container=document.querySelector('.data-list'),toolbar=document.querySelector('.data-list-toolbar'),table=document.querySelector('.pm-project-table');
- const actions=[button('导出 CSV'),button('导出所选'),button('取消选择')];const summary=container.querySelector('.data-list-summary');
- assert.equal(actions[1].disabled,true);assert.equal(actions[2].disabled,true);
+ const exportAll=button('导出 CSV');const summary=container.querySelector('.data-list-summary');
+ assert.equal(button('导出所选'),undefined);assert.equal(button('取消选择'),undefined);
  await act(async()=>document.querySelector('.pm-project-table tbody input[type=checkbox]').click());
  assert.equal(document.querySelector('.data-list'),container);assert.equal(document.querySelector('.data-list-toolbar'),toolbar);assert.equal(document.querySelector('.pm-project-table'),table);assert.equal(container.querySelector('.data-list-summary'),summary);
- assert.equal(button('导出所选'),actions[1]);assert.equal(actions[1].disabled,false);assert.match(summary.textContent,/已选 1 项/);
- await click('取消选择');assert.equal(button('导出所选'),actions[1]);assert.equal(actions[1].disabled,true);assert.match(summary.textContent,/已选 0 项/);
+ assert.equal(button('导出 CSV'),exportAll);assert.ok(button('导出所选'));assert.ok(button('取消选择'));assert.match(summary.textContent,/已选 1 项/);
+ await click('取消选择');assert.equal(button('导出所选'),undefined);assert.equal(button('取消选择'),undefined);assert.match(summary.textContent,/已选 0 项/);
  assert.equal(document.querySelector('.pm-selection'),null);
 });
 
@@ -375,11 +398,11 @@ test('project refresh removes deleted or revoked selections without selecting th
  assert.equal(document.querySelector('.pm-project-table tbody input[type=checkbox]').checked,true);
  await act(async()=>root.render(React.createElement(Workspace,{...base,platform:{...data,projects:[]}})));
  assert.match(document.querySelector('.data-list-summary').textContent,/已选 0 项/);
- assert.equal(button('导出所选').disabled,true);
+ assert.equal(button('导出所选'),undefined);assert.equal(button('取消选择'),undefined);
  assert.doesNotMatch(document.querySelector('.pm-project-table').textContent,/Brand launch|Second project/);
  await act(async()=>root.render(React.createElement(Workspace,{...base,platform:{...data,projects:[project,second]}})));
  assert.equal([...document.querySelectorAll('.pm-project-table input[type=checkbox]')].some(input=>input.checked),false);
- assert.equal(button('导出所选').disabled,true);
+ assert.equal(button('导出所选'),undefined);assert.equal(button('取消选择'),undefined);
 });
 
 for(const locale of ['zh','en'])test(`missing or invalid deadlines are not overdue and sort after dated projects (${locale})`,async()=>{
@@ -397,8 +420,8 @@ for(const locale of ['zh','en'])test(`missing or invalid deadlines are not overd
  assert.equal(document.querySelectorAll('.pm-overdue-row').length,1);
  for(const name of ['Missing date','Empty date','Invalid date']){
   const row=[...document.querySelectorAll('.pm-project-table tbody tr')].find(node=>node.textContent.includes(name));
-  assert.equal(row.classList.contains('pm-overdue-row'),false);assert.equal(row.querySelector('td:nth-child(8)').classList.contains('pm-danger'),false);
-  assert.match(row.querySelector('td:nth-child(8)').textContent,/—/);
+  assert.equal(row.classList.contains('pm-overdue-row'),false);assert.equal(row.querySelector('td:nth-child(6)').classList.contains('pm-danger'),false);
+  assert.match(row.querySelector('td:nth-child(6)').textContent,/—/);
  }
  const sort=document.querySelector(`select[aria-label="${locale==='zh'?'排序':'Sort'}"]`);
  await act(async()=>{sort.value='due-desc';sort.dispatchEvent(new Event('change',{bubbles:true}));});
@@ -407,7 +430,7 @@ for(const locale of ['zh','en'])test(`missing or invalid deadlines are not overd
  await act(async()=>{scope.value='overdue';scope.dispatchEvent(new Event('change',{bubbles:true}));});
  assert.deepEqual(rowNames(),['Past date']);
  await click(locale==='zh'?'重置筛选':'Reset filters');
- const to=document.querySelector(`input[aria-label="${locale==='zh'?'截止结束':'Due to'}"]`);
+ await moreFilters();const to=document.querySelector(`input[aria-label="${locale==='zh'?'截止结束':'Due to'}"]`);
  await act(async()=>{Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(to,'2001-01-01');to.dispatchEvent(new Event('input',{bubbles:true}));});
  assert.deepEqual(rowNames(),['Past date','Closed date'],'A date range excludes entries without a real date');
  assert.equal(projects[0].due_date,null);assert.equal(projects[4].due_date,'2026-02-30','Display fixes do not rewrite history');
@@ -415,8 +438,8 @@ for(const locale of ['zh','en'])test(`missing or invalid deadlines are not overd
 
 test('missing language deadline is displayed without a false overdue warning',async()=>{
  await render({selectedProjectId:project.id,platform:{...data,projects:[{...project,due_date:null}],languages:[{...task,due_date:null}]}});
- assert.match(document.querySelector('.pm-overview-strip').textContent,/项目截止日期—/);
- const cell=document.querySelector('.pm-task-table tbody td:nth-child(7)');assert.equal(cell.textContent,'—');assert.equal(cell.classList.contains('pm-danger'),false);
+ assert.match(document.querySelector('.pm-summary-band').textContent,/项目截止 —/);
+ const cell=document.querySelector('.pm-task-table tbody td:nth-child(6)');assert.equal(cell.textContent,'—');assert.equal(cell.classList.contains('pm-danger'),false);
 });
 
 async function openMaintenance(kind) {
@@ -489,7 +512,8 @@ test('permanent project deletion is offered only to its current authorized proje
   {projects:[{...project,project_owner_email:''}]},
  ]) {
   await render({platform:{...data,...patch}});
-  assert.equal(button('更多'),undefined);
+  // 2026-12-18: 「编辑项目」 shares the 「更多」 menu now, so the menu may exist; deletion must still be absent.
+  assert.equal(await menuButton('永久删除项目…')===undefined,true);
  }
  const previousFetch=globalThis.fetch; const requests=[];
  globalThis.fetch=async(url,init={})=>{requests.push({url,method:init.method||'GET'});return Response.json({code:'PROJECT_HISTORY_PROTECTED'},{status:409});};
@@ -524,7 +548,7 @@ test('confirmed project cleanup clears selection and calls refresh only after co
   await act(async()=>{Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,project.name);input.dispatchEvent(new Event('input',{bubbles:true}));});
   await click('确认永久删除',dialog());
   assert.equal(posts,1);assert.equal(refreshed,1);assert.equal(backed,0);assert.equal(dialog(),undefined);
-  assert.equal(button('导出所选').disabled,true);
+  assert.equal(button('导出所选'),undefined);assert.equal(button('取消选择'),undefined);
  } finally {globalThis.fetch=previousFetch;}
 });
 

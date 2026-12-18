@@ -38,26 +38,26 @@ export function hubspotLinkRefusalText(locale: HubSpotLocale, failure: { status:
   if (failure.status === 0) return pick(locale, "网络异常或超时，未能读取 HubSpot。请重试。", "The network failed or timed out and HubSpot could not be read. Try again.");
   switch (failure.code) {
     case "linked_one_to_one": return pick(locale, "此项目已按一对一方式关联，请在原 AIGC 项目中查看。", "This is a one-to-one link. See the original AIGC project.");
-    case "request_intake": return pick(locale, "此项目已进入需求受理，不能在这里关联。", "This project is already in request intake and cannot be linked here.");
+    case "request_intake": return pick(locale, "该项目已进入需求受理流程，无法在此处关联。", "This project is already in request intake and cannot be linked here.");
     case "set_aside": return pick(locale, "项目已忽略，请在已忽略列表中恢复。", "Restore this project from Ignored.");
     case "recycled": return pick(locale, "此项目的关联记录已回收，当前不能关联。", "This project's link record has been retired and cannot be linked.");
-    case "HUBSPOT_NOT_FOUND": return pick(locale, "项目不可用，或不在你的业务范围内。", "The project is unavailable or outside your scope.");
+    case "HUBSPOT_NOT_FOUND": return pick(locale, "项目不可用，或不在您的业务范围内。", "The project is unavailable or outside your scope.");
     case "HUBSPOT_BINDING_DISABLED": return pick(locale, "关联 HubSpot 项目的功能尚未开启。", "Linking to HubSpot projects is not switched on.");
-    case "HUBSPOT_UNAVAILABLE": return pick(locale, "暂时读取不到 HubSpot，项目尚未关联。请稍后重新关联。", "HubSpot cannot be read right now, so the project is not linked. Link it again shortly.");
+    case "HUBSPOT_UNAVAILABLE": return pick(locale, "暂时无法读取 HubSpot 数据，项目尚未关联。请稍后重新关联。", "HubSpot data is unavailable. The project was not linked. Try linking again later.");
     case "HUBSPOT_BUSY": return pick(locale, "系统正忙，项目尚未关联。请稍后重新关联。", "The system is busy, so the project is not linked. Link it again shortly.");
-    case "HUBSPOT_CONFLICT": return pick(locale, "该 HubSpot 项目刚有变化。请重新关联，系统会按最新内容处理。", "The HubSpot project just changed. Link it again and the latest version is used.");
+    case "HUBSPOT_CONFLICT": return pick(locale, "该 HubSpot 项目已变更，请根据最新信息重新关联。", "The HubSpot project has changed. Link it again using the latest details.");
     case "HUBSPOT_PROJECT_ON_HOLD": return pick(locale, "该 HubSpot 项目正在等待复核，暂时不能关联新的项目。", "The HubSpot project is waiting for a review and cannot take another project for now.");
     case "HUBSPOT_BIND_TICKETS_UNSETTLED": return pick(locale, "该 HubSpot 项目下有工单正在创建，尚无法确定归属。请稍后重新关联。", "A ticket under this HubSpot project is still being created. Link it again shortly.");
     case "HUBSPOT_BIND_COMPANY_MISMATCH": return pick(locale, "该 HubSpot 项目的主公司属于另一位客户，不能关联到本项目。", "The HubSpot project's primary company belongs to another customer, so this project cannot be linked to it.");
     case "HUBSPOT_BIND_CONFIRM_COMPANY": return pick(locale, "该 HubSpot 项目的主公司已变化，请按下方显示的公司重新确认。", "The HubSpot project's primary company changed. Confirm the company shown below.");
-    case "HUBSPOT_BIND_FIRST_LINK_CHANGED": return pick(locale, "该 HubSpot 项目下的已有工单有变化，请重新确认。", "The tickets this HubSpot project already has changed. Confirm again.");
+    case "HUBSPOT_BIND_FIRST_LINK_CHANGED": return pick(locale, "该 HubSpot 项目的工单已变更，请重新确认。", "The tickets on this HubSpot project have changed. Confirm again.");
     case "HUBSPOT_TICKET_PREVIEW_CHANGED": {
       const now = Number(failure.details?.candidates);
       return Number.isFinite(now) ? pick(locale, `待创建的工单数已变为 ${now} 张。请核对后重新关联。`, `The number of tickets to create is now ${now}. Check it and link again.`)
-        : pick(locale, "待创建的工单数有变化。请核对后重新关联。", "The number of tickets to create changed. Check it and link again.");
+        : pick(locale, "待创建的工单数量已变更。请核对后重新关联。", "The number of tickets to create changed. Check it and link again.");
     }
     case "HUBSPOT_BIND_PROJECT_INELIGIBLE":
-      if (reasons.includes("missing")) return pick(locale, "在 HubSpot 中找不到该项目，不能关联。", "The project could not be found in HubSpot.");
+      if (reasons.includes("missing")) return pick(locale, "在 HubSpot 中未找到该项目，无法关联。", "The project could not be found in HubSpot.");
       if (reasons.includes("company_changed")) return pick(locale, "该 HubSpot 项目的主公司已变化，暂时不能关联。", "The primary company changed. This project cannot be linked right now.");
       if (reasons.includes("aigc_created")) return pick(locale, "该项目由 AIGC 创建，不能另行关联。", "This project was created by AIGC and cannot take another link.");
       for (const code of ["linked_one_to_one", "request_intake", "set_aside", "recycled"]) {
@@ -73,9 +73,9 @@ export function hubspotLinkRefusalText(locale: HubSpotLocale, failure: { status:
       if (first === "PROJECT_PAUSED") return pick(locale, "本项目已暂停，恢复后才能关联。", "This project is paused. Resume it before linking.");
       if (first === "DESERET_PROJECT") return pick(locale, "本项目由 Deseret 系统推送，已有固定的 HubSpot 项目，不能另行关联。", "This project comes from Deseret and already has its own HubSpot project.");
       if (first === "CUSTOMER_MISMATCH") return pick(locale, "本项目的客户与该 HubSpot 项目的客户不同，不能关联。", "This project's customer differs from the HubSpot project's customer.");
-      if (first === "FOREIGN_TICKETS") return pick(locale, "本项目已有的工单属于另一个 HubSpot 项目，不能关联到这里。", "This project already has tickets of another HubSpot project.");
+      if (first === "FOREIGN_TICKETS") return pick(locale, "本项目的工单已属于其他 HubSpot 项目，无法关联至该项目。", "This project cannot be linked because its tickets belong to another HubSpot project.");
       if (first === "OPEN_WRITES") return pick(locale, "本项目有工单正在创建，请稍后重新关联。", "A ticket of this project is still being created. Link it again shortly.");
-      if (first === "PROJECT_UNAVAILABLE") return pick(locale, "本项目不可用，或不在你的业务范围内。", "This project is unavailable or outside your scope.");
+      if (first === "PROJECT_UNAVAILABLE") return pick(locale, "本项目不可用，或不在您的业务范围内。", "This project is unavailable or outside your scope.");
       return pick(locale, "本项目当前不能关联。", "This project cannot be linked right now.");
     default: return failure.status === 409 ? pick(locale, "该 HubSpot 项目当前不能关联 AIGC 项目。", "The HubSpot project cannot take AIGC projects right now.")
       : hubspotErrorText(locale, failure.status).replace(/工单/g, "项目").replace(/ticket/g, "project");
@@ -165,7 +165,7 @@ export const hubspotLinkUnknownText = (choice: HubSpotLinkChoice, locale: HubSpo
 /** The server would not settle it for this account (the project or the HubSpot Project cannot be reached now): that says
  * nothing of the request either, so it is still not known (Codex review 4). */
 const unreachableText = (choice: HubSpotLinkChoice, locale: HubSpotLocale) => { const name = projectLabel(choice.candidate, locale);
-  return pick(locale, `暂时无法核实是否已关联到 HubSpot 项目「${name}」：本项目或该 HubSpot 项目现在无法访问（可能已删除或权限已变更）。`,
+  return pick(locale, `暂时无法核实是否已关联到 HubSpot 项目「${name}」：本项目或该 HubSpot 项目当前无法访问（可能已删除或权限已变更）。`,
     `It cannot be checked now whether the project is linked to the HubSpot project "${name}": this project or the HubSpot project cannot be reached now (it may have been deleted, or access changed).`); };
 /** Refusals of a link that say nothing was written (Codex review 4, F04): HubSpot could not be read before anything was
  * written, or the server was too busy to start. Any other failure of the server, or of what stands before it, is settled. */
@@ -267,8 +267,8 @@ export async function recheckHubSpotLink(choice: HubSpotLinkChoice, projectId: s
   if (current.status === "linked") return told(linked(Boolean(current.autoTicket)));
   if (current.status === "elsewhere") return told(elsewhere);
   return told({ ok: false, state: "refused", text: operationState === "linked"
-    ? pick(locale, `已核对：这次关联曾经生效，但本项目现在没有关联到 HubSpot 项目「${name}」。`, `Checked: this link was made, but the project is not linked to the HubSpot project "${name}" now.`)
-    : pick(locale, `已核对：尚未关联到 HubSpot 项目「${name}」，未应答的那次请求已作废。`, `Checked: it is not linked to the HubSpot project "${name}", and the request that was not answered can no longer take effect.`) });
+    ? pick(locale, `已核对：本次关联曾生效，但本项目当前未关联至 HubSpot 项目「${name}」。`, `Checked: this link was made, but the project is not linked to the HubSpot project "${name}" now.`)
+    : pick(locale, `已核对：尚未关联到 HubSpot 项目「${name}」，此前未收到响应的关联请求已作废。`, `Verification complete. The project is not linked to the HubSpot project "${name}". The unanswered link request has been invalidated.`) });
 }
 
 type Bound = { linkId: string; revision: number; first: boolean; bound: { projectId: string; autoTicket: boolean }[]; baselineTicketIds: string[] };
@@ -304,14 +304,14 @@ export async function linkProjectToHubSpot(choice: HubSpotLinkChoice, clientId: 
   if (!opened.ok) {
     if (opened.code === "HUBSPOT_LINK_IN_PROGRESS") {
       const held = isRow(opened.details?.operation) ? opened.details!.operation as Row : null, until = opened.details?.expiresMs;
-      return refused(pick(locale, "本项目另有一次关联还没有结果，请稍后在项目列表点「编辑」查看。", 'Another link of this project has no result yet. Check it later with "Edit" in the project list.'), { held: {
+      return refused(pick(locale, "本项目另有一次关联尚未返回结果，请稍后在项目列表中选择「更多 → 编辑项目」查看。", 'Another link request for this project is pending. In the project list, select “More → Edit project” to check its status later.'), { held: {
         operationId: held && typeof held.operationId === "string" ? held.operationId : null, linkId: held && typeof held.linkId === "string" ? held.linkId : null,
         externalProjectId: held && typeof held.externalProjectId === "string" ? held.externalProjectId : null, name: held && typeof held.name === "string" ? held.name : null,
         expiresMs: isCount(until) ? until : null } });
     }
     // An attempt of the project was opened since this form read it: this one is not the latest choice (D03). The form that
     // is still there reads the project again; one that is gone says nothing.
-    if (opened.code === "HUBSPOT_LINK_SUPERSEDED") return quiet(refused(pick(locale, "本项目的关联情况刚有变化，已重新读取。请重新选择。", "The project's link changed meanwhile and was read again. Choose again."), { reread: true }));
+    if (opened.code === "HUBSPOT_LINK_SUPERSEDED") return quiet(refused(pick(locale, "本项目的关联状态已变更，列表已刷新。请重新选择。", "The project link has changed. The list has been refreshed. Select again."), { reread: true }));
     if (uncertainOpen(opened)) {
       // The attempt may have been recorded all the same: it is voided, so that it holds nothing, and the version it made is
       // the one to go on from. Nothing of a link was sent.
@@ -334,7 +334,7 @@ export async function linkProjectToHubSpot(choice: HubSpotLinkChoice, clientId: 
     return refused(hubspotLinkRefusalText(locale, opened));
   }
   // The same attempt ended already (it cannot be, for a new one): nothing is sent for it.
-  if (opened.data.state !== "open") return refused(pick(locale, "这次关联已结束，没有发出关联请求。", "This link has ended; nothing was sent."), { reread: true });
+  if (opened.data.state !== "open") return refused(pick(locale, "本次关联已结束，未发出关联请求。", "This link has ended; nothing was sent."), { reread: true });
   const attempt: HubSpotLinkAttempt = { operationId, linkId: seen.id, openedMs: opened.data.openedMs }, mark = { version: attempt.openedMs };
   own?.(attempt);
   /** What ends before the link is sent voids the attempt, so that nothing of it can arrive later: for the sign-in that
@@ -415,8 +415,8 @@ export async function linkProjectToHubSpot(choice: HubSpotLinkChoice, clientId: 
     // Only a complete list is put before the PM again, held to the rule of the candidates (Codex review 5): one that is
     // not complete is read afresh, by choosing the Project again.
     if (!facts || !validFirstLink(facts.ticketCount, facts.ticketsElsewhere, facts.ticketIds, facts.digest))
-      return refused(pick(locale, "该 HubSpot 项目下的已有工单有变化，但变化后的内容未能完整读取。请重新选择该 HubSpot 项目。",
-        "The tickets this HubSpot project already has changed, and what they are now could not be read in full. Choose the HubSpot project again."), { choice: null });
+      return refused(pick(locale, "该 HubSpot 项目的工单已变更，未能读取完整清单。请重新选择该 HubSpot 项目。",
+        "The ticket list has changed and could not be retrieved in full. Select the HubSpot project again."), { choice: null });
     return refused(text, { choice: { ...choice, firstConfirmed: false, candidate: { ...seen, binding: "unlinked", bindingCount: 0, ownBindingCount: 0, ticketCount: facts.ticketCount as number,
       ticketIds: facts.ticketIds as string[], ticketsElsewhere: (facts.ticketsElsewhere as number | undefined) ?? 0, baselineDigest: facts.digest as string } } });
   }
@@ -610,7 +610,7 @@ function CompanyCheck({ locale, choice, clientName, disabled, required = false, 
     onChange={event => onChange({ ...choice, companyConfirmed: event.target.checked })} />
     <span>{pick(locale, `确认 HubSpot 公司「${companyLabel(choice.candidate)}」属于客户「${clientName}」（必选）`,
       `Confirm that the HubSpot company "${companyLabel(choice.candidate)}" belongs to the customer "${clientName}" (required)`)}
-      <small>{pick(locale, "只对这个 HubSpot 项目生效，不改动客户与公司的对应设置。", "This applies to this HubSpot project only; the customer's company settings are not changed.")}</small></span></label>;
+      <small>{pick(locale, "仅对该 HubSpot 项目生效，不改动客户与公司的对应设置。", "This applies to this HubSpot project only; the customer's company settings are not changed.")}</small></span></label>;
 }
 /** `dueCount` null: the project does not exist yet, so its language versions are not known. */
 function AutoTicketCheck({ locale, choice, dueCount, disabled, onChange }: { locale: HubSpotLocale; choice: HubSpotLinkChoice; dueCount: number | null; disabled: boolean; onChange: (choice: HubSpotLinkChoice) => void }) {
@@ -859,8 +859,8 @@ export function HubSpotProjectLinkEditor({ locale, summary, project, languages, 
     if (outcome.ok) return [outcome.autoTicketNote ? pick(locale, `项目「${name}」${outcome.autoTicketNote}`, `Project "${name}": ${outcome.autoTicketNote}`)
       : pick(locale, `项目「${name}」已关联到 HubSpot 项目「${projectLabel(sent.candidate, locale)}」。`, `Project "${name}" is linked to the HubSpot project "${projectLabel(sent.candidate, locale)}".`), outcome.autoTicketNote ? "error" : "success"];
     if (outcome.state === "refused") return [pick(locale, `项目「${name}」尚未关联到 HubSpot 项目。${outcome.text}`, `Project "${name}" is not linked to a HubSpot project. ${outcome.text}`), "error"];
-    if (outcome.state === "unknown") return [pick(locale, `项目「${name}」的关联结果未确认。请在项目列表点该项目的「编辑」，再点「重新核对」。`,
-      `Whether the project "${name}" was linked is not known. In the project list, use "Edit" on the project, then "Check again".`), "error"];
+    if (outcome.state === "unknown") return [pick(locale, `项目「${name}」的关联结果尚未确认。请在项目列表中选择「更多 → 编辑项目 → 重新核对」。`,
+      `Whether the project "${name}" was linked is not known. In the project list, select “More → Edit project → Check again”.`), "error"];
     return [pick(locale, `项目「${name}」：${outcome.text}请在项目列表查看。`, `Project "${name}": ${outcome.text} See the project list.`), "error"];
   };
   const notify = async (outcome: HubSpotLinkOutcome, sent: HubSpotLinkChoice) => {
@@ -920,7 +920,7 @@ export function HubSpotProjectLinkEditor({ locale, summary, project, languages, 
   }
   // Another account's attempt that still holds the project (its manager changed since): only until when.
   if (held?.live && !held.mine) return !offers ? null : <div className="full-field hs-pl-field"><span className="hs-pl-label">{label}</span>
-    <Notice tone="warn" title={pick(locale, `本项目有一次关联还没有结果，请在 ${new Date(held.expiresMs).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })} 之后再试。`,
+    <Notice tone="warn" title={pick(locale, `本项目有一次关联尚未返回结果，请于 ${new Date(held.expiresMs).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })} 之后重试。`,
       `A link of this project has no result yet. Try again after ${new Date(held.expiresMs).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}.`)} />
   </div>;
   // Nothing can be linked here: what settling found is said, and nothing more is shown.

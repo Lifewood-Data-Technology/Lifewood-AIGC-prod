@@ -67,10 +67,11 @@ export function readHubSpotConfig(values: Readonly<Record<string,string|undefine
   return {portalId,pipelineId,timeZone,companyClients,envCompanyIds:Object.keys(companyClients),...(sharedCompanies.length?{sharedCompanies}:{}),
     ownerEmails:mappings(values.HUBSPOT_OWNER_EMAILS),integrationSourceId:values.HUBSPOT_SOURCE_ID,
     createEnabled:values.HUBSPOT_CREATE_ENABLED === "1",uniqueRequestPropertyVerified:values.HUBSPOT_UNIQUE_REQUEST_ID_VERIFIED === "1",
+    reworkWriteEnabled:values.HUBSPOT_REWORK_WRITE_ENABLED==="1",
     ticketUpdateEnabled:rawUpdate === "1",
     sharedTicketEnabled:rawSharedTicket === "1",
     noteEnabled:values.HUBSPOT_NOTE_ENABLED === "1",workbenchOrigin:values.LIFEWOOD_PUBLIC_ORIGIN,intakeUnit,projectPipelineId,projectIntakeMode,sharedBindingEnabled:rawBinding === "1",
-    projectCompleteEnabled:values.HUBSPOT_PROJECT_COMPLETE_ENABLED === "1",deseretProjectEnabled:values.HUBSPOT_DESERET_PROJECT_ENABLED === "1",
+    manualCloseEnabled:values.HUBSPOT_MANUAL_CLOSE_ENABLED === "1",projectCompleteEnabled:values.HUBSPOT_PROJECT_COMPLETE_ENABLED === "1",deseretProjectEnabled:values.HUBSPOT_DESERET_PROJECT_ENABLED === "1",
     uniqueProjectPropertyVerified:values.HUBSPOT_UNIQUE_PROJECT_ID_VERIFIED === "1",
     ...(allowlist.length ? {writeProjectAllowlist:allowlist} : {}),
     ...(intakeAllowlist.length ? {intakeProjectAllowlist:intakeAllowlist} : {}),...(intakeSince !== undefined ? {projectIntakeSince:intakeSince} : {}),
@@ -196,7 +197,7 @@ export function createHubSpotTransport(config:HubSpotConfig, token:string, send:
   }
   const projectRoot="/crm/v3/objects/0-970";
   const projectFields=[...hubspotProjectPropertyNames,"hs_lastmodifieddate","hs_createdate","aigc_project_id"];
-  async function readProject(id:string,signal:AbortSignal) {
+  async function readProject(id:string,signal:AbortSignal,purpose?:"close") {
     await checkIdentity(signal);
     const path=projectRoot+"/"+decimal(id)+"?"+new URLSearchParams({properties:projectFields.join(","),propertiesWithHistory:"hs_pipeline_stage,actual_completion_date"});
     let raw:Result;
@@ -208,7 +209,7 @@ export function createHubSpotTransport(config:HubSpotConfig, token:string, send:
       catch (missing) {throw (missing as {status?:number}).status===404 ? Object.assign(missing as object,{projectMissing:true}) : missing;}
     }
     let primaryCompanyId:string|null=null,ambiguousPrimary=false;
-    const ticketIds:string[]=[],dealIds:string[]=[];
+    const ticketIds:string[]=[],dealIds:string[]=[],ticketStages:Record<string,string>={};
     if(!raw.archived) {
       for(const row of await associated("0-970",raw.id,"companies",signal))
         if(row.associationTypes.some(type=>type.category==="HUBSPOT_DEFINED" && type.typeId===hubspotAssociationTypes.projectPrimaryCompany)) {
@@ -229,14 +230,23 @@ export function createHubSpotTransport(config:HubSpotConfig, token:string, send:
       // duplicate be created.
       const otherPipeline=new Set<string>();
       for(let i=0;i<ticketIds.length;i+=100) {
-        const batch=await request<{results:{id:string;properties:{hs_pipeline?:string|null}}[]}>("/crm/v3/objects/tickets/batch/read",signal,"POST",
-          {inputs:ticketIds.slice(i,i+100).map(id=>({id})),properties:["hs_pipeline"]});
-        for(const ticket of batch.results) if(ticket.properties.hs_pipeline!=null && String(ticket.properties.hs_pipeline)!==config.pipelineId) otherPipeline.add(decimal(String(ticket.id)));
+        const batch=await request<{results:{id:string;properties:{hs_pipeline?:string|null;hs_pipeline_stage?:string|null}}[]}>("/crm/v3/objects/tickets/batch/read",signal,"POST",
+          {inputs:ticketIds.slice(i,i+100).map(id=>({id})),properties:purpose==="close"?["hs_pipeline","hs_pipeline_stage"]:["hs_pipeline"]})
+          .catch(error=>{
+            // Only close statistics are advisory. Never persist a partial batch in the ledger.
+            if(purpose!=="close" || signal.aborted) throw error;
+            return {results:[]};
+          });
+        for(const ticket of batch.results) {
+          const id=decimal(String(ticket.id));
+          if(ticket.properties.hs_pipeline!=null && String(ticket.properties.hs_pipeline)!==config.pipelineId) otherPipeline.add(id);
+          else if(ticket.properties.hs_pipeline===config.pipelineId && ticket.properties.hs_pipeline_stage) ticketStages[id]=ticket.properties.hs_pipeline_stage;
+        }
       }
       ticketIds.splice(0,ticketIds.length,...ticketIds.filter(id=>!otherPipeline.has(id)));
     }
     if(ambiguousPrimary) primaryCompanyId=null;
-    return {id:decimal(raw.id),portalId:config.portalId,archived:raw.archived===true,properties:raw.properties,primaryCompanyId,ticketIds,dealIds,
+    return {id:decimal(raw.id),portalId:config.portalId,archived:raw.archived===true,properties:raw.properties,primaryCompanyId,ticketIds,dealIds,...(purpose==="close"?{ticketStages}:{}),
       propertiesWithHistory:raw.propertiesWithHistory ?? {}};
   }
   /** Plan v3 §3.4: a company's display name, read only for companies the settings do not know (staged or project-only). */
@@ -281,9 +291,9 @@ export function createHubSpotTransport(config:HubSpotConfig, token:string, send:
     },
     async update(id,properties,signal) {
       if(config.ticketUpdateEnabled!==true || !validTicketUpdate(properties)) throw Error("Ticket update not allowed");
-      const {aigc_start_date}=properties;
+      if("rework_count" in properties && config.reworkWriteEnabled!==true) throw Error("Ticket rework not allowed");
       await checkIdentity(signal);
-      await request(root+"/"+decimal(id),signal,"PATCH",{properties:{aigc_start_date}},true);
+      await request(root+"/"+decimal(id),signal,"PATCH",{properties},true);
     },
     async complete(id,properties,signal) {
       await checkIdentity(signal);

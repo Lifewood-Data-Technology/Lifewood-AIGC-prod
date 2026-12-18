@@ -88,10 +88,14 @@ export const hubspotPropertyNames = [
   "hs_pipeline","hs_pipeline_stage","subject","content","hubspot_owner_id","hs_ticket_priority","service_type",
   "aigc_language","aigc_video_duration","aigc_video_style","planned_video_quantity","aigc_start_date",
   "target_completion_date","actual_completion_date","acceptance_status","acceptance_date","aigc_rework_required",
-  "rework_reason","rework_status","rework_notes","hold_reason",
+  "rework_reason","rework_status","rework_notes","hold_reason","rework_count","rework_completion_date",
 ] as const;
-const reworkReasons = ["Client Requirement Change","Quality Issue","Content Error","Language / Localization Issue","Style Mismatch","Technical Issue","Other"];
-const dateProperties = new Set(["aigc_start_date","target_completion_date","actual_completion_date","acceptance_date"]);
+export const reworkReasonZh: Record<string, string> = {
+  "Client Requirement Change": "客户需求变更", "Quality Issue": "质量问题", "Content Error": "内容错误",
+  "Language / Localization Issue": "语言 / 本地化问题", "Style Mismatch": "风格不符", "Technical Issue": "技术问题", Other: "其他",
+};
+export const reworkReasons = ["Client Requirement Change","Quality Issue","Content Error","Language / Localization Issue","Style Mismatch","Technical Issue","Other"];
+const dateProperties = new Set(["aigc_start_date","target_completion_date","actual_completion_date","acceptance_date","rework_completion_date"]);
 export type HubSpotProperties = Readonly<Record<string,unknown>>;
 function canonicalValue(key: string, value: unknown) {
   if (value == null || value === "") return value ?? null;
@@ -99,7 +103,7 @@ function canonicalValue(key: string, value: unknown) {
     const reasons = new Set(value.split(";"));
     return [...reworkReasons.filter(reason=>reasons.has(reason)), ...[...reasons].filter(reason=>!reworkReasons.includes(reason)).sort()];
   }
-  if (key === "planned_video_quantity" && /^\d+$/.test(String(value))) return BigInt(String(value)).toString();
+  if ((key === "planned_video_quantity" || key === "rework_count") && /^\d+$/.test(String(value))) return BigInt(String(value)).toString();
   if (dateProperties.has(key)) {
     const calendar=/^(\d{4}-\d{2}-\d{2})(?:T|$)/.exec(String(value));
     if(calendar && (!Number.isFinite(Date.parse(calendar[1])) || new Date(calendar[1]).toISOString().slice(0,10)!==calendar[1]))return value;
@@ -109,9 +113,10 @@ function canonicalValue(key: string, value: unknown) {
   return value;
 }
 
-export async function hashHubSpotProperties(props: HubSpotProperties): Promise<string> {
-  const fields = hubspotPropertyNames.map(key=>Object.hasOwn(props, key) ? [key,1,canonicalValue(key,props[key])] : [key,0]);
-  const bytes = new TextEncoder().encode(JSON.stringify([1,fields]));
+export async function hashHubSpotProperties(props: HubSpotProperties, version:1|2=2): Promise<string> {
+  const names=version===1 ? hubspotPropertyNames.filter(k=>k!=="rework_count" && k!=="rework_completion_date") : hubspotPropertyNames;
+  const fields = names.map(key=>Object.hasOwn(props, key) ? [key,1,canonicalValue(key,props[key])] : [key,0]);
+  const bytes = new TextEncoder().encode(JSON.stringify([version,fields]));
   const digest = await crypto.subtle.digest("SHA-256",bytes);
   return Array.from(new Uint8Array(digest), byte=>byte.toString(16).padStart(2,"0")).join("");
 }
@@ -147,6 +152,7 @@ export interface HubSpotLinkSummary {
   readonly holdReason:string|null;
   /** Original semicolon-delimited multi-select value. */
   readonly reworkReason:string|null;
+  readonly localRework?:boolean;
   readonly reworkStatus:string|null;
   readonly reworkNotes:string|null;
   readonly acceptanceStatus:string|null;
@@ -188,7 +194,13 @@ export const hubspotProjectIdPattern=/^[1-9]\d{5,37}$/;
 /** Many-to-one Spec §10/§11.7: one HubSpot Project with the AIGC projects this account manages on it. Projects of other
  * PMs are only counted. Tickets: `linked` belong to linked AIGC projects (or are being created for one), `baseline` were
  * there before the first link, `added` appeared afterwards and belong to none, `released` are added ones a PM set aside. */
+export interface HubSpotClosePreview {
+  revision:number;today:string;projects:number;languages:number;delivered:number;
+  linked:number;other:number;linkedOpen:number;otherOpen:number;dueDate:string|null;
+  warnings:string[];blocked:string|null;recovery:"reload"|"wait"|"reconcile"|null;
+}
 export interface HubSpotProjectDetail {
+  readonly manualClose?:{state:"ready"|"processing"|"blocked"|"uncertain";reason?:string};
   readonly portalId:string;readonly syncedThroughMs:number|null;
   readonly reviewChanges?:HubSpotProjectLinkSummary["reviewChanges"];
   readonly project:HubSpotLedgerProject;
@@ -203,7 +215,9 @@ export interface HubSpotProjectDetail {
    * a create was sent and its Ticket is not known yet, so the added Tickets cannot be set aside for now. */
   readonly ticketSummary:{total:number;linked:number;elsewhere:number;baseline:number;added:number;released:number;unsettled:boolean;baselineTicketIds:string[];addedTicketIds:string[]};
   /** Tickets of the AIGC projects this account manages. */
-  readonly tickets:{ticketId:string;projectId:string;languageProjectId:string|null;syncState:HubSpotSyncState}[];
+  readonly tickets:{ticketId:string;projectId:string;languageProjectId:string|null;syncState:HubSpotSyncState;
+    /** 2026-12-18: what the account's own linked Ticket is (none after a change of company). */
+    subject?:string|null;stage?:HubSpotStage|null;language?:string;dueDate?:string}[];
   readonly actions:("bind")[];readonly bindBlocked:string|null;
   /** Round 10 (design §11.12.4), shared Projects only: the AIGC projects of other PMs, read only (at most 200 of
    * `otherBindingTotal`). A server before round 10 sends neither: the page then shows `hiddenBindingCount` as before. */
@@ -214,7 +228,8 @@ export interface HubSpotProjectDetail {
    * with no local snapshot is not listed; one that may not be shown is `{hidden:true}`. */
   readonly ticketMeta?:Record<string,HubSpotTicketMeta>;
 }
-export type HubSpotTicketMeta={readonly subject:string|null;readonly stage:HubSpotStage|null}|{readonly hidden:true};
+/** 2026-12-18 (Louie): the language and due date say which language version a Ticket is for; sent when HubSpot has them. */
+export type HubSpotTicketMeta={readonly subject:string|null;readonly stage:HubSpotStage|null;readonly language?:string;readonly dueDate?:string}|{readonly hidden:true};
 /** Round 10 (design §11.12.3): one AIGC project linked to a HubSpot Project, as the list's expanded row shows it. */
 export interface HubSpotOwnBindingSummary {readonly projectId:string;readonly name:string;readonly status:string;
   readonly videoCount:number;readonly languageCount:number;readonly deliveredCount:number}
@@ -288,6 +303,10 @@ export interface HubSpotPlatformSummary {
   readonly requestsAccess?:boolean;
   /** "project" when HubSpot Projects are the intake unit: sales then submit no requests in AIGC (D-SYNC-1). */
   readonly intakeUnit?:"ticket"|"project";
+  /** Manual ticket links require a project in the intake scope. */
+  readonly requiresProjectLink?:true;
+  /** A dispatched create currently prevents manual binding on shared projects. */
+  readonly sharedTicketsUnsettled?:true;
   /** UAT guard: when present, only these local projects (among those visible) are written to HubSpot. */
   readonly writeProjects?:string[];
   /** For a PM with the HubSpot link permission: how many Projects wait in the staged list and how many were set aside,

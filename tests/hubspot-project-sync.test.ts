@@ -245,8 +245,19 @@ async function assertWithdrawn({f,t,run}:ReturnType<typeof readyCompletion>) {
 }
 test("old HubSpot completions and other ineligible claims are withdrawn without any request",async()=>{
   const requested={origin:"hubspot",complete_requested_by:"pm",complete_request_json:"{}"};
-  for(const patch of [{origin:"hubspot"},requested,{...requested,binding_model:"shared",project_id:null},{project_id:null}])
+  for(const patch of [{origin:"hubspot"},{project_id:null}])
     await assertWithdrawn(readyCompletion({},patch));
+  // Round 8: both shapes with a requester belong to the manual path. Its switch is off here.
+  for(const patch of [requested,{...requested,binding_model:"shared",project_id:null}]) {
+    const {f,t,run}=readyCompletion({},patch);
+    assert.equal(await run(),0);
+    assert.deepEqual(t.calls,[]);
+    assert.deepEqual(f.finishes,[]);
+    const link=f.state.projectLinks[0];
+    assert.deepEqual([link.op,link.op_state,link.op_result_code,link.complete_requested_by],["project_complete","pending","FEATURE_DISABLED","pm"]);
+    assert.deepEqual(f.state.audits,[]);
+    assert.equal(await run(),0);
+  }
   const other=readyCompletion();
   other.f.state.deseret=[];
   await assertWithdrawn(other);

@@ -59,6 +59,8 @@ const platform: ComponentProps<typeof Workspace>["platform"] = {
 };
 async function mount(element: ReactElement) {
   const host = document.body.appendChild(document.createElement("div"));
+  // Row menus open inside the app shell.
+  host.className = "app-shell";
   const root = createRoot(host);
   await React.act(async () => root.render(element));
   return {host, close:async () => {await React.act(async () => root.unmount()); host.remove();}};
@@ -66,6 +68,11 @@ async function mount(element: ReactElement) {
 async function click(button: Element | undefined | null) {
   assert.ok(button instanceof window.HTMLElement);
   await React.act(async () => button.click());
+}
+/** 2026-12-18 (layout B): 「编辑视频」 is in the video's 「更多」 menu. */
+async function fromVideoMenu(card: Element, text: string) {
+  await click(card.querySelector("header .row-menu-trigger"));
+  return buttonIn(card.closest(".app-shell")!.querySelector(".floating-row-menu")!, text);
 }
 function buttonIn(container: Element, text: string) {
   return [...container.querySelectorAll("button")].find(b => b.textContent === text);
@@ -81,7 +88,7 @@ for (const locale of ["zh","en"] as const) {
       for (const video of videos) {
         const card = [...host.querySelectorAll(".pm-video")].find(c => c.querySelector("header b")?.textContent===video.id)!;
         assert.equal(card.querySelector(".video-aspect-value")?.textContent, video.aspect_ratio || blank);
-        await click(buttonIn(card, zh?"编辑视频":"Edit video"));
+        await click(await fromVideoMenu(card, zh?"编辑视频":"Edit video"));
         const dialog = host.querySelector("dialog[open]")!;
         const area = dialog.querySelector("[data-video-aspect]")!;
         const select = area.querySelector("select");
@@ -134,7 +141,7 @@ for (const locale of ["zh","en"] as const) {
     const {host,close} = await mount(React.createElement(Workspace,{refreshPlatform:async()=>platform,platform:{...platform,videos:[video]},locale,selectedProjectId:"P",
       onOpen:()=>{},onBack:()=>{},toast:()=>{},renderFile:()=>null,mutate:async()=>({ok:true})}));
     try {
-      await click(buttonIn(host.querySelector(".pm-video")!, zh?"编辑视频":"Edit video"));
+      await click(await fromVideoMenu(host.querySelector(".pm-video")!, zh?"编辑视频":"Edit video"));
       const area = host.querySelector("dialog[open] [data-video-aspect]")!;
       assert.equal(area.querySelector(".select-value")?.textContent, blank);
       // The stored value is kept, so saving without a change sends no ratio.
