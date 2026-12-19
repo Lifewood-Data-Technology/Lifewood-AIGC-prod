@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { afterEach, describe, it } from "node:test";
+import { createRequire } from "node:module";
+import { afterEach, describe, it, type TestContext } from "node:test";
+import { openVideoBuffer, releaseVideoBuffers, type VideoBuffer } from "../lib/video-buffer-client.ts";
+import { useBufferedVideo } from "../app/useBufferedVideo.ts";
 import { runInNewContext } from "node:vm";
 import { VideoBufferStore, videoBlockSize, videoReplacements, videoSlowMs, videoSpanBlocks, videoStallMs, videoWarmBlocks } from "../lib/video-buffer-store.ts";
 import { VideoBlockCache } from "../lib/video-cache-policy.ts";
@@ -529,4 +532,290 @@ describe("a stuck Wasabi connection", () => {
     assert.equal(wasabi.calls.filter(call => call.start === at).length, 1, "the slow read was kept");
     value.close();
   });
+});
+
+describe("reopening a preview on the same page", () => {
+  const otherUrl = "https://bucket.s3.ap-southeast-1.wasabisys.com/other.mp4?sig=1";
+  const open = (cache: VideoBlockCache, at = url) => {
+    const states: string[] = [];
+    return { value: new VideoBufferStore({ url: at, expiresAt: Date.now() + 110000 }, async () => ({ url: at, expiresAt: Date.now() + 110000 }), state => states.push(state), () => {}, { cache }), states };
+  };
+
+  it("plays a file read earlier from the page, without reading it from Wasabi again", async () => {
+    const size = 6 * MiB, cache = new VideoBlockCache(64 * MiB);
+    const wasabi = fakeWasabi(size);
+    const first = open(cache).value;
+    await first.open(); await first.fill();
+    const read = wasabi.calls.length;
+    first.close(true);
+    const again = open(cache);
+    await again.value.open(); await again.value.fill();
+    const bytes = await readAll(await again.value.response(`bytes=${size - 9}-${size - 1}`));
+    assert.deepEqual([...bytes], Array.from({ length: 9 }, (_, i) => byteAt(size - 9 + i)));
+    assert.equal(wasabi.calls.length, read, "nothing was read again");
+    assert.ok(again.states.includes("complete"));
+    again.value.close();
+  });
+
+  it("keeps the complete copy when a second preview closes after a partial one", async () => {
+    const cache = new VideoBlockCache(32 * MiB), wasabi = fakeWasabi(12 * MiB);
+    const a = open(cache).value, b = open(cache).value;
+    await a.open(); await b.open(); await b.fill();
+    assert.ok(await until(wasabi.idle));
+    a.close(true); b.close(true);
+    assert.equal(cache.residentBytes, 12 * MiB);
+    const before = wasabi.calls.length;
+    const again = open(cache).value;
+    await again.open(); await again.fill();
+    assert.equal(wasabi.calls.length, before);
+    again.close();
+    assert.equal(cache.residentBytes, 0);
+  });
+
+  it("combines complementary blocks only for matching versions", () => {
+    for (const etag of ['"same"', '"changed"', null]) {
+      const cache = new VideoBlockCache(MiB), a = {}, b = {};
+      const info = { size: MiB, mime: "video/mp4", etag };
+      cache.put("a", { owner: a, index: 0, bytes: new Uint8Array(videoBlockSize), priority: true, evicted() {} });
+      cache.put("b", { owner: b, index: 1, bytes: new Uint8Array(videoBlockSize), priority: true, evicted() {} });
+      cache.keep(a, "file", { ...info, etag: etag && '"same"' });
+      cache.keep(b, "file", info);
+      const kept = cache.take("file");
+      if (etag === '"same"') assert.deepEqual(kept?.blocks.map(([index]) => index), [0, 1]);
+      else if (etag) assert.equal(kept, null);
+      else assert.equal(kept?.blocks.length, 1);
+      assert.equal(cache.residentBytes, 0);
+    }
+  });
+
+  it("reads only the part it does not have yet", async () => {
+    const size = 12 * MiB, cache = new VideoBlockCache(64 * MiB);
+    const wasabi = fakeWasabi(size);
+    const first = open(cache).value;
+    await first.open();
+    assert.ok(await until(wasabi.idle), "the warm start finished");
+    const warm = videoWarmBlocks * videoBlockSize;
+    first.close(true);
+    const before = wasabi.calls.length;
+    const again = open(cache).value;
+    await again.open(); await again.fill();
+    assert.ok(wasabi.calls.slice(before).every(call => call.start >= warm), "the warm start was not read twice");
+    const bytes = await readAll(await again.response(`bytes=0-${size - 1}`));
+    assert.equal(bytes.byteLength, size);
+    assert.ok(bytes.every((value, i) => value === byteAt(i)));
+    again.close();
+  });
+
+  it("gives up kept bytes first when the page budget is needed, and never exceeds it", async () => {
+    const size = 20 * MiB, cache = new VideoBlockCache(32 * MiB);
+    fakeWasabi(size);
+    const a = open(cache).value;
+    await a.open(); await a.fill();
+    a.close(true);
+    const b = open(cache, otherUrl).value;
+    await b.open(); await b.fill();
+    assert.ok(cache.residentBytes <= 32 * MiB);
+    // B, still open, holds its whole file; what is left of A is only what fits beside it.
+    const bytes = await readAll(await b.response(`bytes=0-${size - 1}`));
+    assert.equal(bytes.byteLength, size);
+    b.close(true);
+    const again = open(cache).value;
+    await again.open();
+    const start = await readAll(await again.response(`bytes=0-99`));
+    assert.deepEqual([...start], Array.from({ length: 100 }, (_, i) => byteAt(i)));
+    assert.ok(cache.residentBytes <= 32 * MiB);
+    again.close();
+  });
+
+  it("evicts the file kept longest ago before one kept later", () => {
+    const cache = new VideoBlockCache(4 * MiB), block = () => new Uint8Array(MiB);
+    const a = {}, b = {}, c = {};
+    cache.put("a:0", { owner: a, bytes: block(), priority: false, evicted: () => {}, index: 0 });
+    cache.put("b:0", { owner: b, bytes: block(), priority: false, evicted: () => {}, index: 0 });
+    cache.keep(a, "file-a", { size: MiB, mime: "video/mp4", etag: null });
+    cache.keep(b, "file-b", { size: MiB, mime: "video/mp4", etag: null });
+    for (let i = 0; i < 3; i++) cache.put(`c:${i}`, { owner: c, bytes: block(), priority: false, evicted: () => {}, index: i });
+    assert.equal(cache.take("file-a"), null, "the older kept file went first");
+    assert.ok(cache.take("file-b"), "the newer kept file is still there");
+  });
+
+  it("keeps nothing after sign-out or when a preview closes without keeping", async () => {
+    const size = 4 * MiB, cache = new VideoBlockCache(64 * MiB);
+    const wasabi = fakeWasabi(size);
+    const first = open(cache).value;
+    await first.open(); await first.fill();
+    first.close(true);
+    cache.dropKept();
+    assert.equal(cache.residentBytes, 0);
+    const second = open(cache).value;
+    const before = wasabi.calls.length;
+    await second.open();
+    assert.ok(wasabi.calls.length > before, "read again from Wasabi");
+    second.close(false);
+    assert.equal(cache.residentBytes, 0);
+    assert.equal(cache.take(url.split("?")[0]), null);
+  });
+
+  it("refuses a file changed since its bytes were kept, rather than mixing versions", async () => {
+    const size = 12 * MiB, cache = new VideoBlockCache(64 * MiB);
+    let version = '"one"';
+    const wasabi = fakeWasabi(size, { etag: () => version });
+    const first = open(cache).value;
+    await first.open();
+    first.close(true);
+    version = '"two"';
+    const again = open(cache);
+    await again.value.open();
+    await again.value.fill().catch(() => {});
+    assert.ok(again.states.includes("failed"), "the changed file was refused");
+    assert.ok(wasabi.calls.length > 0);
+    again.value.close();
+  });
+});
+
+describe("page video buffer lifecycle", () => {
+  function page(t: TestContext, dom?: Window) {
+    const target = Object.assign(dom ?? new EventTarget(), { isSecureContext: true });
+    const controller = {}, worker = Object.assign(new EventTarget(), {
+      controller, getRegistration: async () => undefined, register: async () => ({ active: controller })
+    });
+    const globals = { window: target, document: dom?.document ?? { querySelector: () => null }, navigator: { serviceWorker: worker, userAgent: "node" }, IS_REACT_ACT_ENVIRONMENT: true };
+    for (const [name, value] of Object.entries(globals)) {
+      const original = Object.getOwnPropertyDescriptor(globalThis, name);
+      Object.defineProperty(globalThis, name, { configurable: true, value });
+      t.after(() => {
+        if (original) Object.defineProperty(globalThis, name, original);
+        else Reflect.deleteProperty(globalThis, name);
+      });
+    }
+    const open = (state: (value: string) => void = () => {}, at = url) =>
+      openVideoBuffer(at, Date.now() + 110000, new AbortController().signal, async () => null, state);
+    return { target, worker, open };
+  }
+
+  it("reuses a normal unmount only for a fresh grant on the same object path", async t => {
+    const { open } = page(t), wasabi = fakeWasabi(1), controller = new AbortController();
+    try {
+      await openVideoBuffer(url, Date.now() + 110000, controller.signal, async () => null, () => {});
+      controller.abort();
+      (await open(undefined, url.replace("video", "other"))).close();
+      assert.equal(wasabi.calls.length, 2);
+      await assert.rejects(openVideoBuffer(url, Date.now() - 1, new AbortController().signal, async () => null, () => {}));
+      (await open(undefined, url.replace("sig=1", "sig=2"))).close();
+      assert.equal(wasabi.calls.length, 2);
+    } finally { releaseVideoBuffers(); }
+  });
+
+  for (const action of ["denied", "release", "failover", "late grant", "denial during open"]) {
+    it(`does not reuse access or bytes after ${action} in the player hook`, async t => {
+      const { JSDOM } = createRequire(import.meta.url)("jsdom") as { JSDOM: new () => { window: Window } };
+      const { window } = new JSDOM();
+      const { open, worker } = page(t, window);
+      const { act, createElement } = await import("react");
+      const { createRoot } = await import("react-dom/client");
+      const root = createRoot(document.createElement("div"));
+      const wasabi = fakeWasabi(1), expiry = Date.now() + 110000;
+      const ready = Promise.withResolvers<undefined>(), renew = async () => null;
+      let preview!: ReturnType<typeof useBufferedVideo>;
+      function Player({ signed }: { signed?: string }) {
+        preview = useBufferedVideo("file", signed, expiry, true, renew);
+        return null;
+      }
+      try {
+        if (action === "release") worker.getRegistration = () => ready.promise;
+        if (action === "late grant") {
+          await act(async () => root.render(createElement(Player, {})));
+          releaseVideoBuffers();
+        }
+        const headers = Promise.withResolvers<void>();
+        let firstRead: AbortSignal | null | undefined;
+        if (action === "denial during open") {
+          const fetchRange = globalThis.fetch;
+          globalThis.fetch = async (input, init) => {
+            firstRead = init?.signal;
+            await headers.promise;
+            return fetchRange(input, init);
+          };
+        }
+        await act(async () => root.render(createElement(Player, { signed: url })));
+        if (action === "denial during open") {
+          assert.ok(firstRead);
+          await act(async () => root.render(createElement(Player, { signed: undefined })));
+          headers.resolve();
+          assert.ok(firstRead.aborted);
+          assert.equal(preview.src, undefined);
+        } else if (action === "release" || action === "late grant") {
+          await act(async () => { releaseVideoBuffers(); ready.resolve(undefined); await turn(); });
+          assert.equal(preview.src, undefined);
+          assert.equal(wasabi.calls.length, 0);
+        } else {
+          await act(async () => { assert.ok(await until(() => wasabi.calls.length > 0 && wasabi.idle())); });
+          assert.equal(preview.status, "complete");
+          if (action === "denied") await act(async () => root.render(createElement(Player, { signed: undefined })));
+          else await act(async () => { assert.ok(preview.failover(() => {})); });
+          assert.equal(preview.status, "failed");
+          (await open()).close();
+          assert.equal(wasabi.calls.length, 2);
+        }
+      } finally {
+        await act(async () => root.unmount());
+        releaseVideoBuffers();
+        window.close();
+      }
+    });
+  }
+
+  for (const remaining of [0, 1]) {
+    it(`pagehide clears kept bytes and ${remaining} remaining sessions after one closes`, async t => {
+      const { target, open } = page(t);
+      const wasabi = fakeWasabi(1), states: string[] = [];
+      try {
+        const a = await open();
+        if (remaining) await open(state => states.push(state), url.replace("video", "other"));
+        a.close();
+        const before = wasabi.calls.length;
+        target.dispatchEvent(new Event("pagehide"));
+        if (remaining) assert.equal(states.at(-1), "closed");
+        (await open()).close();
+        assert.equal(wasabi.calls.length, before + 1);
+      } finally { releaseVideoBuffers(); }
+    });
+  }
+
+  it("release cancels an open still awaiting the service worker", async t => {
+    const { open, worker } = page(t);
+    const ready = Promise.withResolvers<undefined>(), wasabi = fakeWasabi(1);
+    worker.getRegistration = () => ready.promise;
+    try {
+      const pending = open();
+      releaseVideoBuffers();
+      ready.resolve(undefined);
+      await assert.rejects(pending);
+      assert.equal(wasabi.calls.length, 0);
+    } finally { releaseVideoBuffers(); }
+  });
+
+  for (const failure of ["etag", "renew"]) {
+    it(`discards bytes when the player's failed callback closes synchronously (${failure})`, async t => {
+      const { open } = page(t);
+      const changed = failure === "etag";
+      const wasabi = fakeWasabi(12 * MiB, { etag: i => changed && i > 0 ? '"new"' : '"old"' });
+      let buffer: VideoBuffer | undefined;
+      const states: string[] = [];
+      try {
+        buffer = await open(state => {
+          states.push(state);
+          if (state === "failed") buffer?.close();
+        });
+        if (!changed) {
+          assert.ok(await until(() => states.includes("complete")), "fills before play");
+          await assert.rejects(buffer.renew(url.replace("video", "other"), Date.now() + 110000));
+        }
+        assert.ok(await until(() => states.includes("failed")));
+        const before = wasabi.calls.length;
+        (await open(undefined, url.replace("sig=1", "sig=2"))).close();
+        assert.equal(wasabi.calls[before]?.start, 0, "a new grant must restart at block zero");
+      } finally { releaseVideoBuffers(); }
+    });
+  }
 });

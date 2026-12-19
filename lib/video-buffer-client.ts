@@ -1,12 +1,20 @@
 /** Page-owned, volatile video bytes. The service worker is only a native-player Range bridge. */
 import {VideoBlockCache,readVideoCacheBudget} from './video-cache-policy';
 import {VideoBufferStore,type VideoAccess,type VideoBufferState,type VideoBufferProgress} from './video-buffer-store';
-export type VideoBuffer={url:string;renew:(url:string,expiresAt:number)=>Promise<void>;fill:()=>void;close:()=>void};
-type Session={store:VideoBufferStore;close:()=>void;readers:Set<()=>void>};
+export type VideoBuffer={url:string;renew:(url:string,expiresAt:number)=>Promise<void>;fill:()=>void;close:(keep?:boolean)=>void};
+type Session={store:VideoBufferStore;close:(keep?:boolean)=>void;readers:Set<()=>void>};
 const sessions=new Map<string,Session>();
+let generation=0;
+export const videoAccessDenied=Symbol('video access denied');
+export function videoBufferGeneration(){
+  // A single page listener covers pending grants, worker registration and closed previews alike.
+  if(typeof window!=='undefined')window.addEventListener('pagehide',releaseVideoBuffers,{once:true});
+  return generation;
+}
 let pageCache:VideoBlockCache|undefined;
 function cache(){if(!pageCache){const raw=document.querySelector('meta[name="lifewood-video-cache-mib"]')?.getAttribute('content');pageCache=new VideoBlockCache(readVideoCacheBudget(raw?{LIFEWOOD_VIDEO_CACHE_MIB:raw}:{}));}return pageCache;}
-export function releaseVideoBuffers(){for(const value of [...sessions.values()])value.close();}
+/** Leaving the page or signing out frees every preview's bytes, kept ones included. */
+export function releaseVideoBuffers(){generation++;for(const value of [...sessions.values()])value.close(false);pageCache?.dropKept();}
 async function controller(){
   const container=navigator.serviceWorker,existing=await container.getRegistration('/');
   if(existing&&![existing.active,existing.installing,existing.waiting].some(worker=>worker&&new URL(worker.scriptURL).pathname==='/lifewood-video-worker.js'))throw Error('Existing worker');
@@ -42,11 +50,15 @@ async function respond(event:MessageEvent){
 }
 export async function openVideoBuffer(url:string,expiresAt:number,signal:AbortSignal,authorize:()=>Promise<VideoAccess|null>,onState:(state:VideoBufferState|'closed')=>void,onProgress?:(progress:VideoBufferProgress)=>void):Promise<VideoBuffer>{
   if(!videoBufferSupported()||sessions.size>=2)throw Error('Unsupported');
-  await controller();if(signal.aborted||sessions.size>=2)throw Error('Cancelled or full');
+  const started=videoBufferGeneration();
+  await controller();
+  if(started!==generation||signal.aborted||sessions.size>=2)throw Error('Cancelled or full');
   const id=crypto.randomUUID(),store=new VideoBufferStore({url,expiresAt},authorize,onState,onProgress,{cache:cache()}),readers=new Set<()=>void>();let closed=false;
-  const close=()=>{if(closed)return;closed=true;store.close();sessions.delete(id);for(const closeReader of [...readers])closeReader();signal.removeEventListener('abort',close);window.removeEventListener('pagehide',close);if(!sessions.size)navigator.serviceWorker.removeEventListener('message',respond);onState('closed');};
+  const close=(keep=true)=>{if(closed)return;closed=true;store.close(keep);if(!keep){const at=new URL(url);pageCache?.dropKept(at.origin+at.pathname);}sessions.delete(id);for(const closeReader of [...readers])closeReader();signal.removeEventListener('abort',abort);if(!sessions.size)navigator.serviceWorker.removeEventListener('message',respond);onState('closed');};
   if(!sessions.size)navigator.serviceWorker.addEventListener('message',respond);
-  sessions.set(id,{store,close,readers});signal.addEventListener('abort',close,{once:true});window.addEventListener('pagehide',close,{once:true});
-  try{await store.open();if(closed)throw Error('Cancelled');}catch(error){close();throw error;}
-  return {url:`/__lifewood-video/${id}`,close,renew:async(signed,expiry)=>{try{store.renew({url:signed,expiresAt:expiry});}catch(error){close();throw error;}},fill:()=>{void store.fill();}};
+  sessions.set(id,{store,close,readers});const abort=()=>close(signal.reason!==videoAccessDenied);signal.addEventListener('abort',abort,{once:true});
+  try{await store.open();if(closed)throw Error('Cancelled');}catch(error){close(false);throw error;}
+  // The whole file is read in the background once the preview opens, without waiting for play.
+  void store.fill();
+  return {url:`/__lifewood-video/${id}`,close,renew:async(signed,expiry)=>{try{store.renew({url:signed,expiresAt:expiry});}catch(error){close(false);throw error;}},fill:()=>{void store.fill();}};
 }

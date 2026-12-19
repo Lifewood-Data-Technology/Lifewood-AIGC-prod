@@ -49,18 +49,21 @@ export class VideoBufferStore {
     this.cache=options.cache??new VideoBlockCache();
     const url=new URL(validateSignedTransferUrl(access.url));this.object=url.origin+url.pathname;this.access=access;this.renew(access);
   }
-  close(){
+  /** keep: hand the bytes read so far to the next preview of the same file on this page. */
+  close(keep=false){
+    if(this.controller.signal.aborted)return;
     this.controller.abort();
     for(const owner of this.active.keys())owner.abort();
     for(const wake of this.waitingForSlot)wake();
     for(const value of this.pending.values())value.reject(Error('Closed preview'));
     this.pending.clear();
-    this.cache.release(this);this.blocks.clear();this.loadedBytes=0;
+    if(keep&&this.size)this.cache.keep(this,this.object,{size:this.size,mime:this.mime,etag:this.etag});else this.cache.release(this);
+    this.blocks.clear();this.loadedBytes=0;
   }
   private assertOpen(){if(this.controller.signal.aborted)throw Error('Closed preview');}
   renew(access:VideoAccess){
     this.assertOpen();const url=new URL(validateSignedTransferUrl(access.url));
-    if(url.origin+url.pathname!==this.object||!Number.isFinite(access.expiresAt)||access.expiresAt<=Date.now()||access.expiresAt>Date.now()+120000){this.onState('failed');this.close();throw Error('Invalid video access');}
+    if(url.origin+url.pathname!==this.object||!Number.isFinite(access.expiresAt)||access.expiresAt<=Date.now()||access.expiresAt>Date.now()+120000){this.close();this.onState('failed');throw Error('Invalid video access');}
     this.access={url:url.href,expiresAt:access.expiresAt};
   }
   async ensureAccess(){
@@ -80,9 +83,14 @@ export class VideoBufferStore {
     this.assertOpen();
   }
   /** The first block gives size and type; the next few seconds are fetched before the user presses play. */
-  async open(){await this.block(0);this.assertOpen();void this.runFill();}
+  async open(){
+    // Bytes kept from an earlier preview of this file on this page are reused; every new read still checks size and version.
+    const kept=this.cache.take(this.object);
+    if(kept){this.size=kept.video.size;this.mime=kept.video.mime;this.etag=kept.video.etag;for(const [index,bytes]of kept.blocks)if(index<this.total())this.remember(index,bytes);this.progress();}
+    await this.block(0);this.assertOpen();void this.runFill();
+  }
   private readFailure(error:unknown){
-    if(!this.controller.signal.aborted){if(error instanceof TransientVideoRead){this.interrupted=true;this.onState('partial');}else{this.onState('failed');this.close();}}
+    if(!this.controller.signal.aborted){if(error instanceof TransientVideoRead){this.interrupted=true;this.onState('partial');}else{this.close();this.onState('failed');}}
   }
   private waitToRetry(milliseconds:number,signal:AbortSignal){
     return new Promise<void>((resolve,reject)=>{
@@ -156,7 +164,17 @@ export class VideoBufferStore {
   }
   private keep(index:number,bytes:Uint8Array,claimed:Map<number,Waiter>){
     this.assertOpen();
-    this.cache.put(this.cacheKey(index),{owner:this,bytes,priority:index===0||index===this.total()-1,evicted:()=>{
+    this.remember(index,bytes);this.progress();
+    const value=claimed.get(index);if(value){claimed.delete(index);if(this.pending.get(index)===value)this.pending.delete(index);value.resolve(bytes);}
+  }
+  private progress(){
+    this.onProgress({loadedBytes:this.loadedBytes,totalBytes:this.size});
+    if(!this.interrupted){
+      if(this.blocks.size===this.total())this.onState('complete');else if(this.lanes)this.onState('buffering');
+    }
+  }
+  private remember(index:number,bytes:Uint8Array){
+    this.cache.put(this.cacheKey(index),{owner:this,bytes,index,priority:index===0||index===this.total()-1,evicted:()=>{
       if(!this.blocks.delete(index))return;
       this.loadedBytes-=bytes.byteLength;
       if(this.controller.signal.aborted)return;
@@ -166,11 +184,6 @@ export class VideoBufferStore {
       if(!this.interrupted)this.onState('buffering');
     }});
     this.blocks.set(index,bytes);this.loadedBytes+=bytes.byteLength;
-    this.onProgress({loadedBytes:this.loadedBytes,totalBytes:this.size});
-    if(!this.interrupted){
-      if(this.blocks.size===this.total())this.onState('complete');else if(this.lanes)this.onState('buffering');
-    }
-    const value=claimed.get(index);if(value){claimed.delete(index);if(this.pending.get(index)===value)this.pending.delete(index);value.resolve(bytes);}
   }
   private async readSpan(first:number,last:number,claimed:Map<number,Waiter>,signal:AbortSignal){
     // Retry transient reads only (network, 429, 5xx, a stall), never integrity or authorization failures.
