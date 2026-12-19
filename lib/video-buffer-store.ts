@@ -13,9 +13,16 @@ export const videoBlockSize=512*1024,videoCacheLimit=videoFileLimit;
  * lanes plus the playing position share the browser's six HTTP/1.1 connections per host between two previews.
  */
 export const videoSpanBlocks=8,videoBackgroundLanes=2,videoWarmBlocks=16,videoStallMs=30000;
+/**
+ * One Wasabi connection now and then stalls or trickles for half a minute while the others stay fast (measured
+ * 2026-12-19: one read took 33.7 s, the 46 around it 0.2-0.9 s). When the player waits on such a read, it is
+ * replaced by a fresh request after videoSlowMs if it fell far behind the other reads, or got nothing at all.
+ * When every read is slow (a slow line), none is replaced.
+ */
+export const videoSlowMs=2500,videoReplacements=3;
 const maxSpans=videoBackgroundLanes+1;
-type Waiter={promise:Promise<Uint8Array>;resolve:(bytes:Uint8Array)=>void;reject:(error:unknown)=>void;readers:number};
-function waiter():Waiter{let resolve!:Waiter['resolve'],reject!:Waiter['reject'];const promise=new Promise<Uint8Array>((ok,fail)=>{resolve=ok;reject=fail;});promise.catch(()=>{});return {promise,resolve,reject,readers:0};}
+type Waiter={promise:Promise<Uint8Array>;resolve:(bytes:Uint8Array)=>void;reject:(error:unknown)=>void;readers:number;waitingSince:number};
+function waiter():Waiter{let resolve!:Waiter['resolve'],reject!:Waiter['reject'];const promise=new Promise<Uint8Array>((ok,fail)=>{resolve=ok;reject=fail;});promise.catch(()=>{});return {promise,resolve,reject,readers:0,waitingSince:0};}
 export class VideoBufferStore {
   private access:VideoAccess;
   private object:string;
@@ -28,6 +35,9 @@ export class VideoBufferStore {
   private waitingForSlot=new Set<()=>void>();
   private evicted=new Set<number>();
   private interrupted=false;
+  private received=0;
+  private readsStarted=0;
+  private readsFinished=0;
   private controller=new AbortController();
   private authorizing:Promise<void>|null=null;
   private lanes=0;
@@ -119,6 +129,7 @@ export class VideoBufferStore {
     // The playing position never queues behind prefetch: a missing block starts its own span at once.
     if(!this.pending.has(index))void this.span(index,false).catch(()=>{});
     const waiting=this.pending.get(index);if(!waiting)throw Error('Video block unavailable');
+    if(!waiting.readers)waiting.waitingSince=Date.now();
     waiting.readers++;
     const release=()=>{
       waiting.readers--;
@@ -166,13 +177,30 @@ export class VideoBufferStore {
   private async readSpan(first:number,last:number,claimed:Map<number,Waiter>,signal:AbortSignal){
     // Retry transient reads only (network, 429, 5xx, a stall), never integrity or authorization failures.
     // A retry resumes at the first block not yet delivered.
-    for(let retries=2,next=first;;){
+    for(let retries=2,replacements=videoReplacements,next=first;;){
+      let slow=false;
       try{
         await this.ensureAccess();
         signal.throwIfAborted();
         const start=next*videoBlockSize,end=this.size?Math.min((last+1)*videoBlockSize-1,this.size-1):(last+1)*videoBlockSize-1;
         const controller=new AbortController(),abort=()=>controller.abort();signal.addEventListener('abort',abort,{once:true});
         let timer=setTimeout(abort,videoStallMs);const moving=()=>{clearTimeout(timer);timer=setTimeout(abort,videoStallMs);};
+        // Count every fetch overlapping the sample, including peers that finished during it.
+        this.readsStarted++;
+        const started=Date.now();
+        let mine=0,lastByteAt=started;
+        const samples:[number,number,number,number][]=[[started,0,this.received,this.readsFinished]];
+        const watch=setInterval(()=>{
+          const now=Date.now(),waiting=claimed.get(next);
+          samples.push([now,mine,this.received,this.readsFinished]);
+          while(samples.length>1&&now-samples[1][0]>=videoSlowMs)samples.shift();
+          if(!replacements||!waiting?.readers||now-waiting.waitingSince<videoSlowMs)return;
+          const [then,mineThen,allThen,finishedThen]=samples[0];
+          if(now-then<videoSlowMs)return;
+          const own=mine-mineThen,others=this.received-allThen-own,peers=this.readsStarted-finishedThen-1;
+          const silent=now-Math.max(waiting.waitingSince,lastByteAt)>=2*videoSlowMs;
+          if(silent||(others>0&&own*4*peers<others)){slow=true;abort();}
+        },250);
         try{
           let response:Response;
           try{response=await fetch(this.access.url,{headers:{Range:`bytes=${start}-${end}`},credentials:'omit',cache:'no-store',redirect:'error',referrerPolicy:'no-referrer',signal:controller.signal});}
@@ -195,7 +223,7 @@ export class VideoBufferStore {
               let part:ReadableStreamReadResult<Uint8Array>;
               try{part=await reader.read();}catch{throw new TransientVideoRead('Video stream interrupted');}
               signal.throwIfAborted();
-              if(part.done)break;moving();
+              if(part.done)break;moving();lastByteAt=Date.now();mine+=part.value.byteLength;this.received+=part.value.byteLength;
               if(position+part.value.byteLength>stop+1)throw Error('Video range overflow');
               for(let used=0;used<part.value.byteLength;){
                 const count=Math.min(bytes.byteLength-offset,part.value.byteLength-used);
@@ -208,8 +236,10 @@ export class VideoBufferStore {
             this.keep(next,bytes,claimed);
           }catch(error){await reader.cancel().catch(()=>{});throw error;}
           return;
-        }finally{clearTimeout(timer);signal.removeEventListener('abort',abort);}
+        }finally{clearTimeout(timer);clearInterval(watch);this.readsFinished++;signal.removeEventListener('abort',abort);}
       }catch(error){
+        // A slow read is replaced at once on a new connection; it does not use up the retries for failures.
+        if(slow&&replacements&&!signal.aborted&&error instanceof TransientVideoRead){replacements--;continue;}
         if(!(error instanceof TransientVideoRead)||!retries||signal.aborted)throw error;
         const delay=retries===2?500:1500;retries--;if(!this.interrupted)this.onState('retrying');await this.waitToRetry(delay,signal);
       }
