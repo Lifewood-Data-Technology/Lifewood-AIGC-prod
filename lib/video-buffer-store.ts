@@ -14,15 +14,16 @@ export const videoBlockSize=512*1024,videoCacheLimit=videoFileLimit;
  */
 export const videoSpanBlocks=8,videoBackgroundLanes=2,videoWarmBlocks=16,videoStallMs=30000;
 /**
- * One Wasabi connection now and then stalls or trickles for half a minute while the others stay fast (measured
- * 2026-12-19: one read took 33.7 s, the 46 around it 0.2-0.9 s). When the player waits on such a read, it is
- * replaced by a fresh request after videoSlowMs if it fell far behind the other reads, or got nothing at all.
- * When every read is slow (a slow line), none is replaced.
+ * One Wasabi connection now and then stalls for half a minute while the others stay fast (measured 2026-12-19: one
+ * read took 33.7 s, the 46 around it 0.2-0.9 s). When the player waits on a read that has delivered nothing for
+ * 2 x videoSlowMs, it is replaced by a fresh request. A read that is merely slower than the others is kept: on a busy
+ * line (measured the same day at 9 Mbps) a fresh request can take over 2.5 s to its first byte, and replacing
+ * slower reads there threw away 15 of 25 downloads.
  */
 export const videoSlowMs=2500,videoReplacements=3;
 const maxSpans=videoBackgroundLanes+1;
-type Waiter={promise:Promise<Uint8Array>;resolve:(bytes:Uint8Array)=>void;reject:(error:unknown)=>void;readers:number;waitingSince:number};
-function waiter():Waiter{let resolve!:Waiter['resolve'],reject!:Waiter['reject'];const promise=new Promise<Uint8Array>((ok,fail)=>{resolve=ok;reject=fail;});promise.catch(()=>{});return {promise,resolve,reject,readers:0,waitingSince:0};}
+type Waiter={promise:Promise<Uint8Array>;resolve:(bytes:Uint8Array)=>void;reject:(error:unknown)=>void;readers:Set<{since:number}>};
+function waiter():Waiter{let resolve!:Waiter['resolve'],reject!:Waiter['reject'];const promise=new Promise<Uint8Array>((ok,fail)=>{resolve=ok;reject=fail;});promise.catch(()=>{});return {promise,resolve,reject,readers:new Set()};}
 export class VideoBufferStore {
   private access:VideoAccess;
   private object:string;
@@ -35,9 +36,6 @@ export class VideoBufferStore {
   private waitingForSlot=new Set<()=>void>();
   private evicted=new Set<number>();
   private interrupted=false;
-  private received=0;
-  private readsStarted=0;
-  private readsFinished=0;
   private controller=new AbortController();
   private authorizing:Promise<void>|null=null;
   private lanes=0;
@@ -98,7 +96,7 @@ export class VideoBufferStore {
   private blockLength(index:number){return Math.min(videoBlockSize,this.size-index*videoBlockSize);}
   private reclaimSlot(){
     for(const [owner,{claimed}] of this.active){
-      if([...claimed.values()].some(value=>value.readers))continue;
+      if([...claimed.values()].some(value=>value.readers.size))continue;
       owner.abort();
       this.active.delete(owner);
       for(const [key,value] of claimed){
@@ -129,11 +127,11 @@ export class VideoBufferStore {
     // The playing position never queues behind prefetch: a missing block starts its own span at once.
     if(!this.pending.has(index))void this.span(index,false).catch(()=>{});
     const waiting=this.pending.get(index);if(!waiting)throw Error('Video block unavailable');
-    if(!waiting.readers)waiting.waitingSince=Date.now();
-    waiting.readers++;
+    const reader={since:Date.now()};
+    waiting.readers.add(reader);
     const release=()=>{
-      waiting.readers--;
-      if(!waiting.readers)for(const wake of this.waitingForSlot)wake();
+      waiting.readers.delete(reader);
+      if(!waiting.readers.size)for(const wake of this.waitingForSlot)wake();
     };
     signal?.addEventListener('abort',release,{once:true});
     try{return await waiting.promise;}
@@ -185,21 +183,15 @@ export class VideoBufferStore {
         const start=next*videoBlockSize,end=this.size?Math.min((last+1)*videoBlockSize-1,this.size-1):(last+1)*videoBlockSize-1;
         const controller=new AbortController(),abort=()=>controller.abort();signal.addEventListener('abort',abort,{once:true});
         let timer=setTimeout(abort,videoStallMs);const moving=()=>{clearTimeout(timer);timer=setTimeout(abort,videoStallMs);};
-        // Count every fetch overlapping the sample, including peers that finished during it.
-        this.readsStarted++;
-        const started=Date.now();
-        let mine=0,lastByteAt=started;
-        const samples:[number,number,number,number][]=[[started,0,this.received,this.readsFinished]];
+        let lastByteAt=Date.now();
         const watch=setInterval(()=>{
-          const now=Date.now(),waiting=claimed.get(next);
-          samples.push([now,mine,this.received,this.readsFinished]);
-          while(samples.length>1&&now-samples[1][0]>=videoSlowMs)samples.shift();
-          if(!replacements||!waiting?.readers||now-waiting.waitingSince<videoSlowMs)return;
-          const [then,mineThen,allThen,finishedThen]=samples[0];
-          if(now-then<videoSlowMs)return;
-          const own=mine-mineThen,others=this.received-allThen-own,peers=this.readsStarted-finishedThen-1;
-          const silent=now-Math.max(waiting.waitingSince,lastByteAt)>=2*videoSlowMs;
-          if(silent||(others>0&&own*4*peers<others)){slow=true;abort();}
+          if(!replacements)return;
+          const now=Date.now();
+          // A seek can be waiting on a later block of this same sequential read.
+          for(const waiting of claimed.values()){
+            const oldest=waiting.readers.values().next().value;
+            if(oldest&&now-Math.max(oldest.since,lastByteAt)>=2*videoSlowMs){slow=true;abort();return;}
+          }
         },250);
         try{
           let response:Response;
@@ -223,7 +215,7 @@ export class VideoBufferStore {
               let part:ReadableStreamReadResult<Uint8Array>;
               try{part=await reader.read();}catch{throw new TransientVideoRead('Video stream interrupted');}
               signal.throwIfAborted();
-              if(part.done)break;moving();lastByteAt=Date.now();mine+=part.value.byteLength;this.received+=part.value.byteLength;
+              if(part.done)break;moving();lastByteAt=Date.now();
               if(position+part.value.byteLength>stop+1)throw Error('Video range overflow');
               for(let used=0;used<part.value.byteLength;){
                 const count=Math.min(bytes.byteLength-offset,part.value.byteLength-used);
@@ -236,7 +228,7 @@ export class VideoBufferStore {
             this.keep(next,bytes,claimed);
           }catch(error){await reader.cancel().catch(()=>{});throw error;}
           return;
-        }finally{clearTimeout(timer);clearInterval(watch);this.readsFinished++;signal.removeEventListener('abort',abort);}
+        }finally{clearTimeout(timer);clearInterval(watch);signal.removeEventListener('abort',abort);}
       }catch(error){
         // A slow read is replaced at once on a new connection; it does not use up the retries for failures.
         if(slow&&replacements&&!signal.aborted&&error instanceof TransientVideoRead){replacements--;continue;}

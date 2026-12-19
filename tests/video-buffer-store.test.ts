@@ -14,7 +14,7 @@ async function until(check: () => boolean, ms = 5000) { for (const end = Date.no
 
 type Call = { start: number; end: number; at: number };
 /** A fake Wasabi: answers each Range request after `latency` ms, in 256 KiB chunks. */
-function fakeWasabi(size: number, options: { latency?: number; etag?: (call: number) => string; status?: (call: Call, index: number) => number; mime?: string; truncate?: boolean; hang?: (call: Call, index: number) => "headers" | "body" | false; pace?: number; chunkSize?: (call: Call) => number } = {}) {
+function fakeWasabi(size: number, options: { latency?: number; etag?: (call: number) => string; status?: (call: Call, index: number) => number; mime?: string; truncate?: boolean; hang?: (call: Call, index: number) => "headers" | "body" | false; pace?: number; slow?: (call: Call) => { latency?: number; pace?: number } | undefined; chunkSize?: (call: Call) => number } = {}) {
   const calls: Call[] = [];
   let open = 0, maxOpen = 0;
   globalThis.fetch = (async (_input: string, init: { headers: { Range: string }; signal: AbortSignal }) => {
@@ -24,7 +24,8 @@ function fakeWasabi(size: number, options: { latency?: number; etag?: (call: num
     let closed = false;
     const done = () => { if (!closed) { closed = true; open--; } };
     try {
-      await delay(options.latency ?? 5);
+      const slow = options.slow?.(call);
+      await delay(slow?.latency ?? options.latency ?? 5);
       const hang = options.hang?.(call, index);
       // A stuck connection: nothing more arrives until the reader gives up on it.
       const stuck = () => new Promise<never>((_, reject) => { if (init.signal.aborted) reject(Error("aborted")); init.signal.addEventListener("abort", () => reject(Error("aborted")), { once: true }); });
@@ -41,7 +42,7 @@ function fakeWasabi(size: number, options: { latency?: number; etag?: (call: num
         const chunk = new Uint8Array(count);
         for (let i = 0; i < count; i++) chunk[i] = byteAt(call.start + sent + i);
         sent += count; controller.enqueue(chunk);
-        await delay(options.pace ?? 0);
+        await delay(slow?.pace ?? options.pace ?? 0);
       }, cancel: done });
       return new Response(body, { status: 206, headers: { "content-range": `bytes ${call.start}-${call.end}/${size}`, "content-type": options.mime ?? "video/mp4", etag: options.etag?.(index) ?? '"same"' } });
     } catch (error) { done(); throw error; }
@@ -398,7 +399,64 @@ describe("a stuck Wasabi connection", () => {
     assert.equal(wasabi.calls.length, 1);
   });
 
-  it("counts both completed peers in the average for the sampled window", async t => {
+  it("does not charge an overlapping reader for a cancelled reader's wait", async t => {
+    const size = 8 * MiB + 1;
+    const { value } = store();
+    t.after(() => value.close());
+    const warm = fakeWasabi(size);
+    await value.open();
+    assert.ok(await until(warm.idle));
+    t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: Date.now() });
+    const wasabi = fakeWasabi(size, { latency: 5500 });
+    const first = (await value.response("bytes=-1")).body!.getReader();
+    const pending = first.read();
+    await turn();
+    t.mock.timers.tick(4750);
+    await turn();
+    const second = Promise.allSettled([readAll(await value.response("bytes=-1"))]);
+    await turn();
+    await first.cancel();
+    await pending;
+    t.mock.timers.tick(500);
+    await turn();
+    t.mock.timers.tick(250);
+    await turn();
+    t.mock.timers.tick(10);
+    await turn();
+    assert.equal(wasabi.calls.length, 1);
+    assert.deepEqual(await second, [{ status: "fulfilled", value: new Uint8Array([byteAt(size - 1)]) }]);
+  });
+
+  it("replaces a silent prefetch five seconds after a seek into a later block of that span", async t => {
+    const size = 12 * MiB, target = 11 * MiB;
+    const { value } = store();
+    t.after(() => value.close());
+    const warm = fakeWasabi(size);
+    await value.open();
+    assert.ok(await until(warm.idle));
+    t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: Date.now() });
+    const wasabi = fakeWasabi(size, { hang: (_, index) => index === 0 ? "headers" : false });
+    const filling = value.fill();
+    await turn();
+    t.mock.timers.tick(4000);
+    await turn();
+    const read = Promise.allSettled([readAll(await value.response(`bytes=${target}-${target}`))]);
+    await turn();
+    t.mock.timers.tick(4750);
+    await turn();
+    assert.deepEqual(wasabi.calls.map(call => call.start), [8 * MiB]);
+    t.mock.timers.tick(500);
+    await turn();
+    assert.deepEqual(wasabi.calls.map(call => call.start), [8 * MiB, 8 * MiB]);
+    for (let i = 0; i <= 2 * videoSpanBlocks; i++) {
+      t.mock.timers.tick(10);
+      await turn();
+    }
+    await filling;
+    assert.deepEqual(await read, [{ status: "fulfilled", value: new Uint8Array([byteAt(target)]) }]);
+  });
+
+  it("keeps a read that trickles behind two faster reads that already finished", async t => {
     const size = 8 * MiB + 3 * videoBlockSize;
     const { value } = store();
     t.after(() => value.close());
@@ -406,8 +464,8 @@ describe("a stuck Wasabi connection", () => {
     await value.open();
     assert.ok(await until(warm.idle));
     t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: Date.now() });
-    // Descending seeks claim one block each. At 2.75 s the last read has received
-    // 192 KiB, more than a quarter of each completed peer's 512 KiB.
+    // Descending seeks claim one block each. The last read trickles 96 KiB at a time
+    // while both others finish; it keeps delivering, so it is never replaced.
     const offsets = [2, 1, 0].map(i => 8 * MiB + i * videoBlockSize);
     const wasabi = fakeWasabi(size, { latency: 500, pace: 1750, chunkSize: call => call.start === offsets[2] ? 96 * 1024 : videoBlockSize });
     const responses = await Promise.all(offsets.map(at => value.response(`bytes=${at}-${at}`)));
@@ -437,6 +495,23 @@ describe("a stuck Wasabi connection", () => {
       assert.ok(waited < 3 * videoSlowMs, `the player waited ${waited} ms`);
       assert.ok(stuck, "a read covering the block got stuck");
       assert.ok(wasabi.calls.filter(covers).length >= 2, "the stuck read was replaced");
+      assert.ok(!states.includes("failed") && !states.includes("partial"));
+      value.close();
+    });
+  }
+
+  for (const [name, slow] of [["arrives 3 s after the others", { latency: 3000 }], ["trickles far slower than the others", { pace: 1200 }]] as const) {
+    it(`keeps the read the player waits on when it only ${name} (a busy line)`, async () => {
+      const size = 60 * MiB, at = 40 * MiB, target = at + videoBlockSize;
+      const covers = (call: Call) => call.start <= target && call.end >= target;
+      let first = true;
+      const wasabi = fakeWasabi(size, { latency: 20, pace: 30, slow: call => { if (first && covers(call)) { first = false; return slow; } return undefined; } });
+      const { value, states } = store();
+      await value.open(); void value.fill();
+      const bytes = await readAll(await value.response(`bytes=${target + 5}-${target + 8}`));
+      assert.deepEqual([...bytes], [5, 6, 7, 8].map(i => byteAt(target + i)));
+      assert.ok(!first, "a read covering the block was slow");
+      assert.equal(wasabi.calls.filter(covers).length, 1, "the slow read was kept, not replaced");
       assert.ok(!states.includes("failed") && !states.includes("partial"));
       value.close();
     });
