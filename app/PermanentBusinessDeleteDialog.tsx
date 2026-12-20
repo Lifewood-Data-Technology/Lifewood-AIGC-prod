@@ -1,10 +1,10 @@
 "use client";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import DialogSections from "./DialogSections";
 import { mayLeaveDrafts, useDraftOwner, useDraftRisk } from "./useLocalDraft";
 import { workspaceFetch } from "../lib/tab-session";
 import { browserRandomUUID } from "../lib/browser-crypto";
-import { deletionReceiptKey, isBusinessDeletionReceipt, notifyBusinessDeletionReceiptsChanged, type BusinessDeletionReceipt, type BusinessDeletionTarget } from "../lib/business-deletion-receipt";
+import { deletionNameConfirmed, deletionReceiptKey, isBusinessDeletionReceipt, notifyBusinessDeletionReceiptsChanged, type BusinessDeletionReceipt, type BusinessDeletionTarget } from "../lib/business-deletion-receipt";
 
 type Target = BusinessDeletionTarget;
 type Summary = { projects: number; tasks: number; files: number; objects: number; retainedObjects: number; reports: number; quality: number; deliveries: number; handovers: number; records: number };
@@ -141,6 +141,22 @@ function DeleteTarget({ target, owner, locale, close, position, total, completed
   const [name, setName] = useState(""), [busy, setBusy] = useState(false), [loading, setLoading] = useState(true), [error, setError] = useState(""), [blocked, setBlocked] = useState(accessRevoked);
   const [blockers, setBlockers] = useState<Blocker[]>([]), [confirming, setConfirming] = useState(""), [notice, setNotice] = useState("");
   const [renderedReviewKey, setRenderedReviewKey] = useState(accessReviewKey);
+  const nameInputId = useId(), nameInput = useRef<HTMLInputElement>(null), namePreview = useRef<HTMLSpanElement>(null), nameHover = useRef(false);
+  // The input keeps its normal width and scrolls with the caret. While the pointer rests on it and the typed text is wider
+  // than the box, the whole text shows in a tooltip in the top layer, below the input (above it when there is no room).
+  const hideNamePreview = () => { const tip = namePreview.current; if (tip?.matches?.(":popover-open")) tip.hidePopover(); };
+  const showNamePreview = () => {
+    const input = nameInput.current, tip = namePreview.current;
+    if (!input || !tip || typeof tip.showPopover !== "function") return;
+    if (!nameHover.current || !input.value || input.scrollWidth <= input.clientWidth + 1) { hideNamePreview(); return; }
+    const box = input.getBoundingClientRect();
+    tip.style.left = `${box.left}px`;
+    tip.style.maxWidth = `${Math.max(box.width, Math.min(520, window.innerWidth - box.left - 16))}px`;
+    if (!tip.matches(":popover-open")) tip.showPopover();
+    const side = box.bottom + 10 + tip.offsetHeight > window.innerHeight - 8 ? "top" : "bottom";
+    tip.dataset.side = side;
+    tip.style.top = `${side === "bottom" ? box.bottom + 10 : box.top - 10 - tip.offsetHeight}px`;
+  };
   if (renderedReviewKey !== accessReviewKey) {
     setRenderedReviewKey(accessReviewKey); setPreview(null); setJob(null); setName(""); setLoading(!finished); setBlockers([]); setNotice(""); setConfirming("");
   }
@@ -281,12 +297,12 @@ function DeleteTarget({ target, owner, locale, close, position, total, completed
   }, [key, target.id, target.kind, store, receiveJob, loadPreview, hideRevoked, errorText, accessReviewKey, finished, zh]);
   const run = async () => {
     if (latch.current || loading || blocked || accessRevoked) return;
-    if (!saved && (!preview || !deletionAvailable(preview) || name !== preview.name)) return;
+    if (!saved && (!preview || !deletionAvailable(preview) || !deletionNameConfirmed(name, preview.name))) return;
     const version = requestVersion.current;
     const current = () => alive.current && !revoked.current && version === requestVersion.current;
     latch.current = true; setBusy(true); setError(""); setNotice("");
     const priorReceipt = saved;
-    const attempt = priorReceipt || { ...target, submissionId: browserRandomUUID(), revision: preview!.revision, previewHash: preview!.previewHash, confirmationName: name,
+    const attempt = priorReceipt || { ...target, submissionId: browserRandomUUID(), revision: preview!.revision, previewHash: preview!.previewHash, confirmationName: preview!.name,
       ...(target.kind === "video" || target.kind === "language" ? { unlinkShared: [...unlink].sort() } : {}) };
     confirmedHere.current = attempt.submissionId;
     if (!store(attempt)) {
@@ -404,7 +420,8 @@ function DeleteTarget({ target, owner, locale, close, position, total, completed
             <small>{item.optional ? (unlink.includes(item.id) ? (zh ? "清理本对象的这条关联；原件及其他引用保留" : "Clean up this link; the original and other references stay") : (zh ? "不清理：作为原件的历史记录保留，可追溯" : "Not cleaned: kept as a traceable history entry on the original")) : (zh ? `仍被${item.ownerName}使用：保留原件并移交给${item.ownerName}（必要，不可选）` : `Still used by ${item.ownerName}: the original is kept and handed over to ${item.ownerName} (required)`)}</small>
           </li>)}{more(disclosure.shared)}</ul>
         </details>}
-        {finished ? <p role="status">{zh ? "永久清理已完成。" : "Permanent cleanup completed."}</p> : saved ? <p role="status">{zh ? `清理进度：${job?.completedObjects ?? 0} / ${job?.totalObjects ?? "—"}` : `Cleanup: ${job?.completedObjects ?? 0} / ${job?.totalObjects ?? "—"}`}</p> : preview && deletionAvailable(preview) ? <label>{zh ? "输入名称确认" : "Enter the name to confirm"}<input autoComplete="off" value={name} onChange={event => setName(event.target.value)} disabled={busy} placeholder={preview.name} /></label> : null}
+        {finished ? <p role="status">{zh ? "永久清理已完成。" : "Permanent cleanup completed."}</p> : saved ? <p role="status">{zh ? `清理进度：${job?.completedObjects ?? 0} / ${job?.totalObjects ?? "—"}` : `Cleanup: ${job?.completedObjects ?? 0} / ${job?.totalObjects ?? "—"}`}</p> : preview && deletionAvailable(preview) ? <div className="delete-confirm-name"><label htmlFor={nameInputId}>{zh ? <>请输入 <strong data-confirm-name>{preview.name}</strong> 以确认</> : <>Type <strong data-confirm-name>{preview.name}</strong> to confirm</>}</label>
+          <span className="delete-confirm-field" onMouseEnter={() => { nameHover.current = true; showNamePreview(); }} onMouseLeave={() => { nameHover.current = false; hideNamePreview(); }} onWheel={hideNamePreview}><input ref={nameInput} id={nameInputId} autoComplete="off" spellCheck={false} value={name} onChange={event => { setName(event.target.value); requestAnimationFrame(showNamePreview); }} disabled={busy} /><span ref={namePreview} popover="manual" className="delete-confirm-preview" aria-hidden="true">{name}</span></span></div> : null}
       </>}{error && <p role="alert">{error}</p>}{notice && <p role="status">{notice}</p>}
       {blockers.length > 0 && !accessRevoked && <section className="delete-blockers" aria-label={zh ? "阻止删除的事项" : "Items blocking deletion"}>
         <h3>{zh ? `阻止删除的事项（${blockers.length}）` : `Blocking deletion (${blockers.length})`}</h3>
@@ -419,6 +436,6 @@ function DeleteTarget({ target, owner, locale, close, position, total, completed
         <button className="secondary-button" disabled={busy || loading} onClick={() => void reviewAgain()}>{zh ? "重新核对" : "Review again"}</button>
       </section>}
     </div>
-    <footer><button className="secondary-button" disabled={busy} onClick={attemptClose}>{zh ? "关闭" : "Close"}</button>{finished ? position + 1 < total && <button className="secondary-button" disabled={accessRevoked} onClick={next}>{zh ? "核对下一个" : "Review next"}</button> : <button className="secondary-button danger" disabled={busy || loading || blocked || accessRevoked || (!saved && (!preview || !deletionAvailable(preview) || name !== preview.name))} onClick={() => void run()}>{busy ? (zh ? "正在处理…" : "Working…") : saved ? (zh ? "核对并继续清理" : "Check and continue") : (zh ? "确认永久删除" : "Permanently delete")}</button>}<span>{total > 1 ? (zh ? `已完成 ${completed} 个` : `${completed} completed`) : ""}</span></footer>
+    <footer><button className="secondary-button" disabled={busy} onClick={attemptClose}>{zh ? "关闭" : "Close"}</button>{finished ? position + 1 < total && <button className="secondary-button" disabled={accessRevoked} onClick={next}>{zh ? "核对下一个" : "Review next"}</button> : <button className="secondary-button danger" disabled={busy || loading || blocked || accessRevoked || (!saved && (!preview || !deletionAvailable(preview) || !deletionNameConfirmed(name, preview.name)))} onClick={() => void run()}>{busy ? (zh ? "正在处理…" : "Working…") : saved ? (zh ? "核对并继续清理" : "Check and continue") : (zh ? "确认永久删除" : "Permanently delete")}</button>}<span>{total > 1 ? (zh ? `已完成 ${completed} 个` : `${completed} completed`) : ""}</span></footer>
   </DialogSections></dialog>;
 }

@@ -6984,7 +6984,7 @@ button.brief-status-action {
   overflow: auto;
   padding: 7px;
 }
-.quality-task-list > button {
+.quality-task-row > button {
   width: 100%;
   display: grid;
   grid-template-columns: 24px minmax(0, 1fr);
@@ -6998,15 +6998,15 @@ button.brief-status-action {
   text-align: left;
   cursor: pointer;
 }
-.quality-task-list > button:hover {
+.quality-task-row > button:hover {
   background: var(--surface);
 }
-.quality-task-list > button.selected {
+.quality-task-row > button.selected {
   border-color: color-mix(in srgb, var(--accent) 36%, var(--line));
   background: var(--surface);
   box-shadow: inset 2px 0 0 var(--accent);
 }
-.quality-task-list > button > i {
+.quality-task-row > button > i {
   width: 23px;
   height: 23px;
   display: grid;
@@ -7018,32 +7018,100 @@ button.brief-status-action {
     normal 800 7px ui-monospace,
     monospace;
 }
-.quality-task-list > button.selected > i {
+.quality-task-row > button.selected > i {
   background: var(--accent-soft);
   color: var(--accent);
 }
-.quality-task-list > button > span {
+.quality-task-row > button > span {
   min-width: 0;
 }
-.quality-task-list > button strong,
-.quality-task-list > button small {
+.quality-task-row > button strong,
+.quality-task-row > button small {
   display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.quality-task-list > button strong {
+.quality-task-row > button strong {
   font-size: 12px;
 }
-.quality-task-list > button small {
+.quality-task-row > button small {
   margin-top: 2px;
   color: var(--faint);
   font-size: 12px;
 }
-.quality-task-list > button > .status {
+.quality-task-row > button > .status {
   grid-column: 2;
   justify-self: start;
   margin-top: 2px;
+}
+.quality-task-row {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  align-items: start;
+  gap: 4px;
+}
+.quality-task-row > input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 15px 0 0 2px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.quality-bulk-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 13px 9px 20px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+.quality-bulk-bar > label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--muted);
+  font-weight: 700;
+  cursor: pointer;
+}
+.quality-bulk-bar input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+.app-shell .quality-bulk-bar > button:is(.primary-button, .secondary-button) {
+  min-height: 32px;
+  padding: 5px 9px;
+  font-size: 12px;
+}
+.quality-bulk-failures {
+  margin: 8px 7px 0;
+  padding: 9px 10px;
+  border: 1px solid color-mix(in srgb, var(--bad) 35%, var(--line));
+  border-radius: 7px;
+  background: var(--surface);
+  font-size: 12px;
+}
+.quality-bulk-failures > strong {
+  color: var(--bad);
+}
+.quality-bulk-failures > ul {
+  display: grid;
+  gap: 6px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.quality-bulk-failures li > span,
+.quality-bulk-failures li > small {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.quality-bulk-failures li > small {
+  color: var(--faint);
 }
 .quality-review-console {
   min-width: 0;
@@ -9787,14 +9855,14 @@ button.brief-status-action {
   font-size: 13px;
 }
 .quality-task-rail > header strong,
-.quality-task-list > button strong,
+.quality-task-row > button strong,
 .quality-brief-card > header strong,
 .quality-checklist-detailed span strong,
 .quality-issue-board > header strong {
   font-size: 13.5px;
 }
 .quality-task-rail > header small,
-.quality-task-list > button small,
+.quality-task-row > button small,
 .quality-brief-card > p,
 .quality-brief-card dd,
 .quality-issue-board article p,

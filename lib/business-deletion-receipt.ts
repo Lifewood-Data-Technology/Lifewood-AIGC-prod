@@ -3,6 +3,11 @@ export type BusinessDeletionTarget = { id: string; kind: "customer" | "project" 
 export type BusinessDeletionReceipt = BusinessDeletionTarget & { submissionId: string; revision: number; previewHash: string; confirmationName: string; unlinkShared?: string[] };
 export const businessDeletionReceiptChanged = "lifewood-business-delete-changed";
 
+/** The typed name must equal the record's name exactly; only whitespace around it (a common copy-and-paste artefact) is ignored. */
+export function deletionNameConfirmed(typed: string, expected: string) {
+  return Boolean(expected.trim()) && typed.trim() === expected.trim();
+}
+
 export function deletionReceiptKey(owner: string, target: BusinessDeletionTarget) {
   return owner ? `lifewood-business-delete:${owner}:${target.kind}:${target.id}` : "";
 }

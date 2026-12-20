@@ -83,6 +83,51 @@ describe("permanent delete dialog for one language", () => {
   });
 });
 
+// #23: a long name is shown in full as selectable text next to a full-width field, has no length limit, and only an exact match
+// (surrounding whitespace aside) enables deletion; the request carries the record's exact name.
+it("shows the full name to type, accepts only that name, and submits the record's exact name", async () => {
+  const { deletionNameConfirmed } = await import("../lib/business-deletion-receipt");
+  const longName = "阻燃镁合金安全生产方面的AI短片 中英双字幕 · Chinese";
+  assert.equal(deletionNameConfirmed(longName, longName), true);
+  assert.equal(deletionNameConfirmed(`  ${longName}\n`, longName), true, "whitespace around a pasted name is ignored");
+  for (const near of ["阻燃镁合金安全生产方面的AI短片 中英双字幕 ・ Chinese", "阻燃镁合金安全生产方面的AI短片中英双字幕 · Chinese", "阻燃镁合金安全生产方面的ai短片 中英双字幕 · chinese", "阻燃镁合金安全生产方面的AI短片", ""])
+    assert.equal(deletionNameConfirmed(near, longName), false, near);
+  assert.equal(deletionNameConfirmed("", ""), false);
+  const posts: Row[] = [];
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method !== "POST") return Response.json({ ...preview, name: longName, disclosure: { ...preview.disclosure, shared: listed([]) } });
+    const body = JSON.parse(String(init.body)) as Row;
+    posts.push(body);
+    return Response.json({ id: body.submissionId, target, state: "complete", summary, completedObjects: 1, totalObjects: 1, errorCode: null });
+  }) as typeof fetch;
+  const host = window.document.createElement("div"), root = ReactDOM.createRoot(host);
+  window.document.body.append(host);
+  try {
+    await act(async () => { root.render(React.createElement(Dialog, { targets: [target], locale: "zh", close() {}, onDeleted() {} })); });
+    await settle();
+    const block = host.querySelector(".delete-confirm-name")!;
+    assert.equal(block.querySelector("[data-confirm-name]")?.textContent, longName, "the exact name is visible text");
+    const input = block.querySelector("input")!;
+    assert.equal(block.querySelector("label")?.htmlFor, input.id);
+    assert.equal(input.maxLength, -1, "no length limit");
+    assert.equal(input.placeholder, "");
+    assert.equal(block.querySelectorAll("button").length, 0, "no extra copy control: the name is selectable text");
+    assert.match(block.querySelector("label")?.textContent ?? "", /^请输入 .+ 以确认$/);
+    const tip = block.querySelector<HTMLElement>(".delete-confirm-preview")!;
+    assert.equal(tip.getAttribute("popover"), "manual", "the full-text tooltip opens in the top layer, never clipped by the dialog");
+    assert.equal(tip.getAttribute("aria-hidden"), "true");
+    const confirm = host.querySelector<HTMLButtonElement>("footer button.danger")!;
+    await setValue(input, "阻燃镁合金安全生产方面的AI短片 中英双字幕 ・ Chinese");
+    assert.equal(confirm.disabled, true, "a look-alike separator does not confirm");
+    await setValue(input, ` ${longName} `);
+    assert.equal(tip.textContent, ` ${longName} `, "the tooltip shows exactly what was typed");
+    assert.equal(confirm.disabled, false);
+    await click(confirm);
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].confirmationName, longName);
+  } finally { await act(async () => root.unmount()); host.remove(); window.localStorage.clear(); }
+});
+
 it("shows the storage blocker before the file list and prevents confirmation", async () => {
   const host = window.document.createElement("div");
   const root = ReactDOM.createRoot(host);

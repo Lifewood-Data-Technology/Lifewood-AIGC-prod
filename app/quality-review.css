@@ -40,6 +40,43 @@
   font-size: 0.875rem;
   letter-spacing: normal;
 }
+.quality-workbench-page .quality-checklist-detailed legend {
+  align-items: center;
+}
+.quality-checklist-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.quality-workbench-page .quality-checklist-detailed button.quality-pass-all {
+  width: auto;
+  min-height: 34px;
+  padding: 6px 12px;
+  gap: 6px;
+  border: 1px solid var(--ok);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ok);
+  font-size: 0.8125rem;
+  font-weight: 750;
+  letter-spacing: normal;
+  text-transform: none;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.quality-workbench-page .quality-checklist-detailed button.quality-pass-all b {
+  font-size: 0.8125rem;
+}
+.quality-workbench-page .quality-checklist-detailed button.quality-pass-all:hover {
+  background: var(--ok-soft);
+}
+.quality-workbench-page .quality-checklist-detailed button.quality-pass-all[aria-pressed="true"] {
+  background: var(--ok);
+  color: var(--surface);
+}
+@media (prefers-reduced-motion: reduce) {
+  .quality-workbench-page .quality-checklist-detailed button.quality-pass-all { transition: none; }
+}
 .quality-workbench-page .quality-checklist-detailed > div {
   grid-template-columns: minmax(0, 1fr);
   gap: 10px;

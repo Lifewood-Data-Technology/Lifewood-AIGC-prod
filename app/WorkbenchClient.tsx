@@ -90,6 +90,7 @@ import { setSubmissionOwner } from "../lib/submission-client";
 import { beginAccountCreation, completeAccountCreation, pendingAccountCreations } from "../lib/account-creation-receipt";
 import { captureDraftFields, stringFields } from "../lib/form-drafts";
 import { validCalendarDate, canCloseProject, hasReviewIssues } from "../lib/employee-workflow";
+import { qualityChecklistKeys, runBulkPass, type QualityChecklistKey } from "../lib/quality-bulk-pass";
 
 
 import {
@@ -114,6 +115,7 @@ import { localizeZhipuError } from "../lib/zhipu-errors";
 import { requestSession, purgePrivateCache, SessionRequestTimeout, storedLocale, sessionExitReason, sessionExitNotice, localizeLoginFeedback, type SessionExitReason } from "../lib/session-client";
 import PortfolioOverview from "./PortfolioOverview";
 import TeamDirectory from "./TeamDirectory";
+import { personWorkload, workloadDefinition, workloadText } from "../lib/team-directory";
 import RowMenu from "./RowMenu";
 import SalesAssetUploadDialog from "./SalesAssetUploadDialog";
 import { canOpenFileCentre, businessFileGroup } from "../lib/file-dialog-access";
@@ -10279,19 +10281,8 @@ function ProjectDetailPage({
     focusLanguageId && languages[0]
       ? languageRequirement(languages[0])
       : s(selected.specification);
-  const workloadLabel = (person: Row, kind: "editor" | "reviewer") => {
-    const active = n(
-      person[
-        kind === "editor" ? "editor_active_count" : "reviewer_active_count"
-      ],
-    );
-    const due = person.nearest_due_date
-      ? formatDate(person.nearest_due_date, locale)
-      : locale === "zh"
-        ? "无在办截止日"
-        : "No active due date";
-    return `${s(person.name)} · ${active} ${locale === "zh" ? "项在办" : "active"} · ${due}`;
-  };
+  const workloadLabel = (person: Row, kind: "editor" | "reviewer") =>
+    `${s(person.name)} · ${workloadText(personWorkload(platform.languages, person, kind), locale)}`;
   const materialFileCount = (languageId: string) =>
     platform.fileRecords.filter((file) => {
       if (s(file.language_project_id) !== languageId) return false;
@@ -11275,7 +11266,7 @@ function ProjectDetailPage({
         ) : null}
       </div>
       {taskDialogId ? <ProjectLanguageTaskDialog platform={platform} languageId={taskDialogId} locale={locale} openFiles={openFiles} close={() => setTaskDialogId("")} /> : null}
-      {teamWorkloadOpen ? <div className="modal-backdrop"><div className="modal-card team-workload-dialog" role="dialog" aria-modal="true"><DialogSections><header><div><h2>{locale === "zh" ? "人员负载" : "Team workload"}</h2><p>{locale === "zh" ? "统计未完成、未终止且未暂停的语言版本。" : "Active language versions, excluding paused and terminated work."}</p></div><button type="button" aria-label={locale === "zh" ? "关闭" : "Close"} onClick={() => setTeamWorkloadOpen(false)}>×</button></header><div className="dialog-body"><DataListTable className="work-table-wrap" ariaLabel={locale === "zh" ? "数据表格" : "Data table"}><table className="work-table"><thead><tr><th>{locale === "zh" ? "成员" : "Member"}</th><th>{locale === "zh" ? "角色" : "Role"}</th><th>{locale === "zh" ? "支持语言" : "Languages"}</th><th>{locale === "zh" ? "在办 / 建议上限" : "Active / limit"}</th></tr></thead><tbody>{platform.team.filter(person=>["production","quality"].includes(s(person.access_group))).map(person=><tr key={s(person.email)}><td><strong>{s(person.name)}</strong><small>{s(person.email)}</small></td><td>{s(person.access_group)==="production"?(locale==="zh"?"剪辑师":"Editor"):(locale==="zh"?"质检员":"Reviewer")}</td><td>{s(person.languages || person.language_names) || "—"}</td><td>{n(person.editor_active_count || person.reviewer_active_count)} / {n(person.workload_limit) || "—"}</td></tr>)}</tbody></table></DataListTable></div><footer><button type="button" className="primary-button" onClick={() => setTeamWorkloadOpen(false)}>{locale === "zh" ? "关闭" : "Close"}</button></footer></DialogSections></div></div> : null}
+      {teamWorkloadOpen ? <div className="modal-backdrop"><div className="modal-card team-workload-dialog" role="dialog" aria-modal="true"><DialogSections><header><div><h2>{locale === "zh" ? "人员负载" : "Team workload"}</h2><p>{workloadDefinition(locale)}</p></div><button type="button" aria-label={locale === "zh" ? "关闭" : "Close"} onClick={() => setTeamWorkloadOpen(false)}>×</button></header><div className="dialog-body"><DataListTable className="work-table-wrap" ariaLabel={locale === "zh" ? "数据表格" : "Data table"}><table className="work-table"><thead><tr><th>{locale === "zh" ? "成员" : "Member"}</th><th>{locale === "zh" ? "角色" : "Role"}</th><th>{locale === "zh" ? "支持语言" : "Languages"}</th><th>{locale === "zh" ? "当前待办 · 未结项" : "Action required · Open"}</th></tr></thead><tbody>{platform.team.filter(person=>["production","quality"].includes(s(person.access_group))).map(person=><tr key={s(person.email)}><td><strong>{s(person.name)}</strong><small>{s(person.email)}</small></td><td>{s(person.access_group)==="production"?(locale==="zh"?"剪辑师":"Editor"):(locale==="zh"?"质检员":"Reviewer")}</td><td>{s(person.languages || person.language_names) || "—"}</td><td>{workloadText(personWorkload(platform.languages, person), locale)}</td></tr>)}</tbody></table></DataListTable></div><footer><button type="button" className="primary-button" onClick={() => setTeamWorkloadOpen(false)}>{locale === "zh" ? "关闭" : "Close"}</button></footer></DialogSections></div></div> : null}
       {addVideoOpen && access === "project" ? (
         <div className="modal-backdrop">
           <form
@@ -16571,25 +16562,8 @@ function QualityPage({
   );
 }
 
-type DetailedChecklistKey =
-  | "content"
-  | "visual"
-  | "continuity"
-  | "audio"
-  | "copy"
-  | "brand"
-  | "technical"
-  | "compliance";
-const detailedChecklistKeys: DetailedChecklistKey[] = [
-  "content",
-  "visual",
-  "continuity",
-  "audio",
-  "copy",
-  "brand",
-  "technical",
-  "compliance",
-];
+type DetailedChecklistKey = QualityChecklistKey;
+const detailedChecklistKeys: readonly DetailedChecklistKey[] = qualityChecklistKeys;
 const emptyDetailedChecklist = Object.fromEntries(
   detailedChecklistKeys.map((key) => [key, "unreviewed"]),
 ) as Record<DetailedChecklistKey, ChecklistValue>;
@@ -16599,6 +16573,7 @@ function QualityWorkbenchPage({
   initialFileId,
   locale,
   act,
+  submitQuietly,
   toast,
   onOpen,
   uploadFile,
@@ -16607,6 +16582,8 @@ function QualityWorkbenchPage({
   initialFileId: string;
   locale: Locale;
   act: (action: string, payload: Record<string, string>) => Promise<boolean>;
+  /** Resolves to null when the server confirmed the action, otherwise to the message to show; never shows a toast. */
+  submitQuietly: (action: string, payload: Record<string, string>) => Promise<string | null>;
   toast: (message: string) => void;
   onOpen: (projectId: string, languageId: string) => void;
   uploadFile: UploadHandler;
@@ -16944,10 +16921,54 @@ function QualityWorkbenchPage({
   const reviewedCount = Object.values(checklist).filter(
     (value) => value !== "unreviewed",
   ).length;
+  const allChecksPassed = detailedChecklistKeys.every((key) => checklist[key] === "pass");
   const hasPendingIssue = Boolean(issueDescription.trim() || issueSuggestion.trim() || pendingPosition || pendingRegionNeedsRedraw || editingIssueId || issueStartSeconds !== undefined || issueEndSeconds !== undefined);
   const pageCount = Math.max(1, Math.ceil(issues.length / 3));
   const visibleIssuePage = Math.min(issuePage, pageCount - 1);
   const approvalBlocked = staleSelection || anyFailed || hasReviewIssues(issues) || hasPendingIssue;
+  // Bulk pass (feedback #24): each ticked item is the same quality.review submission as a manual pass with every
+  // checklist item passed and no issues; the server checks permission, reviewer and version for each one.
+  const [bulkIds, setBulkIds] = useState<string[]>([]);
+  const [bulkRunning, setBulkRunning] = useState(false);
+  const [bulkFailures, setBulkFailures] = useState<{ fileId: string; label: string; message: string }[]>([]);
+  const bulkSelected = bulkIds.filter(id => platform.pendingQuality.some(item => s(item.id) === id));
+  const allBulkSelected = platform.pendingQuality.length > 0 && bulkSelected.length === platform.pendingQuality.length;
+  const bulkLabel = (item: (typeof platform.pendingQuality)[number]) => `${s(item.project_name)} · ${reviewTaskLanguage(platform, item)} · v${n(item.version)}`;
+  const toggleBulk = (ids: string[], checked: boolean) => {
+    setBulkFailures([]);
+    setBulkIds(checked ? [...new Set([...bulkSelected, ...ids])] : bulkSelected.filter(id => !ids.includes(id)));
+  };
+  const bulkPass = async () => {
+    if (!bulkSelected.length || qualitySubmissionRef.current || draft.pending) return;
+    const labels = new Map(platform.pendingQuality.map(item => [s(item.id), bulkLabel(item)]));
+    // The open item's unsaved failed checks or issues are never overwritten by a pass.
+    const openDraftBlocks = Boolean(selected && bulkSelected.includes(s(selected.id)) && (anyFailed || issues.length || hasPendingIssue));
+    const ids = bulkSelected.filter(id => !(openDraftBlocks && id === s(selected?.id)));
+    qualitySubmissionRef.current = true;
+    setBulkFailures([]);
+    setBulkRunning(true);
+    try {
+      const result = await runBulkPass(ids, payload => submitQuietly("quality.review", payload));
+      const failures = [
+        ...(openDraftBlocks && selected ? [{ fileId: s(selected.id), message: zh ? "当前草稿含不通过项或问题，请单独提交。" : "The open draft has failed checks or issues. Submit it on its own." }] : []),
+        ...result.failed,
+      ].map(item => ({ ...item, label: labels.get(item.fileId) || item.fileId, message: item.message || (zh ? "提交未确认，请刷新核对。" : "Not confirmed. Refresh and verify.") }));
+      setBulkFailures(failures);
+      setBulkIds(failures.map(item => item.fileId));
+      if (selected && result.passed.includes(s(selected.id))) {
+        draft.clear();
+        const next = platform.pendingQuality.find(item => !result.passed.includes(s(item.id)));
+        setSelectedId(s(next?.id));
+        setIssuePage(0);
+        setValidationMessage("");
+      }
+      if (result.passed.length)
+        toast(zh ? `已通过 ${result.passed.length} 项，质检报告已生成到文件中心。` : `${result.passed.length} passed; review reports were generated in File centre.`);
+    } finally {
+      qualitySubmissionRef.current = false;
+      setBulkRunning(false);
+    }
+  };
   void uploadFile;
   return (
     <div className="quality-workbench-page" data-project-source={integrationProject ? "deseret" : undefined} onKeyDownCapture={event => {
@@ -17008,12 +17029,23 @@ function QualityWorkbenchPage({
             </div>
             <b>{platform.pendingQuality.length}</b>
           </header>
+          {platform.pendingQuality.length > 0 && <div className="quality-bulk-bar">
+            <label><input type="checkbox" checked={allBulkSelected} disabled={bulkRunning || busy} onChange={event => toggleBulk(platform.pendingQuality.map(item => s(item.id)), event.target.checked)} />{zh ? "全选" : "All"}</label>
+            <button type="button" className={bulkSelected.length ? "primary-button" : "secondary-button"} disabled={!bulkSelected.length || bulkRunning || busy || Boolean(draft.pending)} onClick={() => void bulkPass()}>
+              {bulkRunning ? (zh ? "正在提交…" : "Submitting…") : zh ? `批量通过（${bulkSelected.length}）` : `Pass selected (${bulkSelected.length})`}
+            </button>
+          </div>}
+          {bulkFailures.length > 0 && <div className="quality-bulk-failures" role="alert">
+            <strong>{zh ? `${bulkFailures.length} 项未能通过` : `${bulkFailures.length} not passed`}</strong>
+            <ul>{bulkFailures.map(item => <li key={item.fileId}><span>{item.label}</span><small>{item.message}</small></li>)}</ul>
+          </div>}
           <div className="quality-task-list">
             {platform.pendingQuality.length ? (
               platform.pendingQuality.map((item, index) => (
+                <div className="quality-task-row" key={s(item.id)}>
+                <input type="checkbox" aria-label={bulkLabel(item)} checked={bulkSelected.includes(s(item.id))} disabled={bulkRunning || busy} onChange={event => toggleBulk([s(item.id)], event.target.checked)} />
                 <button
                   className={selected?.id === item.id ? "selected" : ""}
-                  key={s(item.id)}
                   onClick={() => resetReview(s(item.id))}
                 >
                   <i>{String(index + 1).padStart(2, "0")}</i>
@@ -17029,6 +17061,7 @@ function QualityWorkbenchPage({
                   </span>
                   <Status value={item.status} locale={locale} />
                 </button>
+                </div>
               ))
             ) : (
               <Empty locale={locale} />
@@ -17559,8 +17592,22 @@ function QualityWorkbenchPage({
                   <fieldset className="quality-tristate quality-checklist-detailed">
                     <legend>
                       {zh ? "标准质检清单" : "Quality checklist"}
-                      <span>
-                        {reviewedCount}/{detailedChecklistKeys.length}
+                      <span className="quality-checklist-tools">
+                        <span>
+                          {reviewedCount}/{detailedChecklistKeys.length}
+                        </span>
+                        <button
+                          type="button"
+                          className="quality-pass-all"
+                          aria-pressed={allChecksPassed}
+                          onClick={() => {
+                            setValidationMessage("");
+                            setChecklist(Object.fromEntries(detailedChecklistKeys.map((key) => [key, "pass"])) as typeof checklist);
+                          }}
+                        >
+                          <b aria-hidden="true">✓</b>
+                          {zh ? "全部通过" : "Pass all"}
+                        </button>
                       </span>
                     </legend>
                     {detailedChecklistKeys.map((key) => {
@@ -23251,6 +23298,10 @@ if (account.access === "project") return <ProjectManagementWorkspace platform={p
             platform={platform}
             locale={locale}
             act={act}
+            submitQuietly={async (action, payload) => {
+              let message = "";
+              return await actResult(action, payload, failure => { message = failure; }) ? null : message || t.error;
+            }}
             toast={toast}
             onOpen={openProject}
             uploadFile={uploadFile}
