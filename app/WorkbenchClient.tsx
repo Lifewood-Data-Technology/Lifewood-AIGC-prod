@@ -17870,11 +17870,6 @@ function QualityWorkbenchPage({
                             ? "还有关键项未判断"
                             : "Critical checks incomplete"}
                       </strong>
-                      <small>
-                        {zh
-                          ? "内容、画面、输出规格为关键项。问题清单中的任何问题（含轻微问题）都不能随当前版本通过；请驳回修改。只有误标时才删除问题。"
-                          : "Content, visual and delivery specs are critical. Any recorded issue, including minor issues, blocks approval of this version. Reject for revision; remove only mistaken markers."}
-                      </small>
                     </p>
                   </div>
                   {approvalBlocked ? <div className="quality-validation-message" role="status">
