@@ -155,3 +155,14 @@ test("「重置筛选」 without a card leaves the address alone", async () => {
     assert.equal(window.location.pathname + window.location.search + window.location.hash, "/?view=projects#keep");
   } finally { await close(); }
 });
+
+test("the list counts a language version as done once it passes quality review, like the dashboard; terminated ones are left out", async () => {
+  const withStopped = {...platform, languages:[...platform.languages, task("b3","B","已终止")]} as typeof platform;
+  const {host,close} = await mount(workspace({platform:withStopped,overviewQuery:"overview=over-half&asof=2026-12-20"}));
+  try {
+    assert.deepEqual(names(host),["Borealis"]);
+    const cell = host.querySelector(".pm-progress-line");
+    assert.equal(cell?.querySelector("b")?.textContent,"1 / 2");
+    assert.equal(cell?.getAttribute("title"),"质检通过 1 / 2 个语言版本");
+  } finally { await close(); }
+});
