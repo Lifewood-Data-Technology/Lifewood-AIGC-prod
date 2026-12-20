@@ -7,7 +7,7 @@ import {FileVideo, FileAudio, FileDocument, FileImage} from "./DirectFileMedia";
 import DeseretProductionPanel from "./DeseretProductionPanel";
 import { VideoAspect } from "./VideoAspect";
 
-import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, type FormEvent } from "react";
+import { useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type FormEvent } from "react";
 import UploadDropzone from "./UploadDropzone";
 import {directTransferEnabled} from "../lib/direct-upload-client";
 import {uploadSizeError,uploadSizeLabel} from "../lib/upload-policy";
@@ -39,6 +39,7 @@ import { VideoSpecRows, newVideoSpec, type VideoSpecDraft } from "./VideoPlanEdi
 import { duplicateVideoSpecs, expandVideoSpecs, videoAspectRatios } from "../lib/video-specs";
 import { editableDirectRequest } from "../lib/intake-queue";
 import { publisherReviewStatus, projectStatusLabel, projectStatusTone } from "../lib/project-status";
+import { overviewFilterLabel, overviewProjectIds, parseOverviewFilter, portfolioOverview, shanghaiDay, type OverviewFilter } from "../lib/project-progress";
 
 type Row = Record<string, unknown>;
 type Locale = "zh" | "en";
@@ -49,6 +50,8 @@ type Platform = {
   fileRecords: Row[]; fileVersions: Row[]; folders: Row[]; audit: Row[]; workflowStatuses: string[];
   projectFinalSubmissions?: Row[];
   customerFeedback?: Row[];
+  /** Quality rounds: the dashboard's weekly approval and revision figures are counted from them. */
+  quality?: Row[];
   projectRequests?: Row[];
   /** The workbench's HubSpot summary: which projects are linked to which HubSpot Project (rename hint, list, edit form). */
   hubspot?: HubSpotPlatformSummary | null;
@@ -216,9 +219,11 @@ export interface PMListLocation {
   status: string; priority: string; from: string; to: string; sort: string; signal: string; page: number; projectsSelected: string[];
   /** Many-to-one Spec §11.5: "" (all), the ID of a HubSpot Project link, or the "not linked" value. */
   hubspotProject?: string;
+  /** The dashboard card the list was opened from, kept while a project is open so 「返回」 restores it. */
+  overview?: OverviewFilter | null;
 }
 
-export default function ProjectManagementWorkspace({ platform: data, listLocation, onListLocation, locale, selectedProjectId = "", selectedLanguageId = "", initialClientId = "", search = "", onOpen, onBack, onProjectDeleted, mutate, toast, renderFile, projectWorkflow, refreshPlatform, projectExtras, taskTickets, listSection = "projects", onListSection, hubspotQuery = "", onHubSpotLocation, intakeQueue, onOpenDirectBrief }: {
+export default function ProjectManagementWorkspace({ platform: data, listLocation, onListLocation, locale, selectedProjectId = "", selectedLanguageId = "", initialClientId = "", search = "", onOpen, onBack, onProjectDeleted, mutate, toast, renderFile, projectWorkflow, refreshPlatform, projectExtras, taskTickets, listSection = "projects", onListSection, hubspotQuery = "", onHubSpotLocation, intakeQueue, onOpenDirectBrief, overviewQuery = "" }: {
   listLocation?: PMListLocation | null; onListLocation?: (location: PMListLocation) => void;
   /** Optional project-level panel (for example the HubSpot ticket links). */
   projectExtras?: (project: Row) => ReactNode;
@@ -231,20 +236,39 @@ export default function ProjectManagementWorkspace({ platform: data, listLocatio
   intakeQueue?: { count: number; render: () => ReactNode };
   /** Opens the pm_direct brief of a PM-created project (upload original documents, AI extraction) before assignment (D-IA-3). */
   onOpenDirectBrief?: (requestId: string) => void;
+  /** The query of a link from a dashboard card (overview, period, asof): the list shows exactly that card's projects. */
+  overviewQuery?: string;
   platform: Platform; refreshPlatform: () => Promise<Platform>; locale: Locale; projectWorkflow?: ReactNode; selectedProjectId?: string; selectedLanguageId?: string; initialClientId?: string; search?: string;
   onOpen: (id: string) => void; onBack: () => void; onProjectDeleted?: (ids?: readonly string[]) => void; mutate: Mutation; toast: (message: string, kind?: "success" | "error") => void; renderFile: (file: Row) => ReactNode;
 }) {
   const zh = locale === "zh", t = (a: string, b: string) => zh ? a : b;
-  const saved = listLocation?.search === search && listLocation.initialClientId === initialClientId ? listLocation : null;
+  // A dashboard card opens the list on its own projects only: the filters left from an earlier visit do not apply.
+  const [arrivedOverview] = useState(() => parseOverviewFilter(overviewQuery, shanghaiDay()));
+  const saved = !arrivedOverview && listLocation?.search === search && listLocation.initialClientId === initialClientId ? listLocation : null;
+  const [overviewFilter, setOverviewFilter] = useState<OverviewFilter | null>(arrivedOverview ?? saved?.overview ?? null);
+  // The same calculation as the dashboard card, on the same data and day, so the list count equals the card.
+  const overviewData = useMemo(() => overviewFilter ? portfolioOverview(data.projects, data.languages, data.quality ?? [], data.customerFeedback ?? [], overviewFilter.asOf) : null,
+    [overviewFilter, data.projects, data.languages, data.quality, data.customerFeedback]);
+  const overviewIds = useMemo(() => overviewData && overviewFilter ? overviewProjectIds(overviewData, overviewFilter) : null, [overviewData, overviewFilter]);
+  // Deadline and weekly cards count tasks while the list shows their projects: the tag states the card's task count.
+  const overviewTasks = !overviewData || !overviewFilter ? null : overviewFilter.kind === "due" ? overviewData.due.find(day => day.day === overviewFilter.date)?.total ?? 0
+    : overviewFilter.kind.startsWith("week-") ? (week => week ? (overviewFilter.kind === "week-approved" ? week.approved : week.revisions) : 0)(overviewData.weeks.find(week => week.start === overviewFilter.date)) : null;
   const [query, setQuery] = useState(saved?.query ?? search), [owner, setOwner] = useState(saved?.owner ?? "");
   const [client, setClient] = useState(saved?.client ?? initialClientId), [status, setStatus] = useState(saved?.status ?? "");
   const [priority, setPriority] = useState(saved?.priority ?? ""), [from, setFrom] = useState(saved?.from ?? ""), [to, setTo] = useState(saved?.to ?? "");
   const [sort, setSort] = useState(saved?.sort ?? "due"), [signal, setSignal] = useState(saved?.signal ?? "all"), [page, setPage] = useState(saved?.page ?? 1);
   const [projectsSelected, setProjectsSelected] = useState<string[]>(saved?.projectsSelected ?? []), [tasksSelected, setTasksSelected] = useState<string[]>([]);
   const [hubspotProject, setHubspotProject] = useState(saved?.hubspotProject ?? "");
+  // The workspace stays mounted across its sections and browser history: a card link that comes back applies again.
+  const [seenOverviewQuery, setSeenOverviewQuery] = useState(overviewQuery);
+  if (seenOverviewQuery !== overviewQuery) {
+    setSeenOverviewQuery(overviewQuery);
+    const next = parseOverviewFilter(overviewQuery, shanghaiDay());
+    if (next) { setOverviewFilter(next); setPage(1); setProjectsSelected([]); }
+  }
   useEffect(() => {
-    if (!selectedProjectId) onListLocation?.({initialClientId, search, query, owner, client, status, priority, from, to, sort, signal, page, projectsSelected, hubspotProject});
-  }, [selectedProjectId, onListLocation, initialClientId, search, query, owner, client, status, priority, from, to, sort, signal, page, projectsSelected, hubspotProject]);
+    if (!selectedProjectId) onListLocation?.({initialClientId, search, query, owner, client, status, priority, from, to, sort, signal, page, projectsSelected, hubspotProject, overview: overviewFilter});
+  }, [selectedProjectId, onListLocation, initialClientId, search, query, owner, client, status, priority, from, to, sort, signal, page, projectsSelected, hubspotProject, overviewFilter]);
   // Many-to-one Spec §11.5: the list names each project's HubSpot Project only for an account that may link projects.
   const hubspotList = data.hubspot?.ledger === true || data.hubspot?.sharedBinding === true ? data.hubspot : null;
   const hubspotOptions = hubspotList ? hubspotProjectFilterOptions(hubspotList, data.projects.map(p => p.id)) : [];
@@ -371,7 +395,7 @@ export default function ProjectManagementWorkspace({ platform: data, listLocatio
   const overdue = (p: Row) => Boolean(dueDate(p.due_date)) && !["已交付","已归档","已终止"].includes(projectStatus(p)) && dueDate(p.due_date) < today;
   const weekEnd = new Date(Date.parse(today) + (7 - (new Date(today).getUTCDay() || 7)) * 86400000).toISOString().slice(0,10);
   const matchesSignal = (p: Row, value: string) => value === "all" || (value === "overdue" ? overdue(p) : value === "qc" ? tasksOf(p).some(task => task.status === "待质检") : value === "week" ? !closed({status:projectStatus(p)}) && dueDate(p.due_date) >= today && dueDate(p.due_date) <= weekEnd : tasksOf(p).some(task => ["制作中","质检驳回","客户要求修改"].includes(str(task.status))));
-  const filtered = data.projects.filter(p => (!query || `${str(p.name)} ${str(p.client_name)} ${videosOf(p).map(v => v.name).join(" ")} ${hubspotList ? hubspotProjectSearchText(hubspotList, p.id) : ""}`.toLowerCase().includes(query.toLowerCase())) && matchesHubSpotProjectFilter(hubspotList, p.id, hubspotFilter, ownsProject(p)) && (!client || p.client_id === client) && (!owner || p.sales_email === owner) && (!status || (publisherStatus(p) || projectStatus(p)) === status) && (!priority || p.priority === priority) && (!from || dueDate(p.due_date) >= from) && (!to || Boolean(dueDate(p.due_date)) && dueDate(p.due_date) <= to) && matchesSignal(p, signal)).sort((a,b) => {
+  const filtered = data.projects.filter(p => (!query || `${str(p.name)} ${str(p.client_name)} ${videosOf(p).map(v => v.name).join(" ")} ${hubspotList ? hubspotProjectSearchText(hubspotList, p.id) : ""}`.toLowerCase().includes(query.toLowerCase())) && matchesHubSpotProjectFilter(hubspotList, p.id, hubspotFilter, ownsProject(p)) && (!client || p.client_id === client) && (!owner || p.sales_email === owner) && (!status || (publisherStatus(p) || projectStatus(p)) === status) && (!priority || p.priority === priority) && (!from || dueDate(p.due_date) >= from) && (!to || Boolean(dueDate(p.due_date)) && dueDate(p.due_date) <= to) && matchesSignal(p, signal) && (!overviewIds || overviewIds.has(str(p.id)))).sort((a,b) => {
     if(sort === "name")return str(a.name).localeCompare(str(b.name));
     const left=dueDate(a.due_date),right=dueDate(b.due_date);
     if(!left||!right)return left?-1:right?1:0;
@@ -393,7 +417,16 @@ export default function ProjectManagementWorkspace({ platform: data, listLocatio
   // Feedback #25: the same definition as the team workload page and the assignment lists (lib/team-directory).
   const workloadOf = (email: string) => { const row = data.team.find(item => item.email === email); return row ? personWorkload(data.languages, row) : null; };
   const taskRecord = (task: Row) => <div className="pm-record" key={str(task.id)}><b>{str(task.project_name)} / {str(task.video_name)} · {lang(task)}</b><p><Status value={publisherStatus(task) || str(task.status)} locale={locale}/>{Number(task.rework_count)>0 && <small>{t(`返修 ${task.rework_count} 次`,`Rework rounds: ${task.rework_count}`)}</small>} · {str(task.due_date)}</p><button onClick={()=>{setTeamOpen(false);openTask(str(task.id));}}>{t("查看语言版本","View language task")}</button></div>;
-  const reset = () => { setQuery("");setOwner("");setClient("");setStatus("");setPriority("");setFrom("");setTo("");setSignal("all");setSort("due");setPage(1);setProjectsSelected([]);setHubspotProject(""); };
+  const clearOverview = () => {
+    setOverviewFilter(null);
+    const url = new URL(window.location.href);
+    if (!["overview", "period", "asof"].some(key => url.searchParams.has(key))) return;
+    ["overview", "period", "asof"].forEach(key => url.searchParams.delete(key));
+    window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
+  };
+  const overviewLabel = overviewFilter ? `${t("来自概览：","From overview: ")}${overviewFilterLabel(overviewFilter, locale)}${overviewTasks === null ? "" : t(` · ${overviewTasks} 项任务`,` · ${overviewTasks} task${overviewTasks === 1 ? "" : "s"}`)}` : "";
+  const overviewTag = overviewFilter ? <button type="button" key="overview" className="pm-filter-tag" aria-label={t(`清除筛选：${overviewLabel}`,`Clear filter: ${overviewLabel}`)} onClick={()=>{clearOverview();setPage(1);setProjectsSelected([]);}}>{overviewLabel}<span aria-hidden="true"> ×</span></button> : null;
+  const reset = () => { clearOverview();setQuery("");setOwner("");setClient("");setStatus("");setPriority("");setFrom("");setTo("");setSignal("all");setSort("due");setPage(1);setProjectsSelected([]);setHubspotProject(""); };
   const changed = (setter: (value:string)=>void) => (event: {target:{value:string}}) => { setter(event.target.value);setPage(1);setProjectsSelected([]); };
   // The filters behind 「更多筛选」 that are set, as removable tags: [key, label, clear].
   const extraFilters: [string, string, () => void][] = [
@@ -471,13 +504,13 @@ export default function ProjectManagementWorkspace({ platform: data, listLocatio
       query={hubspotQuery} navigate={onHubSpotLocation} refresh={reread} announce={toast} status={(value)=><Status value={value} locale={locale}/>} openProject={onOpen} /> : listSections && showIntake ? <section className="pm-intake-section" aria-label={t("需求受理","Request intake")}>{listSections.render()}</section> : !project ? <DataList className="pm-project-list" ariaLabel={t("项目列表","Project list")}
       // 2026-12-18 (Louie, layout B): the everyday filters on one line; the rest behind 「更多筛选」, shown as removable tags while set.
       toolbar={<><label className="pm-search"><SearchIcon/><input aria-label={t("搜索项目","Search projects")} placeholder={hubspotList?t("项目、客户、视频或 HubSpot","Project, customer, video or HubSpot"):t("项目、客户或视频名称","Project, customer or video")} title={hubspotList?t("搜索项目、客户、视频或 HubSpot 项目名称","Search project, customer, video or HubSpot project names"):t("搜索项目、客户或视频名称","Search project, customer or video names")} value={query} onChange={changed(setQuery)}/></label><div className="pm-list-filters pm-list-filters-main"><label className="data-list-field"><span>{t("项目范围","Project scope")}</span><SelectControl locale={locale} aria-label={t("项目范围","Project scope")} value={signal} onChange={changed(setSignal)}>{[["all",t("全部","All")],["overdue",t("项目逾期","Overdue")],["qc",t("待质检","In review")],["week",t("本周到期","Due this week")],["making",t("制作中","In production")]].map(([value,label])=><option key={value} value={value}>{label}</option>)}</SelectControl></label><label className="data-list-field"><span>{t("客户","Customer")}</span><SelectControl locale={locale} aria-label={t("客户筛选","Customer")} value={client} onChange={changed(setClient)}><option value="">{t("全部","All")}</option>{data.clients.map(c=><option key={str(c.id)} value={str(c.id)}>{str(c.name)}</option>)}</SelectControl></label><label className="data-list-field"><span>{t("项目状态","Project status")}</span><SelectControl locale={locale} aria-label={t("项目状态筛选","Project status")} value={status} onChange={changed(setStatus)}><option value="">{t("全部","All")}</option>{[...new Set([...data.workflowStatuses.filter(s=>!["待补充资料","待交付"].includes(s)), ...data.projects.map(publisherStatus).filter(Boolean)])].map(s=><option key={s} value={s}>{t(s,statusEnglish[s]||s)}</option>)}</SelectControl></label><label className="data-list-field"><span>{t("排序","Sort")}</span><SelectControl locale={locale} aria-label={t("排序","Sort")} value={sort} onChange={changed(setSort)}><option value="due">{t("截止日期升序","Deadline ascending")}</option><option value="due-desc">{t("截止日期降序","Deadline descending")}</option><option value="name">{t("项目名称","Project name")}</option></SelectControl></label></div><div className="data-list-query-actions"><button type="button" className="pm-link pm-more-filters" aria-expanded={moreFilters} onClick={()=>setMoreFilters(!moreFilters)}>{t("更多筛选","More filters")}{extraFilters.length>0&&<b className="pm-section-count">{extraFilters.length}</b>}</button><button className="pm-link query-reset-button" onClick={reset}>{t("重置筛选","Reset filters")}</button></div></>}
-      filters={moreFilters ? <div className="pm-list-filters pm-list-filters-more">
+      filters={moreFilters ? <>{overviewTag && <div className="pm-filter-tags">{overviewTag}</div>}<div className="pm-list-filters pm-list-filters-more">
         <label className="data-list-field"><span>{t("销售负责人","Sales owner")}</span><SelectControl locale={locale} aria-label={t("销售负责人筛选","Sales owner")} value={owner} onChange={changed(setOwner)}><option value="">{t("全部","All")}</option>{[...new Map(data.projects.map(p=>[str(p.sales_email),salesName(p)])).entries()].filter(([id])=>id).map(([id,name])=><option key={id} value={id}>{name}</option>)}</SelectControl></label>
         {hubspotList && <label className="data-list-field"><span>{t("所属 HubSpot 项目","HubSpot project")}</span><SelectControl locale={locale} aria-label={t("所属 HubSpot 项目筛选","HubSpot project")} value={hubspotFilter} onChange={changed(setHubspotProject)}><option value="">{t("全部","All")}</option><option value={HUBSPOT_FILTER_UNLINKED}>{t("未关联","Not linked")}</option>{hubspotOptions.map(option=><option key={option.id} value={option.id}>{option.name||`#${str(option.externalProjectId)}`}</option>)}</SelectControl></label>}
         <label className="data-list-field"><span>{t("紧急程度","Priority")}</span><SelectControl locale={locale} aria-label={t("紧急程度筛选","Priority")} value={priority} onChange={changed(setPriority)}><option value="">{t("全部","All")}</option><option value="standard">{t("普通","Normal")}</option><option value="high">{t("高","High")}</option><option value="urgent">{t("紧急","Urgent")}</option></SelectControl></label>
         <label className="data-list-field pm-date"><span>{t("截止起始","Due from")}</span><input aria-label={t("截止起始","Due from")} type="date" value={from} onChange={changed(setFrom)}/></label>
         <label className="data-list-field pm-date"><span>{t("截止结束","Due to")}</span><input aria-label={t("截止结束","Due to")} type="date" min={from} value={to} onChange={changed(setTo)}/></label>
-      </div> : extraFilters.length>0 ? <div className="pm-filter-tags">{extraFilters.map(([key,label,clear])=><button type="button" key={key} className="pm-filter-tag" aria-label={t(`清除筛选：${label}`,`Clear filter: ${label}`)} onClick={()=>{clear();setPage(1);setProjectsSelected([]);}}>{label}<span aria-hidden="true"> ×</span></button>)}</div> : undefined}
+      </div></> : overviewTag || extraFilters.length>0 ? <div className="pm-filter-tags">{overviewTag}{extraFilters.map(([key,label,clear])=><button type="button" key={key} className="pm-filter-tag" aria-label={t(`清除筛选：${label}`,`Clear filter: ${label}`)} onClick={()=>{clear();setPage(1);setProjectsSelected([]);}}>{label}<span aria-hidden="true"> ×</span></button>)}</div> : undefined}
       summary={<><span>{t("项目列表","Project list")} <strong>{filtered.length} / {data.projects.length}</strong></span><span aria-live="polite">{t(`已选 ${projectsSelected.length} 项`,`${projectsSelected.length} selected`)}</span></>}
       resultActions={<><button onClick={()=>exportRows()}>{t("导出 CSV","Export CSV")}</button>{projectsSelected.length>0&&<><button onClick={()=>exportRows(projectsSelected)}>{t("导出所选","Export selected")}</button><button onClick={()=>setProjectsSelected([])}>{t("取消选择","Clear selection")}</button></>}{canManage&&data.account.access==="project"&&<><PendingBusinessDeletionButton kind="project" locale={locale} onDeleted={handleProjectDeleted}/>{subitemRecovery}</>}</>}
       pagination={<div className="pm-pagination"><button disabled={currentPage===1} onClick={()=>{setPage(currentPage-1);setProjectsSelected([]);}}>{t("上一页","Previous")}</button><span>{currentPage} / {pages}</span><button disabled={currentPage===pages} onClick={()=>{setPage(currentPage+1);setProjectsSelected([]);}}>{t("下一页","Next")}</button></div>}>

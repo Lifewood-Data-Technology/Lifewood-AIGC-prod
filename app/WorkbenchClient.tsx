@@ -23192,7 +23192,7 @@ if (account.access === "project") return <ProjectManagementWorkspace platform={p
           taskTickets={hubspotActive(platform.hubspot) ? project => hubspotTaskTickets({ summary: platform.hubspot, project, languages: platform.languages, locale, refresh, accountEmail: platform.account.email, localize: message => localizedError(message, locale) }) : undefined}
           listSection={new URLSearchParams(projectOverviewQuery).get("section") === "hubspot" ? "hubspot" : new URLSearchParams(projectOverviewQuery).get("section") === "intake" ? "intake" : "projects"}
           onListSection={section => navigate("projects", section === "projects" ? {} : { section })}
-          hubspotQuery={projectOverviewQuery} onHubSpotLocation={params => navigate("projects", params)}
+          hubspotQuery={projectOverviewQuery} onHubSpotLocation={params => navigate("projects", params)} overviewQuery={projectOverviewQuery}
           intakeQueue={platform.permissions["projects.manage"] ? {
             count: pmIntakeQueue(platform.projectRequests, platform.projects, platform.languages).filter(row => row.status === "submitted").length,
             render: () => <ProjectRequestsPage embedded platform={platform} locale={locale} act={act} actResult={actResult} refresh={refresh} toast={toast} onOpen={openProject}
